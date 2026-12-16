@@ -783,19 +783,12 @@ a.kanban-task-source { color: var(--accent); }
 .terminal-initial button { margin-inline-start: 6px; }
 /* Match the shared scrollbar's transparent track and muted thumb. */
 .terminal-screen .xterm-scrollable-element > .scrollbar { background: transparent !important; }
+.terminal-screen .xterm-scrollable-element > .scrollbar.vertical { opacity: 1 !important; pointer-events: auto !important; transition: none !important; }
 .terminal-screen .xterm-scrollable-element > .scrollbar > .slider { background: var(--scrollbar-thumb) !important; border-radius: 8px; }
-@media (hover: hover) and (pointer: fine) {
-  .terminal-screen .xterm-scrollable-element > .scrollbar > .slider { background: transparent !important; }
-  .terminal-screen:is(:hover, :focus-within) .xterm-scrollable-element > .scrollbar > .slider { background: var(--scrollbar-thumb) !important; }
-}
 @media (forced-colors: active) { .terminal-screen.scrollable .xterm-scrollable-element > .scrollbar > .slider { background: CanvasText !important; } }
 
 .terminal-screen:is([data-fixed-grid], [data-resize-pending]) { overflow: auto; overscroll-behavior: contain; touch-action: none; }
-/* Keep the scrollable surface and history gestures without a changing gutter. */
-.terminal-panel[data-controlling] .terminal-screen, .terminal-screen[data-responsive] { scrollbar-width: none; }
-.terminal-panel[data-controlling] .terminal-screen::-webkit-scrollbar, .terminal-screen[data-responsive]::-webkit-scrollbar { display: none; }
-.terminal-panel[data-controlling] .terminal-screen .xterm-scrollable-element > .scrollbar,
-.terminal-screen[data-responsive] .xterm-scrollable-element > .scrollbar { visibility: hidden !important; }
+/* Xterm's history scrollbar overlays the grid and does not change its size. */
 @media (pointer: coarse) { .terminal-screen { touch-action: none; } }
 .terminal-width-hint { flex: none; margin: 0; padding: 5px 8px; font-size: 12px; line-height: 1.3; color: var(--terminal-ink); }
 .terminal-width-hint[hidden] { display: none; }
@@ -1074,7 +1067,7 @@ button { touch-action: manipulation; }
 .link-tab-trigger { display: none; inline-size: 100%; border-color: var(--line); }
 .link-tab-slot[data-compact] .link-tabs { position: absolute; inset: 0; visibility: hidden; }
 .link-tab-slot[data-compact] .link-tab-trigger { display: flex; }
-.link-tab-trigger[aria-expanded="true"] .glyph { transform: rotate(180deg); }
+.link-tab-trigger[aria-expanded="true"] .glyph:not(.link-tab-kind) { transform: rotate(180deg); }
 .link-tab-picker { --menu-max-width: var(--menu-anchor-width); --sheet-max-height: min(60dvh, 420px); }
 .link-tab-picker .link-tab { max-inline-size: none; min-block-size: 36px; background: transparent; }
 .link-tab-picker .link-tab + .link-tab { margin-block-start: 2px; }
@@ -1084,7 +1077,9 @@ button { touch-action: manipulation; }
 .link-tab { display: flex; align-items: center; flex: 0 0 auto; max-width: 180px; min-height: 31px; border-radius: 6px; background: var(--quiet); }
 .link-tab:has([aria-selected="true"], [aria-current="true"]) { color: var(--accent); background: var(--active); }
 .link-tab-title, .link-tab-close { background: transparent; border: 0; }
-.link-tab-title { min-width: 0; min-height: 31px; padding-inline: 7px 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
+.link-tab-title { display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 31px; padding-inline: 7px 2px; white-space: nowrap; font-size: 12px; font-weight: 600; }
+.link-tab-title .glyph, .link-tab-kind { flex: none; width: 14px; height: 14px; }
+.link-tab-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .link-tab-close { display: grid; place-content: center; width: 25px; min-height: 28px; flex: none; padding: 0; border-radius: 6px; color: var(--muted); }
 .link-tab-close .glyph { width: 13px; height: 13px; }
 .link-pages { display: grid; grid-template-rows: minmax(0, 1fr); flex: 1; min-height: 0; background: var(--paper); }

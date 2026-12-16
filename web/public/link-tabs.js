@@ -1,6 +1,10 @@
 import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
+function tabIcon(source) {
+  return ({ terminal: 'terminal', file: 'file', skill: 'select-text', diagram: 'preview-panel' })[source.kind] || 'link';
+}
+
 function bindMiddleClose(element, close) {
   element.addEventListener('mousedown', (event) => {
     if (event.button === 1) event.preventDefault();
@@ -47,6 +51,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu, onHold 
         if (vertical) sheet.close();
         selectTab(key);
       });
+      title.replaceChildren(glyph(tabIcon(tab.source)), make('span', 'link-tab-label', tab.label));
       title.dataset.tooltip = tab.url?.href || tab.source.entry || tab.source.path || '';
       title.dataset.tooltipOverflow = '';
       if (vertical) {
@@ -114,6 +119,12 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu, onHold 
       selected = current;
       const label = tabs.get(current)?.label || '';
       triggerLabel.textContent = label;
+      trigger.querySelector('.link-tab-kind')?.remove();
+      if (tabs.has(current)) {
+        const icon = glyph(tabIcon(tabs.get(current).source));
+        icon.classList.add('link-tab-kind');
+        trigger.prepend(icon);
+      }
       trigger.setAttribute('aria-label', t('rightPanelTabs') + ' · ' + label);
       strip.replaceChildren(...rows(false));
       fit();

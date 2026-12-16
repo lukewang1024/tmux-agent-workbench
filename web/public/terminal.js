@@ -613,6 +613,7 @@ export class TerminalView {
     else if (current.taking) state = 'enablingInput';
     else if (occupied === 'busy') state = 'terminalInputBusy';
     else if (occupied) state = available ? 'terminalInputTakeover' : 'terminalInputHeld';
+    else if (current.ready && current.canControl === false) state = 'terminalControlViewOnly';
     const status = t(state);
     const pending = Boolean(current.release || current.taking);
     const visibleState = current.ready && !pending ? t(writable ? 'inputEnabled' : 'watching') : status;

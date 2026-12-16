@@ -348,6 +348,7 @@
     "releaseInput": "Release input",
     "releasingInput": "Releasing input…",
     "terminalInputHeld": "In use",
+    "terminalControlViewOnly": "You have view-only access to this terminal",
     "terminalInputTakeover": "In use · Take over",
     "terminalInputBusy": "Input busy",
     "takeTerminalControl": "Take control",

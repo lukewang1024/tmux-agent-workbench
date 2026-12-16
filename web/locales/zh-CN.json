@@ -348,6 +348,7 @@
     "releaseInput": "释放输入",
     "releasingInput": "正在释放输入…",
     "terminalInputHeld": "其他设备控制中",
+    "terminalControlViewOnly": "你对此终端只有查看权限",
     "terminalInputTakeover": "控制中 · 接管",
     "terminalInputBusy": "输入忙",
     "takeTerminalControl": "接管输入",

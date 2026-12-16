@@ -190,6 +190,7 @@ test('message file and preview tab actions save node-bound favorites through the
   });
   await link.click();
   const tab = page.locator('#link-tabs').getByRole('tab', { name: 'Local file' });
+  assert.equal(await tab.locator('use').getAttribute('href'), '#icon-file');
   await tab.click({ button: 'right' });
   const duplicate = page.waitForResponse((response) => response.url().endsWith('/api/favorites')
     && response.request().method() === 'POST');

@@ -3914,6 +3914,14 @@ test('a created Terminal opens the authoritative pane once its Session appears',
     windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
   let publish = false;
   let writes = 0;
+  const taken = Promise.withResolvers();
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    socket.onMessage((message) => {
+      const packet = JSON.parse(message);
+      if (packet.type === 'take') { taken.resolve(packet); socket.send(JSON.stringify({ writable: true })); }
+    });
+    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, control: null, canControl: true }));
+  });
   await page.route('**/api/**', (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/session') return route.continue();
@@ -3942,9 +3950,127 @@ test('a created Terminal opens the authoritative pane once its Session appears',
     publish = true;
     await page.locator('#detail-name').getByText(shell.title, { exact: true }).waitFor();
     await page.locator('#term').waitFor();
+    assert.deepEqual(await taken.promise, { type: 'take' });
+    await sessionActions(page).getByRole('button', { name: 'Release input' }).waitFor();
     assert.equal(await page.locator('#detail-session-pane').evaluate((button) => button.value), pane.key);
     await progress.waitFor({ state: 'hidden' });
     assert.equal(writes, 1);
+  } finally { await page.close(); }
+});
+
+test('creating a real tmux session immediately acquires its input lease', { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-create-terminal-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const { origin, browser } = await fixture(t, undefined, { local });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(8000);
+  await page.route('**/api/workspace*', async (route) => {
+    const panes = await local.panes().catch(() => []);
+    const sessions = panes.map((pane) => ({ id: pane.session, title: 'Created shell', pane, agentCount: 0,
+      windows: [{ id: pane.window, index: pane.windowIndex, title: pane.windowName, panes: [pane] }] }));
+    await route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
+      terminalSessionCreation: true, sessions, agents: [] }] } });
+  });
+  try {
+    await page.goto(origin + '/sessions');
+    await page.locator('#new-agent').click();
+    const form = page.locator('#sheet-body');
+    await form.getByRole('button', { name: 'Session', exact: true }).click();
+    await form.getByRole('textbox', { name: 'Session name' }).fill('Created shell');
+    await form.getByRole('button', { name: 'Create Session', exact: true }).click();
+    await sessionActions(page).getByRole('button', { name: 'Release input' }).waitFor();
+    const panes = await local.panes();
+    assert.equal(panes.length, 1);
+    await page.locator('#term-screen .xterm-helper-textarea').fill('echo verified-created-shell');
+    await page.keyboard.press('Enter');
+    await t.waitFor(async () => assert.match(await tmux('capture-pane', '-p', '-t', panes[0].pane), /verified-created-shell/), { timeout: 5000, interval: 100 });
+  } finally { await page.close(); }
+});
+
+test('new terminal never takes an occupied or view-only lease', { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.14', pane: '%3', window: '@4', session: '$5', cols: 80, rows: 24,
+    windowName: 'Shell', windowIndex: 1, index: 0, owned: true };
+  const shell = { id: pane.session, title: 'Lease fixture', pane, agentCount: 0,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  for (const [control, canControl, label] of [['busy', true, 'Input busy'], [null, false, 'You have view-only access to this terminal']]) {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6000);
+    let publish = false;
+    const takes = [];
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
+        terminalSessionCreation: true, sessions: publish ? [shell] : [], agents: [] }] } });
+      if (pathname === '/api/sessions') { publish = true; return route.fulfill({ status: 201, json: pane }); }
+      return route.fulfill({ json: {} });
+    });
+    await page.routeWebSocket('**/api/terminal?*', (socket) => {
+      socket.onMessage((message) => { if (JSON.parse(message).type === 'take') takes.push(message); });
+      socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, control, canControl }));
+    });
+    try {
+      await page.goto(origin + '/sessions');
+      await page.locator('#new-agent').click();
+      const form = page.locator('#sheet-body');
+      await form.getByRole('button', { name: 'Session', exact: true }).click();
+      await form.getByRole('textbox', { name: 'Session name' }).fill(shell.title);
+      await form.getByRole('button', { name: 'Create Session', exact: true }).click();
+      const controlButton = sessionActions(page).locator('[data-terminal-control]');
+      await controlButton.waitFor();
+      await t.waitFor(async () => assert.equal(await controlButton.getAttribute('aria-label'), label), { timeout: 6000, interval: 50 });
+      assert.equal(await controlButton.isDisabled(), true);
+      assert.deepEqual(takes, []);
+    } finally { await page.close(); }
+  }
+});
+
+test('workspace shortcuts escape the focused terminal without entering the pane', { skip: !playwright, timeout: 40_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-shortcuts-'));
+  const socketPath = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socketPath, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket: socketPath });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const id = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'fixture', '-x', '100', '-y', '35', '/bin/sh', '-i');
+  const pane = (await local.panes()).find((item) => item.pane === id);
+  const session = { id: pane.session, title: 'Shortcut shell', pane,
+    windows: [{ id: pane.window, index: pane.windowIndex, title: 'Shell', panes: [pane] }] };
+  const original = local.request.bind(local);
+  local.request = (method, args) => ['open', 'read', 'resize', 'close', 'input', 'scroll'].includes(method) ? original(method, args) : {};
+  const { origin, browser } = await fixture(t, undefined, { local });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel' });
+    Object.defineProperty(navigator, 'userAgentData', { value: undefined });
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (data) {
+      if (String(this.url).includes('/api/terminal') && JSON.parse(data).type === 'input') throw new Error('Unexpected terminal input');
+      return send.call(this, data);
+    };
+  });
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+  try {
+    for (const [key, destination] of [['1', 'agents'], ['2', 'kanban'], ['3', 'sessions'], ['4', 'favorites']]) {
+      await page.goto(origin + '/sessions');
+      await page.locator('#groups').getByText(session.title, { exact: true }).click();
+      if (!await page.locator('#groups .pane-row').count()) await page.locator('#groups .session-toggle').click();
+      await page.locator('#groups .pane-row').click();
+      await sessionActions(page).getByRole('button', { name: 'Enable input' }).click();
+      await sessionActions(page).getByRole('button', { name: 'Release input' }).waitFor();
+      await page.locator('#term-screen .xterm-helper-textarea').focus();
+      await page.keyboard.press('Meta+' + key);
+      await page.waitForFunction((expected) => document.querySelector('.workspace')?.dataset.module === expected, destination);
+    }
+    assert.deepEqual(errors, []);
   } finally { await page.close(); }
 });
 
@@ -4907,6 +5033,7 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
     return [line.getCell(1).getWidth(), line.getCell(3).getWidth(), line.getCell(7).getChars(), joined.getCell(7).getChars()];
   }), [2, 2, '│', '│']);
   const terminalTab = page.locator('#link-panel [role="tab"][id="' + await terminal.getAttribute('aria-labelledby') + '"]');
+  assert.equal(await terminalTab.locator('use').getAttribute('href'), '#icon-terminal');
   function point(col, row, columnOffset = .5) {
     return terminal.locator('.xterm-screen').evaluate((element, { col, row, columnOffset }) => {
       const { x, y, width, height } = element.getBoundingClientRect();
@@ -4939,6 +5066,7 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   await page.keyboard.up('Control');
   const previewTab = page.getByRole('tab', { name: 'docs.github.com' });
   await previewTab.waitFor();
+  assert.equal(await previewTab.locator('use').getAttribute('href'), '#icon-link');
   assert.equal(await previewTab.getAttribute('aria-selected'), 'true');
   assert.equal(await page.locator('#open-link-browser').getAttribute('href'), preview);
   assert.equal(await actions.isVisible(), false);
@@ -9244,7 +9372,7 @@ test('related task cards support desktop and touch navigation in the board and w
   }
 });
 
-test('responsive tmux terminal keeps a stable grid and hides transient scrollbars', { skip: !playwright, timeout: 80_000 }, async (t) => {
+test('responsive tmux terminal keeps a stable grid and visible history scrollbar', { skip: !playwright, timeout: 80_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-stability-'));
   const socket = join(directory, 'tmux.sock');
   const run = promisify(execFile);
@@ -9281,6 +9409,16 @@ test('responsive tmux terminal keeps a stable grid and hides transient scrollbar
       await tmux('send-keys', '-t', id, "i=0; while [ $i -lt 160 ]; do i=$((i + 1)); printf 'probe-%03d\\n' $i; done", 'Enter');
       await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 60);
       await page.waitForTimeout(600);
+      if (!mobile) {
+        const thumb = page.locator('#term-screen .xterm-scrollable-element > .scrollbar.vertical > .slider');
+        const bounds = await thumb.boundingBox();
+        assert.ok(bounds && bounds.height > 0, 'history thumb is available to drag');
+        await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(bounds.x + bounds.width / 2, bounds.y - 50, { steps: 8 });
+        await page.mouse.up();
+        await page.waitForFunction(() => window.testTerminal.buffer.active.viewportY < window.testTerminal.buffer.active.baseY);
+      }
       await page.evaluate(() => {
         window.stabilitySamples = [];
         window.captureStability = true;
@@ -9313,7 +9451,7 @@ test('responsive tmux terminal keeps a stable grid and hides transient scrollbar
       await page.waitForTimeout(500);
       const samples = await page.evaluate(() => { window.captureStability = false; return window.stabilitySamples; });
       assert.ok(samples.length > 50, 'sample continuous animation frames');
-      assert.ok(samples.every((sample) => !sample.visibleBar && sample.scrollbarWidth === 'none'), 'responsive view should not flash a scrollbar or reserve its gutter');
+      assert.ok(samples.every((sample) => sample.visibleBar), 'history scrollbar stays visible without flashing');
       assert.ok(samples.every((sample) => sample.font >= 12.9 && sample.gridWidth > 200 && sample.gridHeight > 100), 'terminal grid and text remain readable');
       await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'),
         await page.evaluate(() => `${window.testTerminal.cols}x${window.testTerminal.rows}`)), { timeout: 5000, interval: 100 });

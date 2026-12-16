@@ -5536,6 +5536,7 @@ function createShell(kind, payload, form, profile) {
         paintWorkspace();
         save('pushState', true, null, true);
       } else openRecord(item, { target: 'sessions', node: scope === 'all' ? scope : machine.id });
+      if (!profile && canWrite()) terminalView.takeInput();
     },
   });
 }
@@ -6152,6 +6153,18 @@ function handleCloseView(event) {
 
 document.addEventListener('keydown', (event) => {
   if (isAppWindow() && handleCloseView(event)) event.stopPropagation();
+}, { capture: true });
+
+// Xterm consumes key events before they bubble to workspace navigation.
+// Handle only the workspace shortcuts here and never send them to the pane.
+document.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || !signedIn || disconnected || event.repeat || hasOpenDialog()
+      || !event.target.closest?.('.terminal-screen, .side-terminal, .terminal-actions')) return;
+  const match = Object.entries(shortcuts.navigation).find(([, shortcut]) => shortcut.matches(event));
+  if (!match || !canNavigate(match[0])) return;
+  event.preventDefault();
+  event.stopPropagation();
+  navigate(match[0]);
 }, { capture: true });
 
 document.addEventListener('keydown', (event) => {
