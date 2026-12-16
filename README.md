@@ -306,8 +306,8 @@ agent_sort = "grouped" # grouped or prioritized
 # strategy = "semantic"
 
 [notifications]
-enabled = true
-sound = true
+enabled = true # native desktop alerts and their click actions
+sound = true # Workbench/OpenPeon sound on the rendering host
 style = "overlay" # overlay or system; Linux uses notify-send
 volume = 1.0
 no_repeat = true
@@ -322,6 +322,28 @@ mute_request = false
 bind = "127.0.0.1"
 port = 19999
 ```
+
+For a Web-only workflow, set both `enabled = false` and `sound = false` in
+`[notifications]`. Run `tmux-agent-workbench config check` and
+`tmux-agent-workbench reload` on each tmux server where you want the daemon to
+apply it. Restore the previous values and reload to turn native alerts back
+on. Both settings default to `true` when omitted.
+
+`enabled = false` stops the daemon from showing or forwarding desktop alerts
+through the SSH client or legacy notification relay. The receiving client or
+relay also reads its own machine's config at delivery time, including on a live
+connection from an older host. Use `sound = false` on each host that plays
+Workbench sounds, including a relay receiver when alerts remain enabled.
+The current SSH client, macOS overlay, Linux desktop action, and relay handlers
+check the setting when clicked. Toasts already posted by the Windows companion
+or older builds may still have their original actions. If both ends of a
+connection predate the checks, update the sender or receiver to apply the
+preference there.
+
+Workbench Web completion notifications and push subscriptions have their own
+settings. Agent hooks, attention, Kanban tasks, confirmations, and message
+delivery remain available with native alerts off. Standalone notification
+tools such as Peon Ping use their own configuration.
 
 Sidebars share one core-maintained inventory, including team information,
 session branches, visibility and appearance. Routine inventory queries are

@@ -547,6 +547,7 @@ fn spawn_linux_notification(title: &str, body: &str, agent: &AgentSnapshot) -> R
         } else {
             command.args([
                 "focus",
+                "--notification",
                 "--session",
                 &target.session_id,
                 "--window",
@@ -833,10 +834,58 @@ mod tests {
                 }
                 // The same refresh is used immediately before client dequeue.
                 h.pipeline
-                    .refresh(1_001, &[blocked], &mut h.clients, &mut h.relay);
+                    .refresh(1_001, &[blocked], true, &mut h.clients, &mut h.relay);
                 assert!(h.clients.pending_events().is_empty());
                 assert!(h.relay.pending_event_ids().is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn muted_native_outputs_drop_pending_deliveries_without_acknowledging_attention() {
+        for remote in [false, true] {
+            let mut h = TestPipeline::default();
+            let endpoint = remote.then(|| h.connect(0));
+            let mut backend = FakeBackend::default();
+            let mut config = Config::default();
+            let agents = [agent(AttentionKind::Done, false, false)];
+            h.dispatch(0, &agents, &config, &mut backend);
+            h.dispatch(1_000, &agents, &config, &mut backend);
+            assert_eq!(
+                h.clients.pending_events().len() + h.relay.pending_event_ids().len(),
+                1
+            );
+
+            config.notifications.enabled = false;
+            config.notifications.sound = false;
+            backend = FakeBackend::default();
+            // A heartbeat can arrive immediately after reload, before the
+            // daemon's next dispatch. It must not drain an old delivery.
+            h.pipeline
+                .refresh(1_001, &agents, false, &mut h.clients, &mut h.relay);
+            if let Some(endpoint) = endpoint {
+                assert!(h.clients.take_pending(&endpoint, 1_001).unwrap().is_empty());
+            }
+            assert!(h.relay.pending_event_ids().is_empty());
+            let seen = h.pipeline.dispatch(
+                1_001,
+                &agents,
+                &config,
+                crate::notification_pipeline::DeliveryTargets {
+                    clients: &mut h.clients,
+                    relay: &mut h.relay,
+                    local: &mut backend,
+                },
+            );
+            assert!(seen.is_empty());
+            assert!(backend.sounds.is_empty());
+            assert_eq!(backend.desktops, 0);
+
+            let config = Config::default();
+            h.dispatch(1_002, &agents, &config, &mut backend);
+            assert!(h.clients.pending_events().is_empty());
+            assert!(h.relay.pending_event_ids().is_empty());
+            assert_eq!(backend.desktops, 0);
         }
     }
 

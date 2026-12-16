@@ -844,9 +844,13 @@ fn restore_notifications(state: &mut State, now_ms: u64) {
 
 fn refresh_notifications(state: &mut State, now_ms: u64) {
     let agents = state.detector.machine_snapshots();
-    state
-        .notifications
-        .refresh(now_ms, &agents, &mut state.clients, &mut state.relay_sender);
+    state.notifications.refresh(
+        now_ms,
+        &agents,
+        state.config.notifications.enabled,
+        &mut state.clients,
+        &mut state.relay_sender,
+    );
 }
 
 fn dispatch_notifications(state: &mut State, now_ms: u64) {
@@ -1444,6 +1448,10 @@ fn handle(
         }),
         "client.attachment" => parse_params::<ClientAttachmentParams>(request.params).and_then(|params| {
             let state = state.read().expect("state poisoned");
+            // Older client serve processes also resolve notification clicks here.
+            if !state.config.notifications.enabled {
+                return Err("native desktop notifications are disabled".into());
+            }
             let attachment = state.clients.attachment(&params.endpoint_id)?;
             Ok(json!({"attachment": attachment}))
         }),
@@ -1501,6 +1509,9 @@ fn handle(
                 let changed = low_churn != state.config.detection.low_process_churn;
                 state.config = config;
                 state.manifests = manifests;
+                if !state.config.notifications.enabled {
+                    refresh_notifications(&mut state, now_unix_ms());
+                }
                 if changed {
                     state.detector.wake();
                     state.attached_focus.last_sync = None;

@@ -603,6 +603,8 @@ enum Command {
     },
     #[command(hide = true)]
     Focus {
+        #[arg(long, hide = true)]
+        notification: bool,
         #[arg(long)]
         client: Option<String>,
         #[arg(long)]
@@ -673,6 +675,10 @@ enum ClientCommand {
         bind: String,
         #[arg(long)]
         session: Option<String>,
+    },
+    #[command(hide = true)]
+    NotificationEnabled {
+        config_file: PathBuf,
     },
 }
 
@@ -1242,8 +1248,12 @@ fn termux_click_action(
     let directory = paths.runtime_dir.join("notification-actions");
     fs::create_dir_all(&directory)?;
     let action = directory.join(event_id);
+    let executable = std::env::current_exe()?;
+    let config = paths.config_file();
     let script = format!(
-        "#!/system/bin/sh\n{} start --user 0 -n com.termux/.app.TermuxActivity >/dev/null 2>&1\n: > {}\n",
+        "#!/system/bin/sh\nif {} client notification-enabled {} >/dev/null 2>&1; then\n  {} start --user 0 -n com.termux/.app.TermuxActivity >/dev/null 2>&1\n  : > {}\nfi\n",
+        shell_quote(&executable.to_string_lossy()),
+        shell_quote(&config.to_string_lossy()),
         shell_quote(&am.to_string_lossy()),
         shell_quote(&click.to_string_lossy())
     );
@@ -1512,6 +1522,8 @@ fn client_attach(
         if let Some(stdin) = control.child.stdin.as_mut() {
             for (event_id, target) in &event_targets {
                 if fs::remove_file(click_path(paths, &format!("{endpoint_id}.{event_id}"))).is_ok()
+                    && Config::load(&paths.config_file())
+                        .is_ok_and(|config| config.notifications.enabled)
                 {
                     write_frame(
                         &mut *stdin,
@@ -1951,6 +1963,11 @@ fn platform_notify(
     title: &str,
     body: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Read on the output worker so an already-attached client can mute an
+    // older host without disconnecting or delaying its heartbeat.
+    if !Config::load(&paths.config_file())?.notifications.enabled {
+        return Ok(());
+    }
     validate_safe_name(event_id, "event id")?;
     let mut command = if std::env::var_os("TERMUX_VERSION").is_some() {
         let am = command_path("am").ok_or("Android activity manager is unavailable")?;
@@ -2152,6 +2169,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             ClientCommand::Serve => client_serve(&paths)?,
             ClientCommand::Status => client_status(&paths)?,
+            ClientCommand::NotificationEnabled { config_file } => {
+                if !Config::load(&config_file)?.notifications.enabled {
+                    return Err("native desktop notifications are disabled".into());
+                }
+            }
             ClientCommand::Setup { platform } => client_setup(&paths, platform.as_deref())?,
             ClientCommand::Attach {
                 ssh_host,
@@ -3048,18 +3070,26 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tmux_socket,
                 session_id,
                 pane_id,
-            } => tmux_agent_workbench::relay::focus_click(
-                &paths,
-                &remote_id,
-                &tmux_socket,
-                &session_id,
-                &pane_id,
-            )?,
+            } => {
+                if Config::load(&paths.config_file())?.notifications.enabled {
+                    tmux_agent_workbench::relay::focus_click(
+                        &paths,
+                        &remote_id,
+                        &tmux_socket,
+                        &session_id,
+                        &pane_id,
+                    )?;
+                }
+            }
             RelayCommand::FocusTarget {
                 tmux_socket,
                 session_id,
                 pane_id,
-            } => tmux_agent_workbench::relay::focus_target(&tmux_socket, &session_id, &pane_id)?,
+            } => {
+                if Config::load(&paths.config_file())?.notifications.enabled {
+                    tmux_agent_workbench::relay::focus_target(&tmux_socket, &session_id, &pane_id)?;
+                }
+            }
             RelayCommand::Probe { endpoint } => tmux_agent_workbench::relay::probe(&endpoint)?,
         },
         Command::Agent {
@@ -3126,20 +3156,25 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         Command::Focus {
+            notification,
             client,
             session,
             window,
             pane,
             source_pane,
             responsive,
-        } => focus_target(
-            &session,
-            window.as_deref(),
-            pane.as_deref(),
-            source_pane.as_deref(),
-            responsive,
-            client.as_deref(),
-        )?,
+        } => {
+            if !notification || Config::load(&paths.config_file())?.notifications.enabled {
+                focus_target(
+                    &session,
+                    window.as_deref(),
+                    pane.as_deref(),
+                    source_pane.as_deref(),
+                    responsive,
+                    client.as_deref(),
+                )?;
+            }
+        }
         Command::SidebarControl {
             action,
             target,

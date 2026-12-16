@@ -251,14 +251,9 @@ pub fn serve(paths: &Paths, config: &Config) -> Result<(), Box<dyn std::error::E
     let mut backend = SystemBackend::new(paths);
     for stream in listener.incoming() {
         let response = match stream {
-            Ok(mut stream) => handle_connection(
-                &mut stream,
-                &paths.relay_file(),
-                &mut limits,
-                &mut seen,
-                config,
-                &mut backend,
-            ),
+            Ok(mut stream) => {
+                handle_connection(&mut stream, paths, &mut limits, &mut seen, &mut backend)
+            }
             Err(error) => {
                 eprintln!("tmux-agent-workbench relay: accept failed: {error}");
                 continue;
@@ -274,10 +269,9 @@ pub fn serve(paths: &Paths, config: &Config) -> Result<(), Box<dyn std::error::E
 
 fn handle_connection<B: NotificationBackend>(
     stream: &mut TcpStream,
-    store_path: &Path,
+    paths: &Paths,
     limits: &mut HashMap<String, TokenBucket>,
     seen: &mut HashMap<String, u64>,
-    config: &Config,
     backend: &mut B,
 ) -> Result<(), String> {
     let mut stream =
@@ -291,7 +285,7 @@ fn handle_connection<B: NotificationBackend>(
         write_http(&mut stream, 404, "not found").map_err(|e| e.to_string())?;
         return Ok(());
     }
-    let store = load_store(store_path).map_err(|error| error.to_string())?;
+    let store = load_store(&paths.relay_file()).map_err(|error| error.to_string())?;
     let Some(pairing) = store
         .pairings
         .iter()
@@ -326,7 +320,12 @@ fn handle_connection<B: NotificationBackend>(
         return Ok(());
     }
     let event_id = event.event_id.clone();
-    deliver_event(event, config, backend)?;
+    // Keep the listener and pairing intact across notification policy changes.
+    // Read at delivery so an older sender cannot bypass the receiver's policy.
+    match Config::load(&paths.config_file()) {
+        Ok(config) => deliver_event(event, &config, backend)?,
+        Err(error) => eprintln!("tmux-agent-workbench relay: notification skipped: {error}"),
+    }
     seen.insert(event_id, now);
     write_http(&mut stream, 202, "accepted").map_err(|e| e.to_string())?;
     Ok(())
@@ -1222,7 +1221,7 @@ mod tests {
 
     fn round_trip(
         request: Vec<u8>,
-        store_path: &Path,
+        paths: &Paths,
         limits: &mut HashMap<String, TokenBucket>,
         seen: &mut HashMap<String, u64>,
         backend: &mut FakeBackend,
@@ -1237,11 +1236,18 @@ mod tests {
             response
         });
         let (mut stream, _) = listener.accept().unwrap();
-        let mut config = Config::default();
-        config.notifications.sound = false;
-        let _ = handle_connection(&mut stream, store_path, limits, seen, &config, backend);
+        let _ = handle_connection(&mut stream, paths, limits, seen, backend);
         drop(stream);
         client.join().unwrap()
+    }
+
+    fn test_paths(root: &Path) -> Paths {
+        Paths {
+            config_dir: root.into(),
+            runtime_dir: root.into(),
+            state_dir: root.into(),
+            cache_dir: root.into(),
+        }
     }
 
     #[test]
@@ -1438,8 +1444,8 @@ mod tests {
     #[test]
     fn http_relay_authenticates_delivers_and_deduplicates_events() {
         let temp = tempfile::tempdir().unwrap();
-        let store_path = temp.path().join("relay.toml");
-        let token = relay_store(&store_path);
+        let paths = test_paths(temp.path());
+        let token = relay_store(&paths.relay_file());
         let body = serde_json::to_vec(&event()).unwrap();
         let mut limits = HashMap::new();
         let mut seen = HashMap::new();
@@ -1447,7 +1453,7 @@ mod tests {
 
         let unauthorized = round_trip(
             http_request(&"b".repeat(64), &body),
-            &store_path,
+            &paths,
             &mut limits,
             &mut seen,
             &mut backend,
@@ -1457,7 +1463,7 @@ mod tests {
 
         let accepted = round_trip(
             http_request(&token, &body),
-            &store_path,
+            &paths,
             &mut limits,
             &mut seen,
             &mut backend,
@@ -1467,7 +1473,7 @@ mod tests {
 
         let duplicate = round_trip(
             http_request(&token, &body),
-            &store_path,
+            &paths,
             &mut limits,
             &mut seen,
             &mut backend,
@@ -1479,15 +1485,15 @@ mod tests {
     #[test]
     fn http_relay_rejects_payload_over_16_kib() {
         let temp = tempfile::tempdir().unwrap();
-        let store_path = temp.path().join("relay.toml");
-        let token = relay_store(&store_path);
+        let paths = test_paths(temp.path());
+        let token = relay_store(&paths.relay_file());
         let mut limits = HashMap::new();
         let mut seen = HashMap::new();
         let mut backend = FakeBackend::default();
         let mut oversized = http_request(&token, &vec![b'x'; MAX_PAYLOAD + 1]);
         let header_end = find_bytes(&oversized, b"\r\n\r\n").unwrap() + 4;
         oversized.truncate(header_end);
-        let response = round_trip(oversized, &store_path, &mut limits, &mut seen, &mut backend);
+        let response = round_trip(oversized, &paths, &mut limits, &mut seen, &mut backend);
         assert!(response.starts_with("HTTP/1.1 413"));
         assert_eq!(backend.desktops, 0);
     }

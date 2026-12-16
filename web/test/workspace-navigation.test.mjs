@@ -9995,7 +9995,7 @@ for (const mobile of [false, true]) test('active chat acknowledges only the obse
   assert.equal(background.state, 'done');
 });
 
-test('chat and terminal retire real tmux completion events while an unrelated Agent stays done', {
+test('chat and terminal retire real tmux completion events with native alerts muted while an unrelated Agent stays done', {
   skip: !playwright || !process.env.WORKBENCH_TEST_CORE || !process.env.WORKBENCH_TEST_AGENT,
   timeout: 65_000,
 }, async (t) => {
@@ -10010,6 +10010,9 @@ test('chat and terminal retire real tmux completion events while an unrelated Ag
   const local = new LocalNode({ socket, core });
   Object.assign(local.env, { XDG_RUNTIME_DIR: runtime, XDG_STATE_HOME: join(directory, 'state'),
     XDG_CONFIG_HOME: join(directory, 'config'), TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket, WORKBENCH_FIXTURE_SECONDS: '120' });
+  const nativeSettings = join(local.env.XDG_CONFIG_HOME, 'tmux-agent-workbench');
+  await mkdir(nativeSettings, { recursive: true });
+  await writeFile(join(nativeSettings, 'config.toml'), '[notifications]\nenabled = false\nsound = false\n');
   const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { env: local.env, timeout: 5000 })).stdout.trim();
   let daemon, controller, connector;
   t.after(async () => {
