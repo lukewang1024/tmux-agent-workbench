@@ -4068,7 +4068,11 @@ test('workspace shortcuts escape the focused terminal without entering the pane'
       await page.locator('#groups .pane-row').click();
       await sessionActions(page).getByRole('button', { name: 'Enable input' }).click();
       await sessionActions(page).getByRole('button', { name: 'Release input' }).waitFor();
+      await page.locator('#term-screen .terminal-initial').waitFor({ state: 'detached' });
       await page.locator('#term-screen .xterm-helper-textarea').focus();
+      assert.equal(await page.locator('#term-screen .xterm-helper-textarea').evaluate((element) => element === document.activeElement), true);
+      assert.equal(await page.evaluate((digit) => document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+        { key: digit, metaKey: true, repeat: true, bubbles: true, cancelable: true })), key), false, 'repeated shortcut is consumed without typing');
       await page.keyboard.press('Meta+' + key);
       await page.waitForFunction((expected) => document.querySelector('.workspace')?.dataset.module === expected, destination);
     }
@@ -4081,7 +4085,9 @@ test('workspace shortcuts escape the focused terminal without entering the pane'
     }
     await previewActions(page).getByRole('button', { name: 'Enable input' }).click();
     await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
+    await page.locator('#link-panel .terminal-initial').waitFor({ state: 'detached' });
     await page.locator('#link-panel .xterm-helper-textarea').focus();
+    assert.equal(await page.locator('#link-panel .xterm-helper-textarea').evaluate((element) => element === document.activeElement), true);
     await page.keyboard.press('Meta+3');
     await page.waitForFunction(() => document.querySelector('.workspace')?.dataset.module === 'sessions');
     assert.deepEqual(errors, []);

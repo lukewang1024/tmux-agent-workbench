@@ -6158,13 +6158,13 @@ document.addEventListener('keydown', (event) => {
 // Xterm consumes key events before they bubble to workspace navigation.
 // Handle only the workspace shortcuts here and never send them to the pane.
 document.addEventListener('keydown', (event) => {
-  if (event.defaultPrevented || !signedIn || disconnected || event.repeat || hasOpenDialog()
-      || !event.target.closest?.('.terminal-screen, .side-terminal, .terminal-actions')) return;
+  if (event.defaultPrevented || !signedIn || disconnected || hasOpenDialog()
+      || !event.target.closest?.('.terminal-screen, .side-terminal, .terminal-actions, .terminal-input-row')) return;
   const match = Object.entries(shortcuts.navigation).find(([, shortcut]) => shortcut.matches(event));
-  if (!match || !canNavigate(match[0])) return;
+  if (!match) return;
   event.preventDefault();
   event.stopPropagation();
-  navigate(match[0]);
+  if (!event.repeat && canNavigate(match[0])) navigate(match[0]);
 }, { capture: true });
 
 document.addEventListener('keydown', (event) => {
