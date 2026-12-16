@@ -351,6 +351,8 @@ export class TerminalView {
     this.#screen.removeAttribute('data-zoomed');
     this.#screen.removeAttribute('data-fixed-grid');
     this.#screen.removeAttribute('data-resize-pending');
+    this.#screen.removeAttribute('data-responsive');
+    this.#root.removeAttribute('data-controlling');
     this.#screen.removeAttribute('data-tmux-mode');
     this.#widthHint.hidden = true;
     this.#retryView.hidden = true;
@@ -493,6 +495,7 @@ export class TerminalView {
   #paint(message) {
     const current = this.#current;
     const writable = current.writable && !current.release;
+    this.#root.toggleAttribute('data-controlling', writable);
     const occupied = current.ready && !writable && current.control;
     const available = current.ready && current.canControl !== false && !current.taking && !current.release;
     const t = this.#options.translate;
@@ -582,7 +585,9 @@ export class TerminalView {
 
   #fit(current) {
     clearTimeout(current.resizeTimer);
-    if (this.#current !== current || current.viewBusy) return;
+    // Keep the last readable grid while a socket reconnects. Fitting an old
+    // tmux grid into a transiently short viewport can shrink it to a speck.
+    if (this.#current !== current || current.viewBusy || !current.ready) return;
     if (current.magnification !== 1) {
       this.#sizeZoomSurface(current);
       return;
@@ -602,7 +607,9 @@ export class TerminalView {
     const tooSmall = minimum && (minimum.cols < mobileColumns || minimum.rows < minimumRows);
     if (tooSmall) canResize = false;
     const proposedMobile = mobile && canResize && gridCapacity({ surface: available, xterm }, normalFontSize);
-    const proposedDesktop = !mobile && canResize && current.exclusiveView && gridCapacity(current, normalFontSize);
+    // The surface may temporarily retain the old grid while tmux resizes.
+    // Its width is therefore an output of layout, not a reliable input.
+    const proposedDesktop = !mobile && canResize && current.exclusiveView && gridCapacity({ surface: available, xterm }, normalFontSize);
     const proposedGrid = proposedMobile || proposedDesktop;
     const awaitingMobileResize = proposedGrid && (proposedGrid.cols < xterm.cols || proposedGrid.rows < xterm.rows);
     const fixedMobile = current.ready && mobile && !canResize;
@@ -616,6 +623,7 @@ export class TerminalView {
         ? 'terminalWidthUnavailable' : 'terminalWidthEnableInput';
     this.#widthHint.hidden = !fixedMobile;
     if (!this.#widthHint.hidden) this.#widthHint.textContent = this.#options.translate(hint);
+    this.#screen.toggleAttribute('data-responsive', Boolean(current.exclusiveView && canResize));
     this.#screen.toggleAttribute('data-fixed-grid', fixedMobile);
     this.#screen.toggleAttribute('data-resize-pending', Boolean(awaitingMobileResize));
     if (!fixedMobile && !awaitingMobileResize) {
@@ -636,14 +644,14 @@ export class TerminalView {
         fontSize = fitGridFont(current, xterm.cols, xterm.rows, 20);
       } else {
         const minCols = mobile ? mobileColumns : minimumColumns;
-        let proposed = mobile ? proposedMobile : gridCapacity(current, normalFontSize);
+        let proposed = mobile ? proposedMobile : current.exclusiveView ? proposedDesktop : gridCapacity(current, normalFontSize);
         if (!proposed) {
           xterm.options.lineHeight = 1;
           setFontSize(xterm, normalFontSize);
           proposed = fit.proposeDimensions();
         }
         if (proposed && (proposed.cols < minCols || proposed.rows < minimumRows)) {
-          const fitting = mobile ? { ...current, surface: available } : current;
+          const fitting = mobile || current.exclusiveView ? { ...current, surface: available } : current;
           fontSize = fitGridFont(fitting, minCols, minimumRows, normalFontSize);
           proposed = gridCapacity(fitting, fontSize) || fit.proposeDimensions();
         }

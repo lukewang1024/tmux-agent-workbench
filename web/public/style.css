@@ -778,6 +778,11 @@ a.kanban-task-source { color: var(--accent); }
 .side-terminal-error { margin: 0; }
 .terminal-screen { flex: 1; min-width: 0; min-height: 0; margin: 0; overflow: clip; padding: 5px; touch-action: pan-x pan-y; }
 .terminal-screen:is([data-fixed-grid], [data-resize-pending]) { overflow: auto; overscroll-behavior: contain; touch-action: none; }
+/* Keep the scrollable surface and history gestures without a changing gutter. */
+.terminal-panel[data-controlling] .terminal-screen, .terminal-screen[data-responsive] { scrollbar-width: none; }
+.terminal-panel[data-controlling] .terminal-screen::-webkit-scrollbar, .terminal-screen[data-responsive]::-webkit-scrollbar { display: none; }
+.terminal-panel[data-controlling] .terminal-screen .xterm-scrollable-element > .scrollbar,
+.terminal-screen[data-responsive] .xterm-scrollable-element > .scrollbar { visibility: hidden !important; }
 @media (pointer: coarse) { .terminal-screen { touch-action: none; } }
 .terminal-width-hint { flex: none; margin: 0; padding: 5px 8px; font-size: 12px; line-height: 1.3; color: var(--terminal-ink); }
 .terminal-width-hint[hidden] { display: none; }

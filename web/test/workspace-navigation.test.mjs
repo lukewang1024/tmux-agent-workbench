@@ -9228,3 +9228,91 @@ test('related task cards support desktop and touch navigation in the board and w
     }
   }
 });
+
+test('responsive tmux terminal keeps a stable grid and hides transient scrollbars', { skip: !playwright, timeout: 80_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-stability-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const id = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'fixture', '-x', '100', '-y', '35', '/bin/sh', '-i');
+  const pane = (await local.panes()).find((item) => item.pane === id);
+  const session = { id: pane.session, title: 'Stability fixture', pane, windows: [{ id: pane.window, index: pane.windowIndex, title: 'Stability fixture', panes: [pane] }] };
+  const original = local.request.bind(local);
+  local.request = (method, args) => ['open', 'read', 'resize', 'close', 'input', 'scroll'].includes(method) ? original(method, args) : {};
+  const { origin, browser } = await fixture(t, undefined, { local });
+  for (const viewport of [{ width: 390, height: 844 }, { width: 700, height: 390 }, { width: 1440, height: 900 }]) {
+    const mobile = viewport.width < 800;
+    const page = await browser.newPage({ viewport, isMobile: mobile, hasTouch: mobile, deviceScaleFactor: mobile ? 2.75 : 1, serviceWorkers: 'block' });
+    page.setDefaultTimeout(8000);
+    try {
+      await page.addInitScript(() => {
+        const NativeWebSocket = window.WebSocket;
+        window.WebSocket = class extends NativeWebSocket {
+          constructor(url, ...args) { super(url, ...args); if (String(url).includes('/api/terminal')) window.termSocket = this; }
+        };
+        Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+          Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+        } });
+      });
+      await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+      await page.goto(origin + '/sessions');
+      await page.locator('#groups').getByText(session.title, { exact: true }).click();
+      await page.locator('#groups .pane-row').click();
+      const actions = sessionActions(page);
+      await actions.getByRole('button', { name: 'Enable input' }).click();
+      await actions.getByRole('button', { name: 'Release input' }).waitFor();
+      await tmux('send-keys', '-t', id, "i=0; while [ $i -lt 160 ]; do i=$((i + 1)); printf 'probe-%03d\\n' $i; done", 'Enter');
+      await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 60);
+      await page.waitForTimeout(600);
+      await page.evaluate(() => {
+        window.stabilitySamples = [];
+        window.captureStability = true;
+        const frame = () => {
+          if (!window.captureStability) return;
+          const screen = document.querySelector('#term-screen');
+          const bars = [...screen.querySelectorAll('.xterm-scrollable-element > .scrollbar')];
+          const grid = screen.querySelector('.xterm-screen').getBoundingClientRect();
+          window.stabilitySamples.push({ font: window.testTerminal.options.fontSize, gridWidth: grid.width, gridHeight: grid.height,
+            scrollbarWidth: getComputedStyle(screen).scrollbarWidth,
+            visibleBar: bars.some((bar) => { const style = getComputedStyle(bar); return style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > .05; }) });
+          requestAnimationFrame(frame);
+        };
+        requestAnimationFrame(frame);
+      });
+      for (let i = 0; i < 2; i++) {
+        await actions.getByRole('button', { name: 'Full screen', exact: true }).click();
+        await page.waitForTimeout(650);
+        await actions.getByRole('button', { name: 'Exit full screen', exact: true }).click();
+        await page.waitForTimeout(650);
+      }
+      await actions.getByRole('button', { name: 'Release input' }).click();
+      await actions.getByRole('button', { name: 'Enable input' }).waitFor();
+      for (let i = 0; i < 2; i++) {
+        await actions.getByRole('button', { name: 'Full screen', exact: true }).click();
+        await page.waitForTimeout(650);
+        await actions.getByRole('button', { name: 'Exit full screen', exact: true }).click();
+        await page.waitForTimeout(650);
+      }
+      await page.waitForTimeout(500);
+      const samples = await page.evaluate(() => { window.captureStability = false; return window.stabilitySamples; });
+      assert.ok(samples.length > 50, 'sample continuous animation frames');
+      assert.ok(samples.every((sample) => !sample.visibleBar && sample.scrollbarWidth === 'none'), 'responsive view should not flash a scrollbar or reserve its gutter');
+      assert.ok(samples.every((sample) => sample.font >= 12.9 && sample.gridWidth > 200 && sample.gridHeight > 100), 'terminal grid and text remain readable');
+      await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'),
+        await page.evaluate(() => `${window.testTerminal.cols}x${window.testTerminal.rows}`)), { timeout: 5000, interval: 100 });
+      // A socket failure combined with a transient viewport shrink must not fit
+      // the old grid into a tiny font while waiting for the automatic retry.
+      await page.evaluate(() => window.termSocket.close(1000, 'test reconnect'));
+      await page.setViewportSize({ width: viewport.width, height: 220 });
+      await page.waitForTimeout(300);
+      assert.ok(await page.evaluate(() => window.testTerminal.options.fontSize >= 12.9), 'disconnected grid must not shrink');
+      await actions.getByRole('button', { name: 'Enable input' }).waitFor({ timeout: 8000 });
+      await page.setViewportSize(viewport);
+      await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'),
+        await page.evaluate(() => `${window.testTerminal.cols}x${window.testTerminal.rows}`)), { timeout: 5000, interval: 100 });
+      assert.ok(await page.evaluate(() => window.testTerminal.options.fontSize >= 12.9), 'restored grid remains readable');
+    } finally { await page.close(); }
+  }
+});
