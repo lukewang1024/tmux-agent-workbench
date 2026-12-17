@@ -3431,6 +3431,7 @@ async function showChatSettings() {
           error.textContent = failure.message;
           error.hidden = false;
         }
+        if (chatSession.isCurrent(operation)) refreshChatStatus(true);
       } finally {
         applying = false;
         modelPicker.disabled = false;

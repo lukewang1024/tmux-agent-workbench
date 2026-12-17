@@ -168,6 +168,12 @@ function matchesThread(agent, thread) {
   return agent.thread === (thread ?? null) || Boolean(agent.threadAlias && agent.threadAlias === thread);
 }
 
+function requireIdleTraeTerminal(entry) {
+  if (entry.kind === 'trae' && (entry.state === 'working' || entry.pane.inMode)) {
+    throw new Failure(409, 'Wait for TraeX to be idle and leave terminal copy mode before changing settings.', 'agent_terminal_busy');
+  }
+}
+
 function promptFingerprint(text, images, settings, queueTurnId) {
   // Labels belong to the browser's presentation. These are the settings the node can apply.
   const { model, effort, permission } = settings ?? {};
@@ -1881,7 +1887,7 @@ export class LocalNode {
     if (target.inMode) throw new Failure(409, copyModeError);
     const header = '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}|#{cursor_flag}'
       + (scrollback ? '|#{history_size}' : '');
-    const boundary = joinWrapped && secret();
+    const boundary = joinWrapped && 'workbench-' + secret();
     // Keep physical rows for cursor-based detection and join soft wraps for
     // text such as the Trae sign-in chooser on a narrow terminal.
     const output = await this.tmux(['display-message', '-p', '-t', target.pane, header,
@@ -2144,33 +2150,41 @@ export class LocalNode {
     const unavailable = () => new Failure(409, 'The Agent terminal did not confirm the requested setting.');
     const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before changing settings.', 'agent_terminal_draft');
     const { pane } = entry;
-    if (this.terminalControls.has(pane.key)) throw unavailable();
+    const trae = entry.kind === 'trae';
+    if (this.terminalControls.has(pane.key)) {
+      if (trae) throw new Failure(409, 'Another operation is using this TraeX terminal.', 'agent_terminal_busy');
+      throw unavailable();
+    }
     this.terminalControls.add(pane.key);
     let readMenu;
     let commandDraft;
+    let ownsDraft = adapter.commandDraft || terminalCommandDraft;
     const registeredSlash = adapter.slash || terminalSlash;
-    const matchesDraft = adapter.commandDraft || terminalCommandDraft;
-    const screen = () => this.agentScreen(pane);
+    const screen = () => this.agentScreen(pane, undefined, 0, trae);
     const verify = async () => {
       const current = await this.chatAgent(entry.id, entry.thread, pane.key);
+      requireIdleTraeTerminal(current);
       if (current.kind !== entry.kind || !(closeStates.includes(current.state) || current.state === 'unknown') || current.pane.inMode) throw unavailable();
     };
-    const wait = async (read) => {
+    const wait = async (read, failure) => {
       const until = Date.now() + 2100;
       do {
         const value = read(await screen());
         if (value) return value;
         await delay(65);
       } while (Date.now() < until);
-      throw unavailable();
+      throw failure || unavailable();
     };
     const keys = (...keys) => this.tmux(['send-keys', '-t', pane.pane, ...keys]);
     const requireEmpty = async (expected) => {
+      if (trae && adapter.inputBlock?.(await screen()) === 'trae_sign_in') {
+        throw new Failure(409, 'Sign in to TraeX in the terminal before changing settings.', 'trae_sign_in');
+      }
       await verify();
       const before = await screen();
       if (!expected(before)) throw unavailable();
       const input = adapter.read(before);
-      if (input === 'draft') throw draft();
+      if (input === 'draft' || (trae && registeredSlash(before, '/model'))) throw draft();
       if (!input) throw unavailable();
       if (input === 'placeholder') {
         await keys(adapter.cursorProbe);
@@ -2180,18 +2194,37 @@ export class LocalNode {
           || !['empty', 'placeholder'].includes(adapter.read(probe))) throw draft();
         if (!expected(probe)) throw unavailable();
       }
+      return before;
     };
     const prepare = async (command, expected = () => true) => {
-      await requireEmpty(expected);
+      const before = await requireEmpty(expected);
       commandDraft = command;
+      ownsDraft = adapter.commandDraft || terminalCommandDraft;
       await keys('-l', command);
       await wait((view) => registeredSlash(view, command));
       await verify();
-      if (!registeredSlash(await screen(), command)) throw unavailable();
+      const staged = await screen();
+      if (!registeredSlash(staged, command)) throw unavailable();
+      return { before, staged };
+    };
+    const submitArgument = async (command, argument, expected, matchDraft = ownsDraft) => {
+      await keys('-l', ' ' + argument);
+      commandDraft = command + ' ' + argument;
+      ownsDraft = matchDraft;
+      await wait((view) => ownsDraft(view, commandDraft));
+      await verify();
+      const view = await screen();
+      if (!ownsDraft(view, commandDraft) || !expected(view)) throw unavailable();
+      await keys('Enter');
+      commandDraft = null;
     };
     const menu = {
-      open: async (command, read) => {
-        await prepare(command);
+      open: async (command, read, direct) => {
+        const { before, staged } = await prepare(command);
+        if (direct?.supported(staged)) {
+          await submitArgument(command, direct.argument, () => true, direct.matchDraft);
+          return { direct: true, before };
+        }
         readMenu = read;
         await keys('Enter');
         commandDraft = null;
@@ -2199,21 +2232,22 @@ export class LocalNode {
       },
       command: async (command, argument, expected = () => true) => {
         await prepare(command, expected);
-        await keys('-l', ' ' + argument);
-        commandDraft = command + ' ' + argument;
-        await wait((view) => matchesDraft(view, commandDraft));
-        await verify();
-        const view = await screen();
-        if (!matchesDraft(view, commandDraft) || !expected(view)) throw unavailable();
-        await keys('Enter');
-        commandDraft = null;
+        await submitArgument(command, argument, expected);
       },
       type: async (text) => {
         await verify();
         if (!readMenu?.(await screen())) throw unavailable();
         await keys('-l', text);
       },
-      follow: async (read) => {
+      follow: async (read, failure) => {
+        const value = await wait(read, failure);
+        readMenu = read;
+        return value;
+      },
+      back: async (read) => {
+        await verify();
+        if (!readMenu?.(await screen())) throw unavailable();
+        await keys('Escape');
         await wait(read);
         readMenu = read;
       },
@@ -2252,6 +2286,7 @@ export class LocalNode {
     };
     try {
       const result = await action(menu);
+      if (trae) await verify();
       this.recentSnapshot = null;
       return result;
     } finally {
@@ -2259,7 +2294,7 @@ export class LocalNode {
         await verify();
         const current = await screen();
         if (readMenu?.(current)) await keys('Escape');
-        else if (commandDraft && matchesDraft(current, commandDraft)) {
+        else if (commandDraft && ownsDraft(current, commandDraft)) {
           await keys(...Array(commandDraft.length).fill('BSpace'));
         }
       } catch {} finally { this.terminalControls.delete(pane.key); }
@@ -2267,7 +2302,22 @@ export class LocalNode {
   }
 
   async changeTerminalSettings(entry, { model, effort }, adapter) {
-    const option = (await adapter.controls.models(this, entry)).find(({ id }) => id === model);
+    requireIdleTraeTerminal(entry);
+    const options = await adapter.controls.models(this, entry);
+    const option = options.find(({ id }) => id === model);
+    if (entry.kind === 'trae' && !option) {
+      if (!options.length) {
+        const screen = await this.agentScreen(entry.pane, undefined, 0, true);
+        if (adapter.inputBlock?.(screen) === 'trae_sign_in') {
+          throw new Failure(409, 'Sign in to TraeX in the terminal before changing settings.', 'trae_sign_in');
+        }
+        throw new Failure(409, 'TraeX model options are unavailable. Check the terminal or reload the model list.', 'trae_model_catalog_unavailable');
+      }
+      throw new Failure(400, 'This model is unavailable in the running TraeX session.', 'trae_model_unavailable');
+    }
+    if (entry.kind === 'trae' && !option.efforts.includes(effort)) {
+      throw new Failure(400, 'This setting is unavailable for the selected model in TraeX.', 'trae_model_effort_unavailable');
+    }
     if (!option || (option.efforts.length ? !option.efforts.includes(effort) : effort != null)) {
       throw new Failure(400, 'Select a model and mode supported by the Agent.');
     }

@@ -37,7 +37,7 @@ export function traeFooter(box) {
   const nativeMode = /^\s*(?:▧ (Workspace Edit)|⛉ (Auto) Mode|☢ (Full Access))(?:\s|$)/iu.exec(permissions || '');
   // With no context usage (e.g. before the first turn), the permission row
   // distinguishes Trae's workspace status from unrelated composer output.
-  const nativeContext = / · Context (?:\d+% left|—|[\d%a-z ]*…)$/u.test(status);
+  const nativeContext = / · Context (?:\d+% left|pending|—|[\d%a-z ]*…)$/u.test(status);
   if (current && (nativeMode || current[2] || nativeContext)) return { current, nativeMode };
 }
 
