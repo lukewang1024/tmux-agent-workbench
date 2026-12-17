@@ -7,7 +7,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { claudeAuthentication, localDeliver, localReadback, terminalReadback } from '../executor-readback.mjs';
+import { antigravityAuthentication, claudeAuthentication, localDeliver, localReadback, terminalReadback } from '../executor-readback.mjs';
 
 const line = '──────────────────────────';
 
@@ -64,6 +64,24 @@ test('Claude authentication checks the launched process environment', { skip: pr
   await mkdir(env.CLAUDE_CONFIG_DIR);
   await writeFile(join(env.CLAUDE_CONFIG_DIR, 'settings.json'), JSON.stringify({ apiKeyHelper: 'fixture' }));
   assert.equal(await claudeAuthentication(child.pid, directory), null);
+});
+
+test('Antigravity verifies login in the launched process environment', { skip: process.platform !== 'linux' }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-agy-auth-'));
+  const executable = join(directory, 'agy');
+  const env = { ...process.env, PATH: directory, HOME: directory };
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env, stdio: 'ignore' });
+  await once(child, 'spawn');
+  t.after(async () => {
+    child.kill();
+    await once(child, 'exit');
+    await rm(directory, { recursive: true, force: true });
+  });
+  assert.equal(await antigravityAuthentication(child.pid, directory), null);
+  for (const status of [0, 1, 2]) {
+    await writeFile(executable, '#!/bin/sh\n[ "$1:$2" = login:--status ] || exit 7\nexit ' + status + '\n', { mode: 0o700 });
+    assert.equal(await antigravityAuthentication(child.pid, directory), [true, false, null][status]);
+  }
 });
 
 test('ACP readback binds the status to the process marker and private socket', async (t) => {

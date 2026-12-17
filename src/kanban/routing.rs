@@ -450,17 +450,25 @@ pub(crate) fn traex_models_with(env: &[(String, String)]) -> Result<Vec<Model>, 
 }
 
 pub(crate) fn claude_models() -> Result<Vec<Model>, String> {
+    live_provider_models("--claude-models", "Claude Code")
+}
+
+pub(crate) fn antigravity_models() -> Result<Vec<Model>, String> {
+    live_provider_models("--agy-models", "Antigravity")
+}
+
+fn live_provider_models(command_arg: &str, provider: &str) -> Result<Vec<Model>, String> {
     let helper = direction::live_readback_helper()
         .ok_or("The target node is missing the Executor settings reader.")?;
     let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());
     let mut command = crate::command::new(&node);
-    command.arg(helper).arg("--claude-models");
+    command.arg(helper).arg(command_arg);
     crate::manager_session::command_output(&mut command, Duration::from_secs(7))
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| serde_json::from_slice::<Vec<Model>>(&output.stdout).ok())
         .filter(|models| !models.is_empty())
-        .ok_or_else(|| "could not read the target node's live Claude Code model catalog".into())
+        .ok_or_else(|| format!("could not read the target node's live {provider} model catalog"))
 }
 
 pub(crate) fn validate_provider_model(profile: &Profile, models: &[Model]) -> Result<(), String> {

@@ -3492,6 +3492,12 @@ fn staged_profile(cli: &str) -> bool {
             }
 }
 
+pub(crate) fn verified_antigravity_launch() -> bool {
+    cfg!(target_os = "linux")
+        && staged_profile("antigravity")
+        && live_helper_supports("antigravityStartupAuth")
+}
+
 fn validate_direction_selection(settings: &LaunchSettings) -> Result<(), String> {
     use crate::kanban::routing;
     settings.validate_executor_launch()?;
@@ -3502,7 +3508,9 @@ fn validate_direction_selection(settings: &LaunchSettings) -> Result<(), String>
     let profile = settings
         .executor_live_profile()
         .ok_or("Choose a CLI with a verified Executor startup reader.")?;
-    if !matches!(profile.cli.as_str(), "claude" | "traex") || !staged_profile(&profile.cli) {
+    if !matches!(profile.cli.as_str(), "claude" | "traex" | "antigravity")
+        || !staged_profile(&profile.cli)
+    {
         return Err(format!(
             "This node cannot verify {} model and account settings before its first task. Update the node or choose an available CLI.",
             profile.cli
@@ -3516,6 +3524,15 @@ fn validate_direction_selection(settings: &LaunchSettings) -> Result<(), String>
         "claude" => {
             require_launch_login("claude", "Claude Code")?;
             routing::validate_provider_model(&profile, &routing::claude_models()?)?;
+        }
+        "antigravity" => {
+            if !verified_antigravity_launch() {
+                return Err(
+                    "This node cannot verify the Antigravity account before its first task.".into(),
+                );
+            }
+            require_launch_login("agy", "Antigravity")?;
+            routing::validate_provider_model(&profile, &routing::antigravity_models()?)?;
         }
         _ => unreachable!(),
     }
@@ -3533,6 +3550,11 @@ fn require_launch_login(program: &str, label: &str) -> Result<(), String> {
             .is_some_and(|status| {
                 status["apiProvider"] == "firstParty" && status["loggedIn"] == true
             })
+    } else if program == "agy" {
+        command.args(["login", "--status"]);
+        crate::manager_session::command_output(&mut command, Duration::from_secs(4))
+            .ok()
+            .is_some_and(|output| output.status.success())
     } else {
         launch_login_status(command)
     };

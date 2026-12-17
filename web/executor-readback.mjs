@@ -54,6 +54,17 @@ export async function traexAuthentication(pid, cwd) {
   }
 }
 
+export async function antigravityAuthentication(pid, cwd) {
+  try {
+    const env = await agentEnvironment(pid);
+    if (!env) return null;
+    await run('agy', ['login', '--status'], { cwd, env, timeout: 4000, maxBuffer: 16384 });
+    return true;
+  } catch (error) {
+    return error.code === 1 ? false : null;
+  }
+}
+
 export async function claudeAuthentication(pid, cwd) {
   try {
     const env = await agentEnvironment(pid);

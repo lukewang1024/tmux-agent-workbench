@@ -4167,6 +4167,10 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
 }, async (t) => {
   const scenario = 'preset-from-agent-team';
   const custom = 'release-review-configured-on-an-older-cli';
+  const candidate = { cli: 'antigravity', model: 'gemini-4-neon-high', effort: 'high' };
+  const modelDial = [{ cli: 'antigravity', measured_pairs: 1, advertised_pairs: 4, quality_floor: 75,
+    issue: 'single_configuration', options: [{ profile: candidate, connection: 'openrouter',
+      quality: 86.76, cost_proxy: 3.790316, minutes_proxy: 25.141883, native_evidence: false }] }];
   for (const [locale, viewport, mobile] of [
     ['en-US', { width: 1440, height: 900 }, false],
     ['zh-CN', { width: 320, height: 630 }, true],
@@ -4241,7 +4245,7 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
           { id: '', effective: { source: 'direction', profile: inherited } },
           ...(hasCatalog ? [
             { id: scenario, label: 'Agent Team 提供的较长场景名称', label_en: 'A long scene name supplied by the Agent Team catalog',
-              effective: { source: saved ? 'direction-scene' : 'direction', profile: saved || inherited } },
+              modelDial, effective: { source: saved ? 'direction-scene' : 'direction', profile: saved || inherited } },
             { id: 'unavailable', label: '暂不可用场景', label_en: 'Unavailable preset',
               issue: 'The selected scene has no current benchmark recommendation' },
           ] : []),
@@ -4320,6 +4324,18 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
       await activate(submit);
       await row.getByText('inherited-model', { exact: true }).waitFor();
       assert.deepEqual(writes[1], original);
+      await activate(row.locator('summary'));
+      const suggestion = row.getByRole('button', { name: /^gemini-4-neon-high/ });
+      await activate(suggestion);
+      const pickedTier = sheet.getByRole('group', { name: 'Terra', exact: true });
+      assert.equal(await pickedTier.getByLabel('CLI', { exact: true }).inputValue(), 'antigravity');
+      assert.equal(await pickedTier.getByLabel(zh ? '模型' : 'Model', { exact: true }).inputValue(), candidate.model);
+      assert.equal(writes.length, 2);
+      await activate(submit);
+      await sheet.getByRole('status').filter({ hasText: zh ? '配置已保存。' : 'Settings saved.' }).waitFor();
+      assert.deepEqual(writes[2], { ...original, roles: { ...original.roles, subdirection: {
+        scenes: { [scenario]: { tiers: { terra: candidate } } },
+      } } });
       if (!mobile) {
         hasCatalog = false;
         await page.reload();

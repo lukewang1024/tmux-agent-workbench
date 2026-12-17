@@ -207,7 +207,7 @@ async function applyLaunchSettings() {
   const selector = connection.settings().model;
   if (provider === 'antigravity' && model && !choice(selector, model)) {
     // agy models uses a combined CLI preset. ACP exposes two selectors.
-    const preset = /^(.*)-(low|medium|high|xhigh|max)$/.exec(model);
+    const preset = /^(.*)-(none|low|medium|high|xhigh|max)$/.exec(model);
     if (preset && choice(selector, preset[1])) {
       model = preset[1];
       effort ||= preset[2];

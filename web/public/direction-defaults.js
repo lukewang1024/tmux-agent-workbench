@@ -58,6 +58,40 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
     return block;
   }
 
+  function benchmarkDetails(row) {
+    const details = make('details', 'executor-defaults-profile workspace-form');
+    details.append(make('summary', '', t('executorModelDial')));
+    if (row.modelDialStale) details.append(make('p', 'sheet-note', t('executorModelDialStale')));
+    for (const ranking of row.modelDial) {
+      const group = make('div', 'workspace-form');
+      group.append(make('p', 'sheet-note', t('executorModelDialCoverage', {
+        cli: executorCLIName(ranking.cli), measured: ranking.measured_pairs,
+        advertised: ranking.advertised_pairs, floor: ranking.quality_floor,
+      })));
+      const issue = {
+        catalog_unavailable: 'executorModelDialCatalog',
+        no_evidence: 'executorModelDialNoEvidence',
+        below_quality_floor: 'executorModelDialNoQuality',
+        ambiguous_evidence: 'executorModelDialAmbiguous',
+        single_model: 'executorModelDialSingleModel',
+        single_configuration: 'executorModelDialSinglePair',
+      }[ranking.issue];
+      if (issue) group.append(make('p', 'sheet-note', t(issue)));
+      for (const option of ranking.options) {
+        const metrics = t('executorModelDialOption', {
+          model: option.profile.model, effort: option.profile.effort, quality: option.quality.toFixed(2),
+          cost: option.cost_proxy.toFixed(3), minutes: option.minutes_proxy.toFixed(2),
+        });
+        group.append(make('p', 'sheet-note', t(option.native_evidence
+          ? 'executorModelDialNative' : 'executorModelDialTransfer', { connection: option.connection })));
+        if (row.modelDialStale) group.append(make('p', '', metrics));
+        else group.append(button(metrics, 'secondary', () => openEditor(row, option.profile)));
+      }
+      details.append(group);
+    }
+    return details;
+  }
+
   function paintRows(pending = false) {
     const focused = document.activeElement?.dataset.executorDefaultsEdit;
     editButtons.clear();
@@ -75,6 +109,7 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
       edit.setAttribute('aria-label', t('executorDefaultsEditTitle', { name }));
       editButtons.set(row.id, edit);
       item.append(title, edit, rowDetails(row, pending));
+      if (!pending && Array.isArray(row.modelDial)) item.append(benchmarkDetails(row));
       return item;
     }));
     if (focused !== undefined) editButtons.get(focused)?.focus({ preventScroll: true });
@@ -100,14 +135,14 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
       status.textContent = error.status === 409 && /Update (the )?Workbench/i.test(error.message)
         ? t('executorDefaultsConnectorUpdate') : error.message;
       retry.hidden = false;
-      scenes = scenes.map(({ effective, ...row }) => ({ ...row, issue: error.message }));
+      scenes = scenes.map(({ effective, modelDial, ...row }) => ({ ...row, issue: error.message }));
       paintRows();
     } finally {
       if (request === next) request = undefined;
     }
   }
 
-  function openEditor(row) {
+  function openEditor(row, recommendation) {
     if (!settings) return;
     const pending = Boolean(request);
     request?.abort();
@@ -118,7 +153,7 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
     };
     const { form, heading } = directionDefaultsEditor({
       t, name: sceneName(row), scene: row.id, defaults: defaultsForEditing(defaults), previewRole: role.value,
-      effectiveCLI: row.effective?.profile?.cli,
+      effectiveCLI: row.effective?.profile?.cli, recommendation, previewTier: tier.value,
       back() {
         returnToOverview();
         if (pending) void load();

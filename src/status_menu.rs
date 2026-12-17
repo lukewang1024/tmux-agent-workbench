@@ -124,7 +124,7 @@ impl Tool {
                 "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
             ],
             Self::Claude => &["low", "medium", "high", "xhigh", "max"],
-            Self::Antigravity => &["low", "medium", "high"],
+            Self::Antigravity => &["none", "low", "medium", "high", "xhigh", "max"],
             Self::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
             Self::ClaudeTrae | Self::Opencode | Self::OpencodeTrae | Self::PiTrae | Self::Dsh => {
                 &[]
@@ -3837,7 +3837,8 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
                 "name": tool.label(),
                 "efforts": tool.efforts(),
                 "managed": tool.supports_direction(),
-                "executorVerifiedLaunch": tool == Tool::Codex,
+                "executorVerifiedLaunch": tool == Tool::Codex
+                    || tool == Tool::Antigravity && crate::direction::verified_antigravity_launch(),
                 "team": Preset::Team.available(tool),
                 "scenes": Scene::choices(tool).iter().map(|(scene, _)| scene).collect::<Vec<_>>(),
             });
@@ -4822,9 +4823,18 @@ mod tests {
                 "--prompt-interactive=first message"
             ]
         );
+        assert_eq!(
+            launch_argv(&MenuOptions {
+                model: Some("gemini-4-neon-xhigh".into()),
+                effort: Some("xhigh".into()),
+                ..agy.clone()
+            })
+            .unwrap(),
+            ["agy", "--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]
+        );
         assert!(
             launch_argv(&MenuOptions {
-                effort: Some("xhigh".into()),
+                effort: Some("ultra".into()),
                 ..agy.clone()
             })
             .is_err()

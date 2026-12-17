@@ -111,7 +111,9 @@ function profileFields(t, profile, set, { tier = false, inheritedCLI }) {
   return { element, update };
 }
 
-export function directionDefaultsEditor({ t, name, scene, defaults, previewRole, effectiveCLI, save, back, reload }) {
+export function directionDefaultsEditor({
+  t, name, scene, defaults, previewRole, previewTier, effectiveCLI, recommendation, save, back, reload,
+}) {
   const form = make('form', 'workspace-form executor-defaults-editor');
   const heading = make('h3', '', t('executorDefaultsEditTitle', { name }));
   heading.tabIndex = -1;
@@ -136,7 +138,13 @@ export function directionDefaultsEditor({ t, name, scene, defaults, previewRole,
     scope.focus();
   });
   const specific = slot(defaults, previewRole, scene);
-  scope.value = specific.default || specific.tiers ? previewRole : '';
+  scope.value = recommendation || specific.default || specific.tiers ? previewRole : '';
+  if (recommendation && dispatchTiers.includes(previewTier)) {
+    writeSlot(defaults, previewRole, scene, {
+      ...specific, tiers: { ...specific.tiers, [previewTier]: { ...recommendation } },
+    });
+    fields.append(make('p', 'sheet-note', t('executorModelDialDraft', { tier: dispatchTierLabel(previewTier) })));
+  }
   fields.append(labeledControl(t('executorDefaultsRole'), scope), help, controls, clear);
   form.append(heading, fields, error, sheetActions(cancel, refresh, submit));
 
@@ -150,6 +158,7 @@ export function directionDefaultsEditor({ t, name, scene, defaults, previewRole,
       showClear();
     };
     const tiers = make('details', 'workspace-form executor-defaults-tiers');
+    tiers.open = Boolean(recommendation);
     tiers.append(make('summary', '', t('executorDefaultsTiers')));
     const editors = [];
     const base = profileFields(t, { ...value.default }, (next) => {

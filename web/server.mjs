@@ -861,7 +861,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (sceneCatalogAvailable) {
       for (const { id, label, label_en } of catalog.scenes.filter(Boolean)) {
         if (validDispatchScene(id) && typeof label === 'string') {
-          scenes.set(id, { id, label, ...(typeof label_en === 'string' && { label_en }) });
+          const modelDial = catalog.modelDial?.scenes?.[id];
+          scenes.set(id, { id, label, ...(typeof label_en === 'string' && { label_en }),
+            ...(Array.isArray(modelDial) && { modelDial, modelDialStale: catalog.modelDial.stale === true }) });
         }
       }
     }
