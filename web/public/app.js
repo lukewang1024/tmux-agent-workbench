@@ -267,7 +267,6 @@ const chatHeaderTerminal = byId('chat-header-terminal');
 const chatMenu = byId('chat-menu');
 const hiddenMessageTypes = readMessageFilter(() => sessionStorage);
 const detailBar = chatHeaderTerminal.parentElement;
-const chatTerminalMinimumWidth = 360;
 const confirmationBoards = new Map();
 const activityTaskReads = new Map();
 let openChatActivity;
@@ -2698,7 +2697,7 @@ function paintInteractiveTerminals() {
   const owner = route === 'agents' && (opened || !mobile.matches) && !active?.stale && !active?.exited ? active?.pane : null;
   const machine = owner && machines.find(({ id }) => id === active.node);
   const agentWindow = machine?.sessions?.find(({ id }) => id === owner.session)?.windows?.find(({ id }) => id === owner.window);
-  const panes = (agentWindow?.panes || []).filter((pane) => pane.toolFor === owner.key && !pane.dead);
+  const panes = (agentWindow?.panes || []).filter((pane) => pane.toolFor === owner.key && !pane.sidebarShellFor && !pane.dead);
   // Commit the conversation's navigation first so this panel belongs to it.
   const record = active;
   const context = route === 'agents' ? activeKey : '';
@@ -4006,13 +4005,13 @@ function paintMessageSelection() {
 
 function paintChatHeaderActions() {
   const showActions = !chatSession.transcript?.selected && route === 'agents' && Boolean(active?.pane);
-  const terminal = showActions && active.chat && !active.exited && detailBar.clientWidth >= chatTerminalMinimumWidth;
+  const terminal = showActions && active.chat && !active.exited;
   const focused = document.activeElement;
   if (chatHeaderTerminal.hidden === Boolean(terminal) && mainSheet.isMenu && mainSheet.invoker === chatMenu) closeSheet();
   chatHeaderTerminal.hidden = !terminal;
-  chatHeaderTerminal.disabled = disconnected || machines.find(({ id }) => id === active?.node)?.state !== 'online';
+  chatHeaderTerminal.disabled = false;
   const filterAvailable = Boolean(active?.thread && supportsChat());
-  chatMenu.hidden = !showActions || (terminal && !canWrite() && !filterAvailable);
+  chatMenu.hidden = !showActions;
   if ((!showActions || !filterAvailable) && messageFilterSheet.invoker === chatMenu) messageFilterSheet.close();
   updateMessageFilterButton();
   if (focused === chatHeaderTerminal && !chatMenu.hidden && !terminal) chatMenu.focus({ preventScroll: true });
@@ -6116,15 +6115,26 @@ mainSheet.bind(createButton, () => {
   else showCreateMenu(createButton);
 });
 new ResizeObserver(paintChatHeaderActions).observe(detailBar);
-chatHeaderTerminal.addEventListener('click', () => {
-  openPaneTerminal(active?.node, active?.pane, { takeInput: active?.state === 'blocked', title: active?.title, trigger: chatHeaderTerminal });
+chatHeaderTerminal.addEventListener('click', async () => {
+  const target = active;
+  const targetKey = activeKey;
+  if (!target?.pane || !target.chat || target.exited) return;
+  if (!canWrite()) { toast(t('sideShellNoPermission')); return; }
+  if (disconnected || machines.find(({ id }) => id === target.node)?.state !== 'online') { toast(t('sideShellOffline')); return; }
+  chatHeaderTerminal.disabled = true;
+  try {
+    const pane = await api('/api/sidebar-shell', 'POST', { node: target.node, agent: target.id, pane: target.pane.key, session: target.pane.session });
+    if (activeKey !== targetKey || route !== 'agents') return;
+    showChatTerminal(target.node, pane, t('sideShellTitle', { host: target.host || target.node, cwd: pane.cwd || '?' }), { trigger: chatHeaderTerminal, takeInput: true });
+  } catch (error) { toast(error.message); }
+  finally { chatHeaderTerminal.disabled = false; }
 });
 chatMenu.addEventListener('click', (event) => {
   const machine = machines.find(({ id }) => id === active?.node);
   if (chatMenu.hidden || !machine) return;
   const pinned = machine.pinnedAgents?.some((card) => card.pane?.window === active.pane.window);
   showRecordMenu(active, machine, pinned, actionMenuAnchor(event, chatMenu), chatMenu, {
-    includeTerminal: chatHeaderTerminal.hidden, includeFilter: Boolean(active.thread && supportsChat()),
+    includeTerminal: true, includeFilter: Boolean(active.thread && supportsChat()),
   });
 });
 chatActivityTrigger.addEventListener('click', () => showChatActivity());

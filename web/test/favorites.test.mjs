@@ -369,7 +369,8 @@ test('Favorites close shortcut works from the list and previews with standalone 
   await standalone.routeWebSocket('**/api/terminal?*', (socket) => {
     socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
   });
-  await standalone.locator('#chat-header-terminal').click();
+  await standalone.locator('#chat-menu').click();
+    await standalone.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
   const terminal = panel(standalone).locator('.terminal-screen');
   await terminal.focus();
   await standalone.keyboard.press('Meta+w');

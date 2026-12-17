@@ -67,6 +67,11 @@ async function fixture(t, request = () => ({}), options = {}) {
 const previewActions = (page) => page.locator('#link-tab-actions .terminal-actions');
 const sessionActions = (page) => page.locator('#detail-terminal-actions .terminal-actions');
 
+async function openAgentTerminal(page) {
+  await page.locator('#chat-menu').click();
+  await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+}
+
 async function setToolbarSafeArea(page) {
   const devtools = await page.context().newCDPSession(page);
   await devtools.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 26, left: 10, right: 14, bottom: 15 } });
@@ -4248,7 +4253,7 @@ test('workspace shortcuts escape the focused terminal without entering the pane'
     }
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-    if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').click();
+    if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
     else {
       await page.locator('#chat-menu').filter({ visible: true }).first().click();
       await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
@@ -4291,7 +4296,7 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
     try {
       await page.goto(origin + '/agents');
       await click(page.locator('#groups').getByText(agent.title, { exact: true }));
-      if (await page.locator('#chat-header-terminal').isVisible()) await click(page.locator('#chat-header-terminal'));
+      if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
       else {
         await click(page.locator('#chat-menu').filter({ visible: true }).first());
         await click(page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last());
@@ -4552,7 +4557,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await desktop.goto(origin + '/agents');
     await desktop.locator('#groups').getByText(agent.title, { exact: true }).click();
     assert.equal(await desktop.locator('#toggle-link-panel').isVisible(), false);
-    await desktop.locator('#chat-header-terminal').click();
+    await openAgentTerminal(desktop);
     await sideActions.getByRole('button', { name: 'Take control' }).waitFor();
     await desktop.locator('#link-panel').evaluate((panel) => Promise.all(panel.getAnimations().map((animation) => animation.finished)));
     await checkInputLayout(side, false, sideActions, true);
@@ -4812,7 +4817,7 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
   try {
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-    await page.locator('#chat-header-terminal').click();
+    await openAgentTerminal(page);
     await page.getByRole('button', { name: 'Enable input' }).click();
     await page.locator('#link-panel .terminal-screen').getByText('Probe rendered', { exact: true }).waitFor();
     await page.locator('#link-panel .terminal-screen .xterm-helper-textarea').press('x');
@@ -4843,7 +4848,7 @@ test('a short watched terminal fills the unused area with its theme background',
     try {
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-      await page.locator('#chat-header-terminal').click();
+      await openAgentTerminal(page);
       const screen = page.locator('#link-panel .terminal-screen');
       await screen.getByText('Short shell', { exact: true }).waitFor();
       const surface = await screen.evaluate((panel) => {
@@ -4980,7 +4985,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       }] } }));
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-      if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').click();
+      if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
       else {
         await page.locator('#chat-menu').filter({ visible: true }).first().click();
         await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
@@ -5176,7 +5181,7 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
     }));
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-    if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').click();
+    if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
     else {
       await page.locator('#chat-menu').filter({ visible: true }).first().click();
       await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
@@ -5420,7 +5425,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   }
   const separator = page.locator('[data-resize-panel="preview"]');
   const open = async () => {
-    await page.locator('#chat-header-terminal').click();
+    await openAgentTerminal(page);
     await actions.getByRole('button', { name: 'Enable input' }).waitFor();
   };
   const enable = () => actions.getByRole('button', { name: 'Enable input' }).click();
@@ -5564,38 +5569,27 @@ test('the Codex composer waits for native input and Terminal adapts to the avail
       await menu.waitFor();
       assert.equal(await menu.getAttribute('aria-label'), 'More actions');
       assert.equal(await menu.getAttribute('data-tooltip'), 'More actions');
-      const terminal = header.getByRole('button', { name: 'Open terminal', exact: true });
-      await terminal.waitFor({ state: mobile ? 'hidden' : 'visible' });
+      const terminal = header.getByRole('button', { name: 'Open command terminal', exact: true });
+      await terminal.waitFor();
       await menu.click();
       const overflowTerminal = page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true });
-      if (mobile) {
-        await overflowTerminal.waitFor();
-        await page.setViewportSize({ width: 390, height: 844 });
-        await terminal.waitFor();
-        await overflowTerminal.waitFor({ state: 'hidden' });
-        await page.setViewportSize({ width: 320, height: 844 });
-        await terminal.waitFor({ state: 'hidden' });
-      } else {
-        assert.equal(await overflowTerminal.count(), 0);
-        await page.keyboard.press('Escape');
-      }
+      await overflowTerminal.waitFor();
+      await page.keyboard.press('Escape');
       await input.fill('Saved while initializing');
       await firstRead.promise;
       assert.equal(await send.isDisabled(), true);
       await page.locator('#chat-blocked-message').getByText(/Codex message input is unavailable/).waitFor();
       await input.press('Enter');
       assert.deepEqual(writes, []);
-      if (mobile) {
-        await menu.click();
-        await overflowTerminal.click();
-      } else await terminal.click();
+      await menu.click();
+      await overflowTerminal.click();
       await dialog.waitFor();
       ready = true;
       await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
       await dialog.waitFor({ state: 'hidden' });
       await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
       assert.equal(new URL(page.url()).pathname, chatPath);
-      assert.equal(await (mobile ? menu : terminal).evaluate((button) => document.activeElement === button), true);
+      assert.equal(await menu.evaluate((button) => document.activeElement === button), true);
       assert.equal(await input.inputValue(), 'Saved while initializing');
       await send.click();
       await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
@@ -6295,7 +6289,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await queuePermission();
-    await page.locator('#chat-header-terminal').click();
+    await openAgentTerminal(page);
     await previewActions(page).getByRole('button', { name: 'Enable input' }).click();
     await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
     await terminal.locator('[data-key="Esc"]').click();
@@ -6321,7 +6315,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
       text: 'Send with queued permission', settings: { permission: 'plan' } });
     assert.deepEqual(promptRequests, Array(mobile ? 2 : 1).fill(delivered[0]));
     if (mobile) {
-      await page.locator('#chat-header-terminal').click();
+      await openAgentTerminal(page);
       await previewActions(page).getByRole('button', { name: 'Enable input' }).click();
       await terminalDraft.waitFor();
     }
@@ -6766,7 +6760,7 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     assert.equal(await failed.count(), 0);
     assert.equal(await input.inputValue(), 'Keep this independent draft');
     assert.deepEqual(unexpected, []);
-    await page.locator('#chat-header-terminal').click();
+    await openAgentTerminal(page);
     await page.locator('#link-panel .side-terminal[data-target="local/1.2.3.4"]').waitFor();
   } finally { await page.close(); }
 });
@@ -8965,7 +8959,7 @@ test('mobile Agent terminal preview reflows safely and keeps shared output reada
     state: 'online', snapshotAvailable: true, sessions: [session], agents: [agent] }] } }));
   await page.goto(origin + '/agents');
   await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-  await page.locator('#chat-header-terminal').click();
+  await openAgentTerminal(page);
   const terminal = page.locator('#link-panel .side-terminal');
   const screen = terminal.locator('.terminal-screen');
   await page.waitForFunction(() => window.testTerminal?.cols < 80 && window.testTerminal.options.fontSize >= 13.9);
@@ -9452,7 +9446,7 @@ test('terminal actions keep short Chinese labels and accessible transition statu
     });
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).tap();
-    if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').tap();
+    if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
     else { await page.locator('#chat-menu').filter({ visible: true }).first().tap(); await page.getByText('打开终端', { exact: true }).filter({ visible: true }).last().tap(); }
     const actions = previewActions(page);
     const button = actions.locator('[data-terminal-control]');
@@ -10025,7 +10019,7 @@ test('Sessions and Agent previews reveal the first terminal frame at the real tm
       if (side && !await page.locator('#chat-header-terminal').isVisible()) {
         await page.locator('#chat-menu').filter({ visible: true }).first().click();
         await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
-      } else if (side) await page.locator('#chat-header-terminal').click();
+      } else if (side) await openAgentTerminal(page);
       if (!side) await page.locator('#groups .pane-row').click();
       const screen = side ? page.locator('#link-panel .terminal-screen') : page.locator('#term-screen');
       await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
@@ -10552,7 +10546,7 @@ test('chat and terminal retire real tmux completion events while an unrelated Ag
       } else {
         await groups.locator('[data-record^="completion-peer/' + target.id + '/"]').first().click();
         if (view === 'preview' || view === 'thumb') {
-          await page.locator('#chat-header-terminal').click();
+          await openAgentTerminal(page);
           await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
           await previewActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
         } else await page.locator('#chat-input').waitFor();
@@ -10589,5 +10583,62 @@ test('chat and terminal retire real tmux completion events while an unrelated Ag
     } finally {
       await page.close();
     }
+  }
+});
+
+test('command terminal opens an independent real tmux shell on desktop and phone', {
+  skip: !playwright, timeout: 40000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-side-command-ui-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  t.after(async () => { await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const owner = await tmux('-f', '/dev/null', 'new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'sandbox', '-x', '160', '-y', '40', '-c', directory, '/bin/sh');
+  const session = await tmux('display-message', '-p', '-t', owner, '#{session_id}');
+  const window = await tmux('display-message', '-p', '-t', owner, '#{window_id}');
+  const local = new LocalNode({ socket });
+  local.snapshot = async () => ({ agents: [{ instance_id: 'fixture', label: 'Shell owner', kind: 'codex', display_state: 'idle', base_state: 'idle', hook_session_id: randomUUID(), target: { pane_id: owner, session_id: session, session_name: 'Sandbox', window_id: window } }], sessions: [{ session_id: session, session_name: 'Sandbox', last_active_pane_id: owner, rollup_state: 'idle', agent_count: 1 }] });
+  local.supportsSubdirectionCreation = local.supportsAgentMove = local.supportsGroupClose = local.supportsConfirmationSkip = async () => false;
+  local.confirmationCounts = async () => null;
+  const request = local.request.bind(local);
+  local.request = (method, args) => ['catalog', 'sidebar-shell', 'open', 'read', 'input', 'close'].includes(method)
+    ? request(method, args) : method === 'history' ? { messages: [] } : {};
+  const { origin, browser } = await fixture(t, undefined, { local });
+  let shell;
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ serviceWorkers: 'block', viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 }, isMobile: mobile, hasTouch: mobile });
+    try {
+      page.setDefaultTimeout(7000);
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText('Shell owner', { exact: true }).click();
+      await page.getByRole('button', { name: 'Open command terminal' }).click();
+      const panel = page.locator('#link-panel .side-terminal:visible');
+      await panel.waitFor();
+      const panes = await local.panes();
+      const side = panes.find((pane) => pane.sidebarShellFor);
+      assert.ok(side);
+      assert.notEqual(side.pane, owner);
+      if (shell) assert.equal(side.key, shell.key);
+      shell = side;
+      await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
+      await panel.locator('.terminal-initial').waitFor({ state: 'detached' });
+      await panel.locator('.xterm-helper-textarea').focus();
+      const marker = mobile ? 'phone-shell-marker' : 'browser-shell-marker';
+      await page.keyboard.type('printf ' + marker, { delay: 30 });
+      await page.keyboard.press('Enter');
+      await page.waitForTimeout(1500);
+      assert.ok((await tmux('capture-pane', '-p', '-t', side.pane)).includes(marker));
+      assert.ok(!(await tmux('capture-pane', '-p', '-t', owner)).includes(marker));
+      await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
+      await page.locator('#chat-menu').click();
+      await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+      await panel.waitFor();
+      if (mobile) await page.locator('#back-link-panel:visible').click();
+      await page.getByRole('button', { name: 'Open command terminal' }).click();
+      await panel.waitFor();
+      if (!mobile) assert.equal(await page.locator('#link-tabs [role="tab"]').count(), 2);
+      assert.equal((await local.panes()).filter((pane) => pane.sidebarShellFor).length, 1);
+    } finally { await page.close(); }
   }
 });

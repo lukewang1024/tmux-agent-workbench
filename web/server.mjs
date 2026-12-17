@@ -1581,6 +1581,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const input = await body(req);
       return json(res, await requestNode(req, session, input.node, 'create', { split: input.split, session: input.session, anchor: input.anchor }, true), 201);
     }
+    if (path === '/api/sidebar-shell' && method === 'POST') {
+      const { node, agent, pane, session: targetSession } = await body(req);
+      try {
+        return json(res, await requestNode(req, session, node, 'sidebar-shell', { agent, pane, session: targetSession }, true));
+      } catch (error) {
+        if (isUnsupportedNodeOperation(error)) throw new Failure(409, 'Update the connector on this machine to open a side terminal.');
+        throw error;
+      }
+    }
     if (path === '/api/sessions' && method === 'POST') {
       const { node: id, name } = await body(req);
       return json(res, await requestNode(req, session, id, 'create-session', { name }, true), 201);

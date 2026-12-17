@@ -300,7 +300,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
 
   function openTerminal(node, pane, { context, label, trigger, takeInput = false, restoring = false } = {}) {
     if (context !== terminalOwner) syncTerminals(context, null, []);
-    const key = 'agent:' + node + '/' + pane.session;
+    const key = pane.sidebarShellFor ? 'shell:' + node + '/' + pane.key : 'agent:' + node + '/' + pane.session;
     const old = tabs.get(key);
     if (old && old.source.pane.key !== pane.key) {
       removePage(old);

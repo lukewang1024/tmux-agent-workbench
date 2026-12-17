@@ -604,7 +604,8 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
     await openChat(page, origin);
     await input.fill('Keep typing later');
     await links.getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
-    await page.locator('#chat-header-terminal').click();
+    await page.locator('#chat-menu').click();
+    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
     await panel.locator('.side-terminal').waitFor();
     await panel.getByRole('button', { name: 'Enable input' }).waitFor();
     const compactTabs = panel.locator('#link-tab-trigger');
@@ -684,7 +685,7 @@ test('Agent detail actions flow to the right as panels and their controls appear
       assert.equal(await toggle.evaluate((button) => button.getClientRects().length), 0);
       assert.equal(await page.getByRole('button', { name: 'Open right panel', exact: true }).count(), 0);
       await menu.waitFor();
-      assert.equal(await terminal.isVisible(), width >= 360);
+      assert.equal(await terminal.isVisible(), true);
       const emptyLayout = await actionLayout();
       assertFlow(emptyLayout);
       assert.equal(emptyLayout.buttons.at(-1).id, 'chat-menu');
@@ -730,7 +731,7 @@ test('Agent detail actions flow to the right as panels and their controls appear
       await page.goForward();
       assert.equal(await panel.isVisible(), false);
       assert.equal(await toggle.isVisible(), false);
-      assert.equal(await terminal.isVisible(), width >= 360);
+      assert.equal(await terminal.isVisible(), true);
       assertFlow(await actionLayout());
       assert.deepEqual(errors, []);
     } finally { await harness.context.close(); }

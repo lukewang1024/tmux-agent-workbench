@@ -51,7 +51,7 @@ const paneFormat = [
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
   '@workbench_direction_subowner', '@workbench_direction_complete',
   '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for',
-  '@workbench_direction_host_owner', 'pane_mode', '@workbench_direction_launch_state', 'window_name',
+  '@workbench_direction_host_owner', 'pane_mode', '@workbench_direction_launch_state', '@workbench_sidebar_shell_for', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Ordinary clients can determine the size of any window in their session.
 // Workbench's control-mode observers opt out with ignore-size.
@@ -180,7 +180,7 @@ const traeComposerCanStop = (composer) => composer === 'empty' || composer === '
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
-    directionHostOwner, paneMode, launchState, ...windowName] = line.split('|');
+    directionHostOwner, paneMode, launchState, sidebarShellFor, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || (!includeDead && dead === '1')) return null;
   const sidebar = role === 'sidebar';
@@ -196,6 +196,7 @@ function paneFrom(line, includeDead = false) {
     ...(launchState && launchState !== 'complete' && { launchPending: true }),
     sidebar,
     ...(role === 'tool' && /^\d+(?:\.\d+){3}$/.test(toolFor) && { toolFor }),
+    ...(role === 'tool' && sidebarShellFor === toolFor && toolFor && { sidebarShellFor }),
     ...(dead === '1' && { dead: true }),
     ...((team || teamRole) && { teamPane: true }),
     ...(linked === '1' && { linked: true }),
@@ -330,6 +331,7 @@ export class LocalNode {
     this.usageCommand = usage;
     this.observeSnapshot = observeSnapshot;
     this.sharedTasks = sharedTasks;
+    this.sidebarShellRequests = new Map();
     this.env = { ...process.env };
     this.launchCatalog = loadLaunchCatalog(this.env, () => this.models());
     delete this.env.TMUX;
@@ -2572,6 +2574,55 @@ export class LocalNode {
     return this.create(false, undefined, undefined, newSessionName(name));
   }
 
+  async sidebarShell({ agent, pane, session }) {
+    const key = String(pane || '');
+    if (!/^\d+(?:\.\d+){3}$/.test(key)) throw new Failure(400, 'Invalid Agent pane.');
+    const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && !item.exited && !item.stale
+      && item.pane?.key === key && item.pane.session === session);
+    if (!entry) throw new Failure(409, 'The Agent changed or is unavailable. Refresh and try again.');
+    if (this.sidebarShellRequests.has(key)) return this.sidebarShellRequests.get(key);
+    const operation = this.openSidebarShell(entry);
+    this.sidebarShellRequests.set(key, operation);
+    try { return await operation; } finally { this.sidebarShellRequests.delete(key); }
+  }
+
+  async openSidebarShell(entry) {
+    const serverSocket = (await this.tmux(['display-message', '-p', '#{socket_path}'])).trim();
+    const socketId = createHash('sha256').update(serverSocket).digest('hex').slice(0, 16);
+    const lock = join(workbenchState, 'sidebar-shell-' + socketId + '-' + entry.pane.key);
+    mkdirSync(workbenchState, { recursive: true, mode: 0o700 });
+    try { mkdirSync(lock, { mode: 0o700 }); }
+    catch (error) {
+      if (error.code === 'EEXIST') throw new Failure(409, 'Another side terminal request is in progress. Try again.');
+      throw error;
+    }
+    try { return await this.openLockedSidebarShell(entry); }
+    finally { await rmdir(lock); }
+  }
+
+  async openLockedSidebarShell(entry) {
+    const owner = await this.verify(entry.pane);
+    const candidates = (await this.panes()).filter((item) => item.session === owner.session && item.window === owner.window
+      && item.owned && item.sidebarShellFor === owner.key);
+    if (candidates.length > 1) throw new Failure(409, 'More than one side terminal exists. Close the extra terminal and retry.');
+    if (candidates.length) {
+      const existing = await this.verify(candidates[0]);
+      return { ...existing, cwd: (await this.tmux(['display-message', '-p', '-t', existing.pane, '#{pane_current_path}'])).trimEnd() };
+    }
+    const created = await this.create(true, owner.session, owner.key);
+    try {
+      await this.verify(owner);
+      await this.tmux(['set-option', '-p', '-t', created.pane, '@pane_role', 'tool', ';',
+        'set-option', '-p', '-t', created.pane, '@workbench_web_tool_for', owner.key, ';',
+        'set-option', '-p', '-t', created.pane, '@workbench_sidebar_shell_for', owner.key]);
+      const verified = await this.verify(created);
+      return { ...verified, cwd: (await this.tmux(['display-message', '-p', '-t', verified.pane, '#{pane_current_path}'])).trimEnd() };
+    } catch (error) {
+      await this.verify(created).then(() => this.tmux(['kill-pane', '-t', created.pane])).catch(() => {});
+      throw error;
+    } finally { this.recentSnapshot = null; }
+  }
+
   async create(split, session, anchor, name) {
     let output;
     let splitWindow;
@@ -3218,6 +3269,7 @@ export class LocalNode {
       case 'slash-command': return this.slashCommand(args);
       case 'exit-terminal-mode': return this.exitTerminalMode(args);
       case 'create': return this.create(args.split, args.session, args.anchor);
+      case 'sidebar-shell': return this.sidebarShell(args);
       case 'create-session': return this.createSession(args.name);
       case 'open': return this.watchOpen(args.pane, args.sidePanel === true, args.exclusive === true);
       case 'read': return this.watchRead(args.watch, args.after);
