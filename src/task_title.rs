@@ -836,7 +836,17 @@ pub fn hook_output(
         if agent.thread_name.is_some() {
             sync_thread_name(&bound_paths, &snapshot, &agent, clear)?;
         }
-        with_window(
+        let rules_context = crate::direction::rules::hook_context(
+            &bound_paths,
+            &snapshot,
+            &agent,
+            session,
+            event,
+            payload,
+        )
+        .ok()
+        .flatten();
+        let mut output = with_window(
             &bound_paths,
             &snapshot,
             &agent,
@@ -889,7 +899,17 @@ pub fn hook_output(
                     _ => Ok(json!({})),
                 }
             },
-        )
+        ).unwrap_or_else(|_| json!({}));
+        if let Some(rules_context) = rules_context {
+            let context = output["hookSpecificOutput"]["additionalContext"].as_str();
+            let context = match context.filter(|text| !text.is_empty()) {
+                Some(title) => format!("{title}\n\n{rules_context}"),
+                None => rules_context,
+            };
+            output["hookSpecificOutput"] =
+                json!({"hookEventName": event, "additionalContext": context});
+        }
+        Ok(output)
     })();
     // A missing daemon, expired pane, or unavailable lock must not block work.
     result.unwrap_or_else(|_| json!({}))

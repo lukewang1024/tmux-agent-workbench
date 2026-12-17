@@ -25,6 +25,7 @@ use crate::tmux::Tmux;
 
 mod continuation;
 mod reports;
+pub mod rules;
 mod workflow;
 pub(crate) use continuation::{
     ContinuationTarget, continue_executor, verify_continuation_fallback,

@@ -28,6 +28,45 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum RulesCommand {
+    /// Show the published rule version installed on this node.
+    Version,
+    /// Inspect delivery and explicit reading receipts.
+    Status {
+        /// Inspect all directions approved for this version.
+        #[arg(long)]
+        approved: bool,
+    },
+    /// Queue the current version for verified sessions using their native queue.
+    Sync {
+        /// Use the machine-local audience approved for this version.
+        #[arg(long)]
+        approved: bool,
+        /// Preview the eligible sessions without queueing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum enqueue attempts in this invocation.
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=8))]
+        limit: u16,
+    },
+    /// Read the current version from your own verified session.
+    Read,
+    /// Record paired-node availability from the local Workbench Web gateway.
+    Nodes {
+        /// Port of the local Workbench Web gateway.
+        #[arg(long)]
+        gateway_port: u16,
+    },
+    /// Confirm reading a delivered version in your own verified session.
+    Ack {
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        receipt: uuid::Uuid,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum DirectionCommand {
     Create {
         #[arg(long)]
@@ -592,6 +631,11 @@ enum Command {
     Hooks {
         #[command(subcommand)]
         command: HooksCommand,
+    },
+    /// Publish and verify Workbench role rules for managed sessions.
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
     },
     Hook {
         #[command(subcommand)]
@@ -2302,6 +2346,37 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 HooksCommand::Remove { target } => ("remove", target),
             };
             tmux_agent_workbench::hooks::manage(action, &target)?;
+        }
+        Command::Rules { command } => {
+            use tmux_agent_workbench::direction::rules;
+            let output = match command {
+                RulesCommand::Version => rules::version(&paths)?,
+                RulesCommand::Status { approved } => {
+                    rules::synchronize(&paths, &ServerIdentity::discover()?, approved, 0, true)?
+                }
+                RulesCommand::Sync {
+                    approved,
+                    dry_run,
+                    limit,
+                } => rules::synchronize(
+                    &paths,
+                    &ServerIdentity::discover()?,
+                    approved,
+                    limit,
+                    dry_run,
+                )?,
+                RulesCommand::Read => {
+                    println!("{}", rules::read(&paths, &ServerIdentity::discover()?)?);
+                    return Ok(());
+                }
+                RulesCommand::Nodes { gateway_port } => {
+                    rules::observe_nodes(&paths, &ServerIdentity::discover()?, gateway_port)?
+                }
+                RulesCommand::Ack { version, receipt } => {
+                    rules::acknowledge(&paths, &ServerIdentity::discover()?, &version, receipt)?
+                }
+            };
+            println!("{output}");
         }
         Command::Hook {
             command: HookCommand::Ingest { agent, event },

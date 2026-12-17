@@ -188,6 +188,18 @@ fn matches_fingerprint(process: &Process, expected: &ProcessFingerprint) -> bool
             == Path::new(&expected.executable)
 }
 
+/// Rule broadcasts can use the local native queue. An explicitly remote
+/// Codex TUI needs a verified connector for the authority behind its thread.
+pub(crate) fn uses_local_codex_queue(agent: &AgentProcess) -> bool {
+    agent.kind == AgentKind::Codex
+        && matches_live_process(agent, |process| {
+            process.cmd().iter().skip(1).all(|argument| {
+                let argument = argument.to_string_lossy();
+                argument != "--remote" && !argument.starts_with("--remote=")
+            })
+        })
+}
+
 pub(crate) fn live_codex_control_socket(identity: &ProcessFingerprint) -> Option<PathBuf> {
     let pid = Pid::from_u32(identity.pid);
     let mut system = System::new();
