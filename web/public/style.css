@@ -936,6 +936,17 @@ a.sheet-row { color: inherit; text-decoration: none; }
 .executor-defaults-editor fieldset { min-inline-size: 0; border: 0; padding: 0; margin: 0; }
 .executor-defaults-tiers > fieldset { border-block-start: 1px solid var(--line); padding-block: 6px; }
 .executor-defaults-editor > h3 { font-size: 16px; }
+.executor-defaults-editor > .sheet-actions {
+  position: sticky;
+  inset-block-end: 0;
+  background: var(--paper);
+  padding-block: 6px;
+  border-block-start: 1px solid var(--line);
+}
+.executor-defaults-editor :is(input, select, summary) { scroll-margin-block-end: 62px; }
+@media (max-width: 500px) {
+  .executor-defaults-filters { grid-template-columns: minmax(0, 1fr); }
+}
 @media (pointer: coarse) {
   .executor-defaults :is(button, select, input, summary) { min-height: 44px; }
 }
@@ -1628,6 +1639,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 }
 
 #overlay[data-wide][open] > .sheet { width: min(780px, calc(100% - 32px)); }
+#overlay[data-wide][data-presentation="bottom"][open]:has(.executor-defaults) > .sheet { width: 100%; }
 .archived-transcript { min-width: 0; }
 .archived-message { padding-block: 10px; overflow-wrap: anywhere; }
 .archived-message + .archived-message { border-top: 1px solid var(--line); }

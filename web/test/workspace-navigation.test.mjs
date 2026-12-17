@@ -4127,6 +4127,13 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
       await open();
       await row.getByText('inherited-model', { exact: true }).waitFor();
       assert.equal(await row.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
+      if (viewport.width < 500) {
+        const [typeBox, tierBox] = await Promise.all([
+          sheet.getByLabel(zh ? '预览执行者类型' : 'Preview Executor type').boundingBox(),
+          sheet.getByLabel(zh ? '预览任务档位' : 'Preview task tier').boundingBox(),
+        ]);
+        assert.ok(tierBox.y >= typeBox.y + typeBox.height);
+      }
       assert.deepEqual(previews[0], ['subdirection', 'terra']);
       assert.match(await row.ariaSnapshot(), /Codex[\s\S]*medium[\s\S]*flex/);
       assert.match(await sheet.ariaSnapshot(), zh ? /combobox "预览执行者类型"/ : /combobox "Preview Executor type"/);
@@ -4140,6 +4147,12 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
       const heading = sheet.getByRole('heading', { name: zh ? '修改' + sceneLabel : 'Edit ' + sceneLabel });
       assert.equal(await heading.evaluate((element) => element === document.activeElement), true);
       assert.equal(await sheet.locator('fieldset').first().evaluate((element) => getComputedStyle(element).borderTopWidth), '0px');
+      if (mobile) {
+        for (const name of zh ? ['保存', '取消'] : ['Save', 'Cancel']) {
+          const box = await sheet.getByRole('button', { name, exact: true }).boundingBox();
+          assert.ok(box.y >= 0 && box.y + box.height <= viewport.height);
+        }
+      }
       await profile('CLI').selectOption('traex');
       await profile(zh ? '模型' : 'Model').fill('discarded');
       await activate(sheet.getByRole('button', { name: zh ? '取消' : 'Cancel', exact: true }));
