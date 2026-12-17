@@ -250,6 +250,8 @@ def test_release(codex, core):
                 tmux('split-window', '-d', '-t', owner_pane, 'sleep 120')
                 executor_pane = tmux('new-window', '-d', '-t', 'Rules-fixture:', '-P', '-F',
                                      '#{pane_id}', 'sleep 120')
+                conflict_pane = tmux('new-window', '-d', '-t', 'Rules-fixture:', '-P', '-F',
+                                     '#{pane_id}', 'sleep 120')
                 new_pane = tmux('new-window', '-d', '-t', 'Rules-fixture:', '-P', '-F',
                                 '#{pane_id}', 'sleep 120')
                 foreign_pane = tmux('new-session', '-d', '-s', 'Foreign-fixture', '-P', '-F',
@@ -259,6 +261,25 @@ def test_release(codex, core):
                     tmux('set-option', '-t', name, '@workbench_direction', direction)
                     tmux('set-option', '-p', '-t', pane, '@workbench_direction_expert', direction)
                 with running_daemon(core, env):
+                    start(conflict_pane, 'WB-fixture-conflict-bootstrap')
+
+                    def idle_conflict():
+                        agent = existing(conflict_pane)
+                        return agent if agent and agent['base_state'] == 'idle' else None
+
+                    conflict = wait_for(idle_conflict, 'conflict fixture did not establish an idle thread')
+                    # Simulate a hook that missed Stop while the actual native
+                    # composer remains idle. The session and PID stay exact.
+                    subprocess.run([core, 'hook', 'ingest', 'codex', 'UserPromptSubmit'],
+                                   input=json.dumps({'agent_pid': conflict['process']['pid'],
+                                                     'session_id': conflict['verified_session_id']}),
+                                   env=env, text=True, check=True, capture_output=True, timeout=10)
+
+                    def screen_hook_disagree():
+                        agent = existing(conflict_pane)
+                        return agent and agent['hook_health'] == 'conflict' and agent['display_state'] == 'idle'
+
+                    wait_for(screen_hook_disagree, 'the idle screen did not disagree with the fixture hook')
                     start(executor_pane, 'Workbench-fixture-start')
                     executor = wait_for(lambda: existing(executor_pane, working=True),
                                         'executor hooks did not establish its live working thread')
@@ -275,6 +296,9 @@ def test_release(codex, core):
                     queued = next(x for x in sync['targets'] if x['pane'] == executor_pane)
                     assert queued['state'] == 'queued', queued
                     assert queued['thread'] == executor['verified_session_id'], queued
+                    reconciled = next(x for x in sync['targets'] if x['pane'] == conflict_pane)
+                    assert reconciled['state'] in {'queued', 'delivered', 'read_confirmed'}, reconciled
+                    assert reconciled['thread'] == conflict['verified_session_id'], reconciled
                     assert all(x['direction'] == own for x in sync['targets'])
                     assert not any('WB-fixture-executor-autonomy' in json.dumps(value)
                                    for _, value in seen if 'Workbench-fixture-start' in json.dumps(value))
@@ -289,7 +313,7 @@ def test_release(codex, core):
                              (root / 'denied').read_text(), 'foreign direction did not get rejected')
                     def acknowledgements():
                         path = root / 'ack.jsonl'
-                        return path.exists() and len(path.read_text().splitlines()) >= 3
+                        return path.exists() and len(path.read_text().splitlines()) >= 4
                     wait_for(acknowledgements, 'native tool did not record all reading receipts')
                     assert draft in tmux('capture-pane', '-p', '-J', '-t', executor_pane)
                     assert all(draft not in json.dumps(value) for _, value in seen)
@@ -297,12 +321,12 @@ def test_release(codex, core):
                         for path in root.glob('status-*.json'):
                             status = observed_file(path.name)
                             if (status and {x['pane'] for x in status['targets']} ==
-                                    {owner_pane, executor_pane, new_pane} and
+                                    {owner_pane, executor_pane, conflict_pane, new_pane} and
                                     all(x['state'] == 'read_confirmed' for x in status['targets'])):
                                 return status
                         return None
                     final = wait_for(all_read, 'no reading receipt confirmed the final status')
-                    assert {x['pane'] for x in final['targets']} == {owner_pane, executor_pane, new_pane}
+                    assert {x['pane'] for x in final['targets']} == {owner_pane, executor_pane, conflict_pane, new_pane}
                     assert all(x['state'] == 'read_confirmed' for x in final['targets']), final
                     assert next(x for x in final['targets'] if x['pane'] == executor_pane)['evidence']['queued_at']
 
@@ -324,7 +348,7 @@ def test_release(codex, core):
                         raise
                     assert recovered['enqueue_attempts'] == 0, recovered
                     assert all(x['state'] == 'read_confirmed' for x in recovered['targets']), recovered
-                    print('PASS Workbench with real Codex: startup, busy boundary, draft, ACL, reading receipts and daemon restart')
+                    print('PASS Workbench with real Codex: startup, hook/display conflicts, busy boundary, draft, ACL, reading receipts and daemon restart')
             finally:
                 stop_fixture(tmux, codex, env)
 

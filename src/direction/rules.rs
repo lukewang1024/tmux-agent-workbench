@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::model::{DisplayState, HookHealth};
+use crate::model::{BaseState, DisplayState, HookHealth, StateSource};
 
 const MAX_PACK: u64 = 16 * 1024;
 const PACK_FILE: &str = "agent-rules.json";
@@ -720,7 +720,7 @@ fn queue_readiness(
             "no_supported_transport"
         });
     }
-    if agent.hook_health != HookHealth::Healthy {
+    if !verified_queue_lifecycle(session) {
         return Some("unverified_lifecycle");
     }
     if local_process(agent).is_none() {
@@ -734,6 +734,21 @@ fn queue_readiness(
         return Some("no_verified_queue");
     }
     None
+}
+
+fn verified_queue_lifecycle(session: &Session<'_>) -> bool {
+    let agent = session.agent;
+    if agent.hook_health == HookHealth::Healthy {
+        return true;
+    }
+    // A stable disagreement between the screen and the last hook affects the
+    // activity display. A native queue works for either activity state when
+    // both session identity fields still bind the same original thread.
+    agent.hook_health == HookHealth::Conflict
+        && agent.state_source == StateSource::Hook
+        && !matches!(agent.base_state, BaseState::Blocked | BaseState::Unknown)
+        && agent.hook_session_id.as_deref() == Some(session.native_id.as_str())
+        && agent.verified_session_id.as_deref() == Some(session.native_id.as_str())
 }
 
 fn native_queue_supported(executable: &str) -> bool {
@@ -776,7 +791,7 @@ fn enqueue(
             current.thread == session.thread
                 && Recipient::of(current.agent).as_ref() == Some(recipient)
                 && Session::by_thread(paths, &latest, current.thread).is_some()
-                && current.agent.hook_health == HookHealth::Healthy
+                && verified_queue_lifecycle(current)
                 && !matches!(
                     current.agent.display_state,
                     DisplayState::Blocked | DisplayState::Unknown
@@ -867,15 +882,30 @@ struct CatalogNode {
     #[serde(default)]
     snapshot_available: bool,
     #[serde(default)]
+    catalog_stale: bool,
+    #[serde(default)]
     agents: Vec<CatalogAgent>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CatalogAgent {
     id: String,
     kind: String,
     direction: Option<String>,
     thread: Option<String>,
+    #[serde(default, skip_serializing)]
+    exited: bool,
+    #[serde(default, skip_serializing)]
+    stale: bool,
+    #[serde(default, skip_serializing)]
+    terminated_at: Option<u64>,
+}
+
+impl CatalogAgent {
+    fn is_live(&self) -> bool {
+        !self.exited && !self.stale && self.terminated_at.is_none()
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -890,6 +920,8 @@ struct NodeObservation {
     state: Status,
     reason: String,
     active_agents: usize,
+    #[serde(default)]
+    inactive_agents: usize,
     targets: Vec<CatalogAgent>,
 }
 
@@ -966,20 +998,28 @@ fn node_inventory(
         .filter(|node| node.id != "local")
         .map(|node| {
             let last = previous.nodes.iter().find(|entry| entry.node == node.id);
-            let (state, reason) = match (node.state.as_str(), node.snapshot_available) {
+            let fresh = node.snapshot_available && !node.catalog_stale;
+            let (state, reason) = match (node.state.as_str(), fresh) {
                 ("online", true) => (Status::Unsupported, "no_rules_capability"),
                 ("online", false) => (Status::Pending, "no_verified_node_snapshot"),
                 _ => (Status::Offline, "waiting_for_paired_node"),
             };
-            let (active_agents, targets) = if node.snapshot_available && node.state == "online" {
+            let (active_agents, inactive_agents, targets) = if fresh && node.state == "online" {
+                let active = node.agents.iter().filter(|agent| agent.is_live()).count();
+                let inactive = node.agents.len() - active;
                 (
-                    node.agents.len(),
-                    node.agents.into_iter().filter(in_scope).collect(),
+                    active,
+                    inactive,
+                    node.agents
+                        .into_iter()
+                        .filter(|agent| agent.is_live() && in_scope(agent))
+                        .collect(),
                 )
             } else {
                 last.map(|entry| {
                     (
                         entry.active_agents,
+                        entry.inactive_agents,
                         entry
                             .targets
                             .iter()
@@ -995,6 +1035,7 @@ fn node_inventory(
                 state,
                 reason: reason.into(),
                 active_agents,
+                inactive_agents,
                 targets,
             }
         })
@@ -1158,7 +1199,10 @@ mod tests {
             {"id": "local", "state": "online"},
             {"id": "peer", "state": "online", "snapshotAvailable": true, "agents": [
                 {"id": "visible", "kind": "codex", "direction": allowed, "thread": Uuid::new_v4()},
-                {"id": "foreign", "kind": "claude", "direction": other}
+                {"id": "foreign", "kind": "claude", "direction": other},
+                {"id": "exited", "kind": "codex", "direction": allowed, "exited": true},
+                {"id": "old-record", "kind": "claude", "direction": allowed, "terminatedAt": 12},
+                {"id": "stale", "kind": "codex", "direction": allowed, "stale": true}
             ]},
             {"id": "old", "state": "online", "snapshotAvailable": false},
         ]})).unwrap(), &HashSet::from([allowed]), &NodeInventory::default());
@@ -1166,6 +1210,8 @@ mod tests {
         assert_eq!(observed.nodes[0].state, Status::Unsupported);
         assert_eq!(observed.nodes[1].state, Status::Pending);
         assert_eq!(observed.nodes[0].targets.len(), 1);
+        assert_eq!(observed.nodes[0].active_agents, 2);
+        assert_eq!(observed.nodes[0].inactive_agents, 3);
         let offline = node_inventory(
             serde_json::from_value(json!({"nodes": [
                 {"id": "local", "state": "online"}, {"id": "peer", "state": "offline"}
