@@ -108,6 +108,16 @@ requires_openai_auth=false
     return env, profile
 
 
+def stop_fixture(tmux, codex, env):
+    try:
+        tmux('kill-server')
+    finally:
+        # Newer Codex launches a separate app-server daemon. Stop it using
+        # only the isolated profile before its temporary directory is removed.
+        subprocess.run([codex, 'app-server', 'daemon', 'stop'], env=env,
+                       capture_output=True, timeout=8)
+
+
 def test(codex):
     with TemporaryDirectory(prefix='wb-rule-queue-') as tmp, provider() as (port, seen, hold):
         root = Path(tmp)
@@ -154,7 +164,7 @@ def test(codex):
             assert all('Workbench-fixture-unsent-draft' not in json.dumps(x) for x in seen)
             print('PASS real Codex: queue waited for the turn boundary and retained the unsent draft')
         finally:
-            tmux('kill-server')
+            stop_fixture(tmux, codex, env)
 
 
 def test_release(codex, core):
@@ -316,7 +326,7 @@ def test_release(codex, core):
                     assert all(x['state'] == 'read_confirmed' for x in recovered['targets']), recovered
                     print('PASS Workbench with real Codex: startup, busy boundary, draft, ACL, reading receipts and daemon restart')
             finally:
-                tmux('kill-server')
+                stop_fixture(tmux, codex, env)
 
 
 if __name__ == '__main__':
