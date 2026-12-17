@@ -1317,8 +1317,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {
       const refresh = method === 'POST';
       const automatic = refresh && request.searchParams.get('automatic') === '1';
+      const provider = request.searchParams.get('provider');
+      if (provider && !['agy', 'traex'].includes(provider)) throw new Failure(400, 'Unknown usage provider.');
       return json(res, await requestNode(req, session, 'local', 'usage', {
-        refresh, ...(automatic && { automatic }),
+        refresh, ...(automatic && { automatic }), ...(provider && { provider }),
       }, refresh));
     }
     if (path === '/api/agent-tasks' && method === 'GET') {

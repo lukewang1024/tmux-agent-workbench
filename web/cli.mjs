@@ -73,7 +73,7 @@ function local(values) {
   return new LocalNode({
     socket: values.socket,
     core: process.env.WORKBENCH_WEB_CORE,
-    usage: process.env.WORKBENCH_WEB_USAGE || join(dirname(fileURLToPath(import.meta.url)), '../bin/workbench-codex-limits'),
+    usage: process.env.WORKBENCH_WEB_USAGE || join(dirname(fileURLToPath(import.meta.url)), 'codex-limits.py'),
     observeSnapshot: values['observe-snapshot'],
     sharedTasks: values['shared-tasks'] === true,
   });

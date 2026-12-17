@@ -401,9 +401,14 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   assert.equal((await post('/api/usage?automatic=1', view, {})).status, 403);
   assert.equal((await http(port, '/api/usage', { headers: operate })).status, 403);
   assert.equal((await post('/api/usage?automatic=1', { Cookie: cookies['local-operator-key'], Origin: origin }, {})).status, 200);
+  assert.equal((await post('/api/usage?provider=agy', view, {})).status, 403);
+  assert.equal((await post('/api/usage?provider=traex', operate, {})).status, 403);
+  assert.equal((await post('/api/usage?provider=unknown', { Cookie: cookies['local-operator-key'], Origin: origin }, {})).status, 400);
+  assert.equal((await post('/api/usage?provider=agy&node=paired-1&automatic=1', { Cookie: cookies['local-operator-key'], Origin: origin }, {})).status, 200);
   assert.deepEqual(requests.filter(({ method }) => method === 'usage'), [
     { method: 'usage', args: { refresh: false } },
     { method: 'usage', args: { refresh: true, automatic: true } },
+    { method: 'usage', args: { refresh: true, automatic: true, provider: 'agy' } },
   ]);
   const sensitive = 'private test data';
   const correction = { revision: 3, state: 'done', note: 'Verified the result' };

@@ -75,8 +75,8 @@ print((root / 'result.json').read_text())
     console.log(JSON.stringify([older, failed, backoff, await manual()]));
   `);
   assert.deepEqual(older, { ...fresh, stale: false });
-  assert.deepEqual(failed, { ...fresh, stale: true, refresh_failed: true });
-  assert.deepEqual(backoff, { ...fresh, stale: true, refresh_failed: true });
+  assert.deepEqual(failed, { ...fresh, stale: true, refresh_failed: true, failure_reason: 'invalid_response' });
+  assert.deepEqual(backoff, { ...fresh, stale: true, refresh_failed: true, failure_reason: 'invalid_response' });
   assert.deepEqual(recovered, { ...next, stale: false });
   assert.equal(await readFile(calls, 'utf8'), 'query\n'.repeat(4));
   assert.deepEqual(JSON.parse(await readFile(shared)), next);
@@ -86,12 +86,18 @@ print((root / 'result.json').read_text())
   const restarted = await inGateway(`clock += 62_000; console.log(JSON.stringify(await auto()));`);
   assert.deepEqual(restarted, { ...next, stale: false });
   assert.equal(await readFile(calls, 'utf8'), 'query\n'.repeat(4));
+  const expired = quota(now + 62, 95);
+  expired.payload.rate_limits.primary.resets_at = now - 100;
+  await writeFile(shared, JSON.stringify(expired));
+  await writeFile(mirror, JSON.stringify(expired));
+  assert.deepEqual(await inGateway('clock += 62_000; console.log(JSON.stringify(await read()));'),
+    { ...expired, stale: true, reset_expired: true });
 });
 
 test('direct CLI launch finds its quota sampler without wrapper environment', async (t) => {
   const { spawn } = await import('node:child_process');
   const { createServer } = await import('node:net');
-  const { chmod } = await import('node:fs/promises');
+  const { chmod, cp, symlink } = await import('node:fs/promises');
   const root = await mkdtemp(join(tmpdir(), 'wb-direct-usage-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const codex = join(root, 'codex');
@@ -112,9 +118,13 @@ for line in sys.stdin:
     });
     socket.on('error', reject);
   });
+  const source = new URL('..', import.meta.url).pathname;
+  const staged = join(root, 'web-only');
+  await cp(source, staged, { recursive: true, filter: (path) => !path.includes('/node_modules') });
+  await symlink(join(source, 'node_modules'), join(staged, 'node_modules'));
   const env = { ...process.env, PATH: root + ':' + process.env.PATH, XDG_STATE_HOME: root };
   delete env.WORKBENCH_WEB_USAGE;
-  const child = spawn(process.execPath, [new URL('../cli.mjs', import.meta.url).pathname, 'serve',
+  const child = spawn(process.execPath, [join(staged, 'cli.mjs'), 'serve',
     '--origin', `http://localhost:${port}`, '--listen', `127.0.0.1:${port}`, '--state', join(root, 'web')],
   { env, stdio: 'ignore' });
   t.after(async () => { if (child.exitCode === null) { child.kill(); await new Promise((resolve) => child.once('exit', resolve)); } });

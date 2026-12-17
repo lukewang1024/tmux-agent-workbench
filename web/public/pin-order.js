@@ -18,6 +18,7 @@ const holdMs = 300;
 const touchSlop = 8;
 const mouseSlop = 6;
 const edgeSize = 32;
+const previewInset = 16;
 
 function sameNodeRows(row, rack) {
   return [...rack.querySelectorAll('[data-pin-key]')].filter((item) => item.dataset.pinNode === row.dataset.pinNode);
@@ -89,10 +90,9 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
     marker.hidden = !point;
     if (point) {
       const line = point.line.getBoundingClientRect();
-      const left = Math.max(line.left, bounds.left) + 4;
-      const right = Math.min(line.right, bounds.right) - 4;
+      const left = bounds.left + rack.clientLeft + 4;
       const at = point.before ? line.top : line.bottom - 3;
-      marker.style.width = Math.max(0, right - left) + 'px';
+      marker.style.width = Math.max(0, rack.clientWidth - 8) + 'px';
       marker.style.transform = `translate3d(${left}px, ${Math.max(top, Math.min(at, bottom - 3))}px, 0)`;
     }
   }
@@ -131,7 +131,9 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
   function lift() {
     const { grip, row, rack, startX, startY } = drag;
     if (!root.contains(row) || !row.getClientRects().length) { stop(false); return; }
-    const { left, top, width, height } = row.getBoundingClientRect();
+    const { left, top, width: rowWidth, height } = row.getBoundingClientRect();
+    // Leave part of the insertion line visible when the preview covers the gap.
+    const width = Math.max(1, rowWidth - 2 * previewInset);
     const preview = row.cloneNode(true);
     for (const name of ['pinKey', 'pinNode', 'task']) delete preview.dataset[name];
     preview.classList.add('pin-drag-preview');
@@ -150,7 +152,7 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
     const items = sameNodeRows(row, rack).map((item) => ({ row: item, parts: pinParts(item) }));
     Object.assign(drag, { preview, marker, parts, items, width, list: rack.closest('.list-content'),
       heading: rack.querySelector(':scope > .subheading'),
-      offsetX: startX - left, offsetY: startY - top });
+      offsetX: startX - left - (rowWidth - width) / 2, offsetY: startY - top });
     positionPreview();
     document.body.append(preview, marker);
     suppressClick = true;

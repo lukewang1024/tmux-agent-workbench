@@ -1,3 +1,4 @@
+import { ProviderUsage } from './usage-providers.mjs';
 import { DirectionMemberKind, LaunchRole, directionMemberKind, isDirectionOwner } from './public/agent-roles.js';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -312,9 +313,11 @@ export class LocalNode {
   commandLists = new Map();
   coreCapabilities = new CoreCapabilities((args, options) => this.coreCommand(args, options));
   confirmationRead = null;
+  providerUsage = new ProviderUsage();
   refreshingUsage = null;
   refreshedUsage = null;
   usageRefreshFailed = false;
+  usageFailureReason = null;
   nextUsageRefresh = 0;
   history = new History();
 
@@ -3121,8 +3124,17 @@ export class LocalNode {
             const previous = this.refreshedUsage;
             this.refreshedUsage = await saveUsage(previous?.updated_at >= snapshot.updated_at ? previous : snapshot);
           }).then(
-            () => { this.usageRefreshFailed = false; },
-            () => { this.usageRefreshFailed = true; },
+            () => { this.usageRefreshFailed = false; this.usageFailureReason = null; },
+            (error) => {
+              this.usageRefreshFailed = true;
+              const detail = String(error?.stderr || '');
+              this.usageFailureReason = error?.killed ? 'timeout'
+                : error?.code === 'ENOENT' || /can't open file|No such file or directory/i.test(detail) ? 'sampler_unavailable'
+                : /No Codex account quota|No valid quota windows/i.test(detail) ? 'no_quota'
+                : /timed out/i.test(detail) ? 'timeout'
+                : error?.message === 'Codex returned no quota snapshot.' || error instanceof SyntaxError ? 'invalid_response'
+                : 'authentication_or_upstream';
+            },
           ).finally(() => {
             this.nextUsageRefresh = Date.now() + usageRefreshInterval;
             this.refreshingUsage = null;
@@ -3133,11 +3145,14 @@ export class LocalNode {
       }
     }
     const latest = this.refreshedUsage = latestUsage(this.refreshedUsage);
-    if (!latest) return (this.usageRefreshFailed || !this.usageCommand) ? { refresh_failed: true } : null;
+    if (!latest) return (this.usageRefreshFailed || !this.usageCommand) ? { refresh_failed: true, failure_reason: this.usageFailureReason || 'sampler_unavailable' } : null;
     const age = Date.now() - latest.updated_at * 1_000;
     const refreshFailed = !this.usageCommand || this.usageRefreshFailed;
-    const stale = refreshFailed || age > usageMaxAge * 1_000;
-    return { ...latest, stale, ...(refreshFailed ? { refresh_failed: true } : {}) };
+    const limits = latest.payload.rate_limits;
+    const resetExpired = [limits.primary, limits.secondary, limits.individual_limit].some((window) =>
+      Number.isFinite(window?.resets_at) && window.resets_at > 0 && Date.now() > (window.resets_at + 60) * 1_000);
+    const stale = refreshFailed || resetExpired || age > usageMaxAge * 1_000;
+    return { ...latest, stale, ...(resetExpired ? { reset_expired: true } : {}), ...(refreshFailed ? { refresh_failed: true, failure_reason: this.usageFailureReason || 'sampler_unavailable' } : {}) };
   }
 
   request(method, args) {
@@ -3215,7 +3230,7 @@ export class LocalNode {
       case 'resize': return this.watchResize(args.watch, args.cols, args.rows);
       case 'scroll': return this.watchScroll(args.watch, args.direction, args.steps, args.x, args.y);
       case 'close': return this.watchClose(args.watch);
-      case 'usage': return this.usage(args.refresh, args.automatic);
+      case 'usage': return args.provider ? this.providerUsage.read(args.provider, args.refresh, this.env) : this.usage(args.refresh, args.automatic);
       default: throw unsupportedNodeOperation();
     }
   }

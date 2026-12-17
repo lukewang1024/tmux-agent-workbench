@@ -266,8 +266,10 @@ test('visible Usage refreshes by clock and by hand, preserving newer readings', 
   let fetched = quota(start + 60, 66);
   let pendingRead;
   await page.route('**/api/usage*', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.has('provider')) return route.fulfill({ json: { status: 'unavailable', reason: 'not_installed' } });
     const method = route.request().method();
-    const automatic = new URL(route.request().url()).searchParams.has('automatic');
+    const automatic = url.searchParams.has('automatic');
     methods.push(automatic ? 'automatic' : method);
     if (method === 'GET' && pendingRead) {
       const { started, release } = pendingRead;
@@ -347,14 +349,39 @@ test('touch Usage shows sample time, refresh failure and recovery', { skip: !pla
   await page.goto(origin);
   await page.locator('#modules').tap();
   await page.locator('#settings-trigger').tap();
-  await page.locator('#usage-note').getByText('Updated', { exact: false }).waitFor();
+  await page.locator('#usage-note').getByText('Sampled', { exact: false }).waitFor();
   await page.locator('#usage-refresh').tap();
   await page.locator('#usage-note').getByText('Refresh failed. Last recorded', { exact: false }).waitFor();
   assert.match(await page.locator('#usage-note').textContent(), /\d/);
   fail = false;
   await page.locator('#usage-refresh').tap();
   await page.locator('#usage-windows meter[value="30"]').waitFor();
-  await page.locator('#usage-note').getByText('Updated', { exact: false }).waitFor();
+  await page.locator('#usage-note').getByText('Sampled', { exact: false }).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+for (const mobile of [false, true]) test(`Usage providers display availability and recover on ${mobile ? 'touch' : 'desktop'}`, { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin, mobile ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : {});
+  const { page, errors } = await harness.page();
+  const start = 1_800_000_000;
+  let failed = true;
+  await page.route('**/api/usage*', (route) => {
+    const provider = new URL(route.request().url()).searchParams.get('provider');
+    if (!provider) return route.fulfill({ json: quota(start, 40) });
+    if (provider === 'traex' || failed) return route.fulfill({ json: { status: 'unavailable', reason: provider === 'traex' ? 'unsupported' : 'not_signed_in' } });
+    return route.fulfill({ json: { status: 'ok', updated_at: start, windows: [{ label: 'Fixture window', remaining: 35 }] } });
+  });
+  await page.clock.install({ time: new Date(start * 1000) });
+  await page.goto(origin); await page.locator('#modules').click(); await page.locator('#settings-trigger').click();
+  const agy = page.locator('[data-provider="agy"]'), trae = page.locator('[data-provider="traex"]');
+  await agy.getByText('CLI account is not signed in').waitFor();
+  await trae.getByText('This CLI version does not expose quota').waitFor();
+  assert.equal(await agy.locator('meter').count(), 0);
+  failed = false;
+  if (mobile) await page.locator('#usage-refresh').tap(); else await page.locator('#usage-refresh').click();
+  await agy.locator('meter[value="35"]').waitFor();
+  await agy.getByText('Sampled', { exact: false }).waitFor();
   assert.deepEqual(errors, []);
 });
 
@@ -368,6 +395,7 @@ test('Usage viewers and denied refreshes fall back to read-only polling', { skip
     let cached = quota(start - 700, 40, true);
     await page.route('**/api/session', (route) => route.fulfill({ json: { authenticated: true, role, nodes: ['local'] } }));
     await page.route('**/api/usage*', (route) => {
+      if (new URL(route.request().url()).searchParams.has('provider')) return route.fulfill({ json: { status: 'unavailable', reason: 'not_installed' } });
       const method = route.request().method();
       methods.push(method);
       return method === 'GET' ? route.fulfill({ json: cached })
