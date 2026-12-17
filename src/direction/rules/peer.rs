@@ -166,16 +166,23 @@ pub(super) fn self_receipt(
         }
     };
     let agent = resolve_agent(&current, &source)?;
-    let session = Session::verify(paths, agent)
-        .filter(|session| {
-            local_process(agent).is_some()
-                && Session::by_thread(paths, &current, session.thread).is_some()
-        })
-        .ok_or("the calling Agent has no unique live thread")?;
-    if let Caller::Host(observed) = source
-        && observed
+    let thread = match &source {
+        // The daemon has already verified the Trae tool's peer PID, the
+        // live process instance, and the unique thread on the host. A tool
+        // in a private PID namespace cannot recheck that host PID locally.
+        Caller::Host(observed) if agent.kind == AgentKind::Trae => observed
             .thread
-            .is_some_and(|thread| thread != session.thread)
+            .filter(|thread| workflow_thread(paths, agent) == Some(*thread)),
+        _ => Session::verify(paths, agent)
+            .filter(|session| {
+                local_process(agent).is_some()
+                    && Session::by_thread(paths, &current, session.thread).is_some()
+            })
+            .map(|session| session.thread),
+    }
+    .ok_or("the calling Agent has no unique live thread")?;
+    if let Caller::Host(observed) = source
+        && observed.thread.is_some_and(|observed| observed != thread)
     {
         return Err("the calling Agent changed threads".into());
     }
@@ -187,9 +194,9 @@ pub(super) fn self_receipt(
     let recipient = Recipient::of(agent).ok_or("Agent process unavailable")?;
     Ok((
         direction,
-        session.thread,
+        thread,
         recipient,
-        receipt_file(paths, server, pack, session.thread),
+        receipt_file(paths, server, pack, thread),
     ))
 }
 

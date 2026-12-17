@@ -92,32 +92,41 @@ fn detached_codex_hook_tolerates_unmatched_pane_and_still_delivers_when_matched(
 }
 
 #[test]
-fn trae_native_child_does_not_report_its_parent_pane() {
+fn trae_auxiliary_session_does_not_report_its_parent_pane() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = temp.path().join("tmux-agent-workbench");
     std::fs::create_dir(&runtime).unwrap();
     let listener = UnixListener::bind(runtime.join("daemon-test.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tmux-agent-workbench"))
-        .args(["hook", "ingest", "trae", "UserPromptSubmit"])
-        .env("XDG_RUNTIME_DIR", temp.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(br#"{"session_id":"child","agent_id":"native-worker","cwd":"/tmp"}"#)
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"{}\n");
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    let native_child = r#"{"session_id":"child","agent_id":"native-worker","agent_pid":4242}"#;
+    let title_helper = r#"{"session_id":"title-helper","transcript_path":null,"agent_pid":4242}"#;
+    for (event, payload) in [
+        ("UserPromptSubmit", native_child),
+        ("SessionStart", title_helper),
+        ("UserPromptSubmit", title_helper),
+        ("Stop", title_helper),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tmux-agent-workbench"))
+            .args(["hook", "ingest", "trae", event])
+            .env("XDG_RUNTIME_DIR", temp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"{}\n");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[test]
