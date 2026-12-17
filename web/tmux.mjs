@@ -242,7 +242,7 @@ function terminalBytes(value) {
   return decoded.subarray(0, length);
 }
 
-const validDispatchScene = (scene) => typeof scene === 'string' && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(scene);
+export const validDispatchScene = (scene) => typeof scene === 'string' && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(scene);
 
 function launchProfileArgs(profile) {
   if (profile === undefined) return [];
@@ -935,7 +935,10 @@ export class LocalNode {
   }
 
   async launchOptions({ target }) {
-    return this.launchCatalog(await this.coreLaunchOptions(), target);
+    const options = await this.coreLaunchOptions();
+    if (target === 'executor-defaults') return { directionExecutorDefaults: options.directionExecutorDefaults,
+      agentTeamDispatch: options.agentTeamDispatch };
+    return this.launchCatalog(options, target);
   }
 
   async launchProfile(profile, target, legacyExecutor = false) {

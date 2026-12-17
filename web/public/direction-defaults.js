@@ -1,164 +1,151 @@
 import { button, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { dispatchTierLabel, dispatchTiers } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
+import { defaultsForEditing, directionDefaultsEditor, executorCLIName, executorScopeHelp, executorTypeOptions,
+  labeledControl } from './direction-defaults-editor.js?v=WORKBENCH_CACHE_VERSION';
 
-const clis = [['', ''], ['codex', 'Codex'], ['traex', 'TraeX'], ['claude', 'Claude Code'],
-  ['antigravity', 'Antigravity'], ['opencode', 'OpenCode'], ['pi', 'Pi'], ['dsh', 'DeepSeek Harness']];
-const optional = (value) => value.trim() || undefined;
-
-export function directionDefaultsForm({ t, read, save, close }) {
-  const form = make('form', 'workspace-form');
-  const status = make('p', 'sheet-note', t('loadingAgentLaunchOptions'));
-  status.setAttribute('role', 'status');
-  const fields = make('fieldset', 'workspace-form');
-  fields.disabled = true;
-  const cli = make('select');
-  for (const [value, name] of clis) cli.add(new Option(name || t('executorDefaultsInherit'), value));
+export function directionDefaultsForm({ t, nodeName, read, save, close }) {
+  const root = make('div', 'executor-defaults');
+  const overview = make('section', 'workspace-form executor-defaults-overview');
   const role = make('select');
-  for (const [value, label] of [['', 'executorDefaultsBothRoles'], ['subdirection', 'addSubdirection'], ['executor', 'dispatchExecutor']]) {
-    role.add(new Option(t(label), value));
-  }
-  const scene = control();
-  scene.placeholder = t('executorDefaultsNoScene');
-  scene.pattern = '[a-z0-9][a-z0-9_\\-]{0,39}';
-  scene.maxLength = 40;
-  const suggestions = make('datalist');
-  suggestions.id = 'owner-executor-scenes';
-  scene.setAttribute('list', suggestions.id);
-  const model = control();
-  const preset = control();
-  const recommendation = control();
-  const rows = dispatchTiers.map((tier) => ({
-    tier, model: control(), effort: control(), speed: make('select'),
-  }));
-  const tiers = make('details', 'workspace-form');
-  tiers.append(make('summary', '', t('executorDefaultsTiers')));
-  for (const row of rows) {
-    const group = make('fieldset', 'workspace-form');
-    group.append(make('legend', '', dispatchTierLabel(row.tier)),
-      labeled('model', row.model), labeled('launchReasoning', row.effort), labeled('chatSpeed', row.speed));
-    for (const value of ['', 'standard', 'fast', 'ultrafast']) {
-      row.speed.add(new Option(value || t('executorDefaultsInherit'), value));
-    }
-    tiers.append(group);
-  }
-  const submit = make('button', 'primary', t('executorDefaultsSave'));
-  submit.type = 'submit';
-  submit.disabled = true;
-  const reload = button(t('executorDefaultsReload'), 'secondary', load);
-  reload.hidden = true;
-  fields.append(labeled('executorDefaultsRole', role), labeled('executorScene', scene), suggestions,
-    labeled('launchCLI', cli), labeled('model', model), labeled('executorProviderPreset', preset),
-    labeled('executorRecommendation', recommendation), tiers);
-  form.append(fields, status, sheetActions(button(t('cancel'), 'plain', close), reload, submit));
-  let revision;
+  executorTypeOptions(t, role);
+  const tier = make('select');
+  for (const value of dispatchTiers) tier.add(new Option(dispatchTierLabel(value), value));
+  tier.value = 'terra';
+  const filters = make('div', 'executor-defaults-filters');
+  filters.append(labeledControl(t('executorDefaultsPreviewType'), role), labeledControl(t('executorDefaultsPreviewTier'), tier));
+  const roleHelp = make('p', 'sheet-note', t(executorScopeHelp[role.value]));
+  roleHelp.id = 'executor-defaults-preview-help';
+  role.setAttribute('aria-describedby', roleHelp.id);
+  const note = make('p', 'sheet-note', t('executorDefaultsPreviewNode', { node: nodeName }));
+  const status = make('p', 'sheet-note');
+  status.setAttribute('role', 'status');
+  const catalogNote = make('p', 'sheet-note', t('executorDefaultsCatalogUnavailable'));
+  catalogNote.hidden = true;
+  const list = make('ul', 'executor-defaults-list');
+  const retry = button(t('executorDefaultsReload'), 'secondary', () => void load());
+  retry.hidden = true;
+  const editButtons = new Map();
+  overview.append(filters, roleHelp, note, status, catalogNote, list, sheetActions(retry, button(t('close'), 'plain', close)));
+  root.append(overview);
   let settings;
-  let currentRole = '';
-  let currentScene = '';
+  let scenes = [];
+  let request;
 
-  function control() {
-    const input = make('input');
-    input.autocomplete = 'off';
-    input.spellcheck = false;
-    input.maxLength = 128;
-    input.placeholder = t('executorDefaultsInherit');
-    return input;
+  const zh = document.documentElement.lang.toLowerCase().startsWith('zh');
+  const sceneName = (row) => row.id ? (zh ? row.label : row.label_en) || row.id : t('executorDefaultsDefaultScene');
+
+  function previewError(issue) {
+    if (!issue || issue === 'unsupported') return t('executorDefaultsPreviewUnavailable');
+    if (/no current benchmark recommendation/i.test(issue)) return t('executorDefaultsNoRecommendation');
+    return issue;
   }
 
-  function labeled(key, input) {
-    const label = make('label', '', t(key));
-    input.setAttribute('aria-label', t(key));
-    label.append(input);
-    return label;
+  function rowDetails(row, pending) {
+    if (pending) return make('p', 'sheet-note executor-defaults-profile', t('executorDefaultsCalculating'));
+    const profile = row.effective?.profile;
+    if (!profile) return make('p', 'sheet-note executor-defaults-profile', previewError(row.issue));
+    const option = (key, value) => {
+      const pair = make('div');
+      pair.append(make('dt', '', t(key)), make('dd', '', value || t('executorDefaultsUnspecified')));
+      return pair;
+    };
+    const values = make('dl', 'executor-defaults-values');
+    values.append(option('launchCLI', executorCLIName(profile.cli)), option('model', profile.model),
+      option('launchReasoning', profile.effort), option('chatSpeed', profile.speed));
+    const block = make('div', 'executor-defaults-profile');
+    const source = row.effective.source === 'direction-scene' ? 'executorDefaultsSceneOverride'
+      : row.effective.source === 'direction' ? (row.id ? 'executorDefaultsFromDirection' : 'executorDefaultsDirect')
+        : 'executorDefaultsFromGlobal';
+    block.append(values, make('p', 'sheet-note executor-defaults-source', t(source)));
+    return block;
   }
 
-  function controls() {
-    model.disabled = !cli.value;
-    preset.parentElement.hidden = !['traex', 'claude', 'opencode'].includes(cli.value);
-    recommendation.parentElement.hidden = cli.value !== 'codex';
-    tiers.hidden = !cli.value;
-    for (const row of rows) {
-      row.speed.parentElement.hidden = cli.value !== 'codex';
-    }
+  function paintRows(pending = false) {
+    const focused = document.activeElement?.dataset.executorDefaultsEdit;
+    editButtons.clear();
+    list.replaceChildren(...scenes.map((row) => {
+      const name = sceneName(row);
+      const item = make('li', 'executor-defaults-row');
+      const title = make('div', 'executor-defaults-row-title');
+      title.append(make('h3', '', name));
+      if (row.id) {
+        if (row.saved) title.append(make('p', 'sheet-note', t('executorDefaultsSavedScene')));
+        else if (row.id !== name) title.append(make('p', 'sheet-note', row.id));
+      }
+      const edit = button(t('executorDefaultsEdit'), 'plain', () => openEditor(row));
+      edit.dataset.executorDefaultsEdit = row.id;
+      edit.setAttribute('aria-label', t('executorDefaultsEditTitle', { name }));
+      editButtons.set(row.id, edit);
+      item.append(title, edit, rowDetails(row, pending));
+      return item;
+    }));
+    if (focused !== undefined) editButtons.get(focused)?.focus({ preventScroll: true });
   }
 
-  function paintSlot() {
-    const scope = currentRole ? settings.roles?.[currentRole] : settings;
-    const block = currentScene ? scope?.scenes?.[currentScene] : scope;
-    const saved = block?.default;
-    cli.value = saved?.cli || '';
-    for (const [key, input] of Object.entries({ model, preset, recommendation })) input.value = saved?.[key] || '';
-    for (const row of rows) {
-      const tier = block?.tiers?.[row.tier];
-      for (const key of ['model', 'effort', 'speed']) row[key].value = tier?.[key] || '';
-    }
-    const scenes = new Set([...Object.keys(settings.scenes || {}), ...Object.keys(scope?.scenes || {})]);
-    suggestions.replaceChildren(...[...scenes].sort().map((value) => new Option(value)));
-    controls();
-  }
-
-  function saveSlot() {
-    const changes = {};
-    for (const row of rows) {
-      const next = { model: optional(row.model.value), effort: optional(row.effort.value),
-        speed: cli.value === 'codex' ? optional(row.speed.value) : undefined };
-      if (Object.values(next).some(Boolean)) changes[row.tier] = next;
-    }
-    const profile = cli.value ? { cli: cli.value, model: optional(model.value),
-      ...(!preset.parentElement.hidden && { preset: optional(preset.value) }),
-      ...(!recommendation.parentElement.hidden && { recommendation: optional(recommendation.value) }) } : undefined;
-    const scope = currentRole ? (settings.roles ??= {})[currentRole] ??= {} : settings;
-    const block = currentScene ? (scope.scenes ??= {})[currentScene] ??= {} : scope;
-    if (profile) block.default = profile; else delete block.default;
-    if (profile && Object.keys(changes).length) block.tiers = changes; else delete block.tiers;
-    if (currentScene && !Object.keys(block).length) delete scope.scenes[currentScene];
-    if (scope.scenes && !Object.keys(scope.scenes).length) delete scope.scenes;
-    if (currentRole && !Object.keys(scope).length) delete settings.roles[currentRole];
-    if (settings.roles && !Object.keys(settings.roles).length) delete settings.roles;
-  }
-
-  async function load() {
-    fields.disabled = submit.disabled = true;
-    reload.hidden = true;
+  async function load({ saved = false } = {}) {
+    request?.abort();
+    const next = new AbortController();
+    request = next;
+    status.textContent = t(saved ? 'executorDefaultsSaved' : 'executorDefaultsCalculating');
+    retry.hidden = true;
+    paintRows(true);
     try {
-      const { revision: current, defaults } = await read();
-      revision = current;
-      settings = defaults?.cli ? { default: { cli: defaults.cli, model: defaults.model }, tiers: defaults.tiers }
-        : defaults || {};
-      paintSlot();
-      status.textContent = t('executorDefaultsAvailability');
-      fields.disabled = submit.disabled = false;
+      const current = await read({ role: role.value, tier: tier.value }, next.signal);
+      if (next.signal.aborted) return;
+      settings = current;
+      scenes = current.scenes || [{ id: '' }];
+      catalogNote.hidden = current.sceneCatalogAvailable === true;
+      status.textContent = saved ? t('executorDefaultsSaved') : '';
+      paintRows();
     } catch (error) {
-      status.textContent = error.message;
-      reload.hidden = false;
+      if (next.signal.aborted) return;
+      status.textContent = error.status === 409 && /Update (the )?Workbench/i.test(error.message)
+        ? t('executorDefaultsConnectorUpdate') : error.message;
+      retry.hidden = false;
+      scenes = scenes.map(({ effective, ...row }) => ({ ...row, issue: error.message }));
+      paintRows();
+    } finally {
+      if (request === next) request = undefined;
     }
   }
 
-  function switchSlot() {
-    if (!scene.reportValidity()) return;
-    saveSlot();
-    currentRole = role.value;
-    currentScene = scene.value;
-    paintSlot();
+  function openEditor(row) {
+    if (!settings) return;
+    const pending = Boolean(request);
+    request?.abort();
+    const { revision, defaults } = settings;
+    const returnToOverview = () => {
+      root.replaceChildren(overview);
+      editButtons.get(row.id)?.focus();
+    };
+    const { form, heading } = directionDefaultsEditor({
+      t, name: sceneName(row), scene: row.id, defaults: defaultsForEditing(defaults), previewRole: role.value,
+      effectiveCLI: row.effective?.profile?.cli,
+      back() {
+        returnToOverview();
+        if (pending) void load();
+      },
+      reload() {
+        returnToOverview();
+        void load();
+      },
+      async save(updated) {
+        const saved = await save({ revision, defaults: updated });
+        if (!root.isConnected) return;
+        settings = { ...settings, ...saved };
+        returnToOverview();
+        void load({ saved: true });
+      },
+    });
+    root.replaceChildren(form);
+    heading.focus();
   }
 
-  cli.addEventListener('change', controls);
-  role.addEventListener('change', switchSlot);
-  scene.addEventListener('change', switchSlot);
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    if (submit.disabled) return;
-    saveSlot();
-    const defaults = Object.keys(settings).length ? settings : null;
-    fields.disabled = submit.disabled = true;
-    try {
-      await save({ revision, defaults });
-      close();
-    } catch (error) {
-      status.textContent = error.message;
-      reload.hidden = false;
-      fields.disabled = submit.disabled = false;
-    }
+  role.addEventListener('change', () => {
+    roleHelp.textContent = t(executorScopeHelp[role.value]);
+    void load();
   });
+  tier.addEventListener('change', () => void load());
   void load();
-  return form;
+  return root;
 }

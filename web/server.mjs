@@ -31,7 +31,7 @@ import { readReaderSource } from './reader-source.mjs';
 import { SharedTasks, startTaskBridge, taskRequestLimit } from './shared-tasks.mjs';
 import { Failure, hash, parseOrigin, readJson, writeJson } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
-import { taskConfirmationAction } from './tmux.mjs';
+import { taskConfirmationAction, validDispatchScene } from './tmux.mjs';
 import { AccessAudit, IngressLimits, RequestTraffic, auditActor, auditRoute, browserRequestPolicy, clientAddress, httpLimitFailure } from './ingress.mjs';
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
 import { makeInstanceIcon } from './instance-icon.mjs';
@@ -42,7 +42,7 @@ import { validAbsolutePreviewPath, validRelativePreviewPath } from './file-previ
 
 const run = promisify(execFile);
 const browserModules = ['chat-math.js', 'access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
-  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'direction-defaults.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
+  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'direction-defaults.js', 'direction-defaults-editor.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'menu-order.js', 'mermaid-preview.js', 'message-filter.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-links.js', 'terminal-viewport.js', 'terminal-selection.js', 'terminal-zoom.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
@@ -852,6 +852,44 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
   }
 
+  async function directionDefaultsOverview(req, session, nodeId, direction, role, tier, settings) {
+    const options = await requestNode(req, session, nodeId, 'launch-options', { target: 'executor-defaults' }, true)
+      .catch(() => null);
+    const catalog = options?.agentTeamDispatch;
+    const sceneCatalogAvailable = catalog?.version === 1 && Array.isArray(catalog.scenes);
+    const scenes = new Map([['', { id: '' }]]);
+    if (sceneCatalogAvailable) {
+      for (const { id, label, label_en } of catalog.scenes.filter(Boolean)) {
+        if (validDispatchScene(id) && typeof label === 'string') {
+          scenes.set(id, { id, label, ...(typeof label_en === 'string' && { label_en }) });
+        }
+      }
+    }
+    const defaults = settings.defaults;
+    for (const scope of [defaults, ...Object.values(defaults?.roles || {})]) {
+      for (const id of Object.keys(scope?.scenes || {})) {
+        if (validDispatchScene(id) && !scenes.has(id)) scenes.set(id, { id, saved: true });
+      }
+    }
+    const rows = [...scenes.values()];
+    if (options?.directionExecutorDefaults === true) {
+      for (let index = 0; index < rows.length; index += 6) {
+        await Promise.all(rows.slice(index, index + 6).map(async (row) => {
+          try {
+            row.effective = await requestNode(req, session, nodeId, 'executor-selection', {
+              direction, role, tier, scene: row.id || undefined, settings,
+            }, true);
+          } catch (error) {
+            row.issue = isUnsupportedNodeOperation(error) ? 'unsupported' : error.message;
+          }
+        }));
+      }
+    }
+    requireOwner(session);
+    grantNode(session, nodeId, true);
+    return { ...settings, scenes: rows, sceneCatalogAvailable };
+  }
+
   async function addWorkspaceSubdirection(req, session, input) {
     const { node: host, owner, name, message, requestId, dispatchTier, scene } = input;
     if (input.hostOwner !== undefined || input.executorDefaults !== undefined) throw new Failure(400, 'Choose a Workbench direction.');
@@ -1193,13 +1231,18 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/direction-executor-defaults' && ['GET', 'POST'].includes(method)) {
       requireOwner(session);
       const input = method === 'POST' ? await body(req) : Object.fromEntries(request.searchParams);
-      const { node: nodeId, direction, revision, defaults } = input;
+      const { node: nodeId, direction, revision, defaults, role, tier } = input;
       if (method === 'POST' && (!Number.isSafeInteger(revision) || revision < 0
           || !Object.hasOwn(input, 'defaults') || (defaults !== null && (Array.isArray(defaults) || typeof defaults !== 'object')))) {
         throw new Failure(400, 'Choose a direction and supply its Executor defaults revision.');
       }
-      return json(res, await directionExecutorDefaults(req, session, nodeId, direction,
-        method === 'POST' ? { revision, defaults } : undefined));
+      const overview = method === 'GET' && (role !== undefined || tier !== undefined);
+      if (overview && (!['executor', 'subdirection'].includes(role) || !['luna', 'terra', 'sol'].includes(tier))) {
+        throw new Failure(400, 'Choose an Executor type and task tier.');
+      }
+      const settings = await directionExecutorDefaults(req, session, nodeId, direction,
+        method === 'POST' ? { revision, defaults } : undefined);
+      return json(res, overview ? await directionDefaultsOverview(req, session, nodeId, direction, role, tier, settings) : settings);
     }
     if (path === '/api/agent-launch-options' && method === 'GET') {
       const target = request.searchParams.get('target');

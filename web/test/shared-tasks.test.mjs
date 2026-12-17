@@ -331,12 +331,25 @@ test('hosted subdirections validate the exact Owner and are included in its clos
   const launches = [];
   const boot = (name) => ({ socket: join(path, name + '.sock'), marker: join(path, name + '.json') });
   let capable = false;
+  let ownerSettings = { revision: 0, defaults: null };
+  let sceneCatalog = true;
+  const resolutions = [];
   const local = {
     cleanup() {}, close() {}, kanbanBridgeInfo: () => boot('gateway'), kanbanCall: (args) => args.mode === 'dispatch-owner'
-      ? { thread: randomUUID(), executorDefaults: { revision: 0, defaults: null } }
+      ? { thread: randomUUID(), executorDefaults: ownerSettings }
       : { deliveries: [] },
     request(method, args) {
       if (method === 'kanban-call') return this.kanbanCall(args);
+      if (method === 'launch-options') {
+        assert.equal(args.target, 'executor-defaults');
+        return sceneCatalog ? { directionExecutorDefaults: true, agentTeamDispatch: { version: 1,
+          scenes: [{ id: 'prescribed', label: '预设', label_en: 'Catalog preset' }] } } : {};
+      }
+      if (method === 'executor-selection') {
+        resolutions.push(args);
+        if (args.scene === 'prescribed') throw new Failure(409, 'The selected scene has no current benchmark recommendation');
+        return { profile: { cli: 'codex', model: 'resolved', effort: 'high', speed: 'fast' }, source: 'global' };
+      }
       assert.equal(method, 'catalog');
       return { snapshotAvailable: true, agents: [owner] };
     },
@@ -381,6 +394,32 @@ test('hosted subdirections validate the exact Owner and are included in its clos
       revision: 0, defaults: null }, peerOnly)).status, 403);
     assert.deepEqual(await (await fetch(origin + settingsPath, { headers: { cookie: user } })).json(),
       { revision: 0, defaults: null });
+    const overviewPath = settingsPath + '&role=executor&tier=sol';
+    const get = (route, principal = user) => fetch(origin + route, { headers: { cookie: principal } });
+    assert.equal((await get(overviewPath, peerOnly)).status, 403);
+    assert.equal((await get(settingsPath + '&role=executor')).status, 400);
+    assert.equal((await get(overviewPath.replace('node=local', 'node=peer'))).status, 409);
+    ownerSettings = { revision: 5, defaults: { roles: { subdirection: { scenes: {
+      'saved-review': { default: { cli: 'traex', model: 'saved' } },
+    } } } } };
+    const overview = await (await get(overviewPath)).json();
+    assert.equal(overview.sceneCatalogAvailable, true);
+    assert.equal(overview.revision, 5);
+    assert.deepEqual(overview.scenes.map(({ id }) => id), ['', 'prescribed', 'saved-review']);
+    assert.deepEqual(overview.scenes[0].effective.profile, {
+      cli: 'codex', model: 'resolved', effort: 'high', speed: 'fast',
+    });
+    assert.equal(overview.scenes[1].label_en, 'Catalog preset');
+    assert.match(overview.scenes[1].issue, /no current benchmark/);
+    assert.equal(overview.scenes[2].saved, true);
+    assert.deepEqual(resolutions, [undefined, 'prescribed', 'saved-review'].map((scene) => ({
+      direction, role: 'executor', tier: 'sol', scene, settings: ownerSettings,
+    })));
+    sceneCatalog = false;
+    const legacy = await (await get(overviewPath)).json();
+    assert.deepEqual(legacy, { ...ownerSettings, sceneCatalogAvailable: false,
+      scenes: [{ id: '' }, { id: 'saved-review', saved: true }] });
+    ownerSettings = { revision: 0, defaults: null };
     const created = await post('/api/subdirections', payload);
     const response = await created.json();
     assert.equal(created.status, 201, JSON.stringify(response));

@@ -2019,7 +2019,9 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
       add.prepend(glyph('plus'));
       actions.push(add);
       if (accessRole === 'owner') {
-        actions.push(menuAction(choice(t('executorDefaults'), '', () => showDirectionExecutorDefaults(direction, trigger)), 'organize'));
+        const defaults = menuAction(choice(t('executorDefaults'), '', () => showDirectionExecutorDefaults(direction, trigger)), 'organize');
+        defaults.prepend(glyph('settings'));
+        actions.push(defaults);
       }
     }
     if (includeTerminal) {
@@ -2736,12 +2738,13 @@ function openDirectionMember(machine, member, ownerNode = machine.id) {
 function showDirectionExecutorDefaults(selection, trigger) {
   const { node, direction } = selection.target;
   const endpoint = '/api/direction-executor-defaults';
-  const form = directionDefaultsForm({
-    t, read: () => api(pathWith(endpoint, { node, direction })),
+  const content = directionDefaultsForm({
+    t, nodeName: selection.machine.name || node,
+    read: (preview, signal) => api(pathWith(endpoint, { node, direction, ...preview }), 'GET', null, signal),
     save: (update) => api(endpoint, 'POST', { node, direction, ...update }),
     close: closeSheet,
   });
-  anchoredSheet(trigger, t('executorDefaults'), form);
+  showSheet(t('executorDefaults'), [content], { trigger, adaptive: true, wide: true });
 }
 
 function showSubdirectionForm(selection, trigger, preferred = selection.target.node, direction = selection.session.title) {

@@ -4036,75 +4036,165 @@ test('Owner menu fixes the direction while creating an Executor on a selected ma
   } finally { await page.close(); }
 });
 
-test('Owners edit and clear scene defaults on desktop and mobile', {
-  skip: !playwright, timeout: 30_000,
+test('Owners review and edit scene defaults with keyboard and touch in both languages', {
+  skip: !playwright, timeout: 55_000,
 }, async (t) => {
-  const { origin, browser } = await fixture(t);
-  const direction = randomUUID();
-  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
-  const agent = { id: 'scene-owner', title: 'Scene direction', direction, kind: 'codex',
-    expert: true, chat: true, state: 'idle', pane };
-  const machine = { id: 'local', name: 'Local', state: 'online', snapshotAvailable: true,
-    directionSubdirectionCreation: true, sidebar: { launchProfiles: true }, agents: [agent],
-    sessions: [{ id: pane.session, title: agent.title, pane, windows: [] }] };
-  let settings = { revision: 0, defaults: null };
-  let write;
-  for (const mobile of [false, true]) {
-    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
-      serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile });
+  const scenario = 'preset-from-agent-team';
+  const custom = 'release-review-configured-on-an-older-cli';
+  for (const [locale, viewport, mobile] of [
+    ['en-US', { width: 1440, height: 900 }, false],
+    ['zh-CN', { width: 320, height: 630 }, true],
+    ['en-US', { width: 740, height: 390 }, true],
+  ]) {
+    const zh = locale === 'zh-CN';
+    const { origin, browser } = await fixture(t, undefined, { locale });
+    const page = await browser.newPage({ viewport, serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile });
     page.setDefaultTimeout(6500);
-    const sheet = page.locator('#sheet-body');
+    const direction = randomUUID();
+    const pane = { key: '1.2.3.4', session: '$2', window: '@3', direction, directionExpert: true };
+    const agent = { id: 'scene-owner', title: 'Scene direction', direction, kind: 'codex',
+      expert: true, chat: true, state: 'idle', pane };
+    const machine = { id: 'local', name: 'Owner machine', state: 'online', snapshotAvailable: true,
+      directionSubdirectionCreation: true, agents: [agent],
+      sessions: [{ id: pane.session, title: agent.title, pane, windows: [] }] };
+    const original = { default: { cli: 'codex', model: 'inherited-model', effort: 'medium', speed: 'flex' },
+      scenes: { [custom]: { default: { cli: 'traex', model: 'saved-custom-model' } } },
+      roles: { executor: { tiers: { luna: { cli: 'codex', effort: 'high', speed: 'flex' } } } } };
+    let settings = { revision: 2, defaults: structuredClone(original) };
+    let hasCatalog = true;
+    let conflict = false;
+    const writes = [];
+    const previews = [];
+    const title = zh ? '执行者默认配置' : 'Executor defaults';
+    const sceneLabel = zh ? 'Agent Team 提供的较长场景名称' : 'A long scene name supplied by the Agent Team catalog';
+    const sheet = page.locator('#overlay');
+    const menu = sheet.getByRole('button', { name: title, exact: true });
+    const owner = page.locator('#groups .record-open').filter({ hasText: agent.title });
+    const row = sheet.getByRole('listitem').filter({ hasText: sceneLabel });
+    const edit = row.getByRole('button', { name: zh ? '修改' + sceneLabel : 'Edit ' + sceneLabel });
+    const profile = (name) => sheet.getByLabel(name, { exact: true }).first();
+    const activate = async (button) => {
+      if (mobile) await button.tap();
+      else { await button.focus(); await page.keyboard.press('Enter'); }
+    };
+    const open = async () => {
+      if (mobile) {
+        await owner.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
+        await menu.waitFor();
+        await owner.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
+      } else await owner.click({ button: 'right' });
+      assert.equal(await menu.locator('svg[aria-hidden="true"] use').getAttribute('href'), '#icon-settings');
+      await activate(menu);
+    };
     try {
       await page.route('**/api/**', (route) => {
         const request = route.request();
         const url = new URL(request.url());
         if (url.pathname === '/api/session') return route.continue();
         if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [machine] } });
-        if (url.pathname === '/api/direction-executor-defaults') {
-          if (request.method() === 'POST') {
-            write = request.postDataJSON();
-            assert.equal(write.direction, direction);
-            assert.equal(write.revision, settings.revision);
-            settings = { revision: settings.revision + 1, defaults: write.defaults };
-          } else assert.equal(url.searchParams.get('direction'), direction);
+        if (url.pathname !== '/api/direction-executor-defaults') return route.fulfill({ json: {} });
+        if (request.method() === 'POST') {
+          const write = request.postDataJSON();
+          assert.equal(write.direction, direction);
+          if (conflict) {
+            conflict = false;
+            settings.revision += 1;
+            return route.fulfill({ status: 409, json: { error: "The direction's Executor defaults changed. Reload the settings and retry." } });
+          }
+          assert.equal(write.revision, settings.revision);
+          writes.push(write.defaults);
+          settings = { revision: settings.revision + 1, defaults: write.defaults };
           return route.fulfill({ json: settings });
         }
-        return route.fulfill({ json: { messages: [] } });
+        assert.equal(url.searchParams.get('direction'), direction);
+        previews.push([url.searchParams.get('role'), url.searchParams.get('tier')]);
+        const { default: shared, tiers, scenes = {}, ...flat } = settings.defaults;
+        const inherited = shared || flat;
+        const saved = scenes[scenario]?.default;
+        return route.fulfill({ json: { ...settings, sceneCatalogAvailable: hasCatalog, scenes: [
+          { id: '', effective: { source: 'direction', profile: inherited } },
+          ...(hasCatalog ? [
+            { id: scenario, label: 'Agent Team 提供的较长场景名称', label_en: 'A long scene name supplied by the Agent Team catalog',
+              effective: { source: saved ? 'direction-scene' : 'direction', profile: saved || inherited } },
+            { id: 'unavailable', label: '暂不可用场景', label_en: 'Unavailable preset',
+              issue: 'The selected scene has no current benchmark recommendation' },
+          ] : []),
+          ...(scenes[custom] ? [{ id: custom, saved: true,
+            effective: { source: 'direction-scene', profile: scenes[custom].default } }] : []),
+        ] } });
       });
       await page.goto(origin + '/agents');
-      const row = page.locator('#groups .record-open').filter({ hasText: agent.title });
-      const menu = sheet.getByRole('button', { name: 'Executor defaults', exact: true });
-      if (mobile) {
-        await row.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
-        await menu.waitFor();
-        await row.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
-        await menu.tap();
-      } else {
-        await row.click({ button: 'right' });
-        await menu.click();
+      await open();
+      await row.getByText('inherited-model', { exact: true }).waitFor();
+      assert.equal(await row.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
+      assert.deepEqual(previews[0], ['subdirection', 'terra']);
+      assert.match(await row.ariaSnapshot(), /Codex[\s\S]*medium[\s\S]*flex/);
+      assert.match(await sheet.ariaSnapshot(), zh ? /combobox "预览执行者类型"/ : /combobox "Preview Executor type"/);
+      await sheet.getByText(zh ? 'Agent Team 暂无这个场景的推荐。可以在这里为它设置配置。'
+        : 'Agent Team has no current recommendation for this scene. You can set a profile here.').waitFor();
+      await sheet.getByLabel(zh ? '预览执行者类型' : 'Preview Executor type').selectOption('executor');
+      await sheet.getByLabel(zh ? '预览任务档位' : 'Preview task tier').selectOption('luna');
+      await row.getByText('inherited-model', { exact: true }).waitFor();
+      assert.deepEqual(previews.at(-1), ['executor', 'luna']);
+      await activate(edit);
+      const heading = sheet.getByRole('heading', { name: zh ? '修改' + sceneLabel : 'Edit ' + sceneLabel });
+      assert.equal(await heading.evaluate((element) => element === document.activeElement), true);
+      assert.equal(await sheet.locator('fieldset').first().evaluate((element) => getComputedStyle(element).borderTopWidth), '0px');
+      await profile('CLI').selectOption('traex');
+      await profile(zh ? '模型' : 'Model').fill('discarded');
+      await activate(sheet.getByRole('button', { name: zh ? '取消' : 'Cancel', exact: true }));
+      assert.equal(await edit.evaluate((element) => element === document.activeElement), true);
+      assert.equal(writes.length, 0);
+      await activate(edit);
+      await profile('CLI').selectOption('traex');
+      await profile(zh ? '模型' : 'Model').fill('saved-scene-model');
+      const submit = sheet.getByRole('button', { name: zh ? '保存' : 'Save', exact: true });
+      if (!mobile) {
+        conflict = true;
+        await activate(submit);
+        await sheet.getByRole('alert').getByText(/changed after you opened/).waitFor();
+        assert.equal(await profile('Model').inputValue(), 'saved-scene-model');
+        assert.equal(await submit.isDisabled(), true);
+        await activate(sheet.getByRole('button', { name: 'Reload settings' }));
+        await row.getByText('inherited-model', { exact: true }).waitFor();
+        await activate(edit);
+        await profile('CLI').selectOption('traex');
+        await profile('Model').fill('saved-scene-model');
       }
-      const role = sheet.getByLabel('Applies to', { exact: true });
-      await role.selectOption('executor');
-      const scene = sheet.getByLabel('Scene (optional)', { exact: true });
-      await scene.fill('review');
-      await scene.blur();
-      const cli = sheet.getByLabel('CLI', { exact: true });
-      const model = sheet.getByLabel('Model', { exact: true }).first();
-      const save = sheet.getByRole('button', { name: 'Save Executor defaults' });
-      const written = page.waitForResponse((response) => response.url().endsWith('/api/direction-executor-defaults')
-        && response.request().method() === 'POST');
-      if (mobile) {
-        assert.equal(await cli.inputValue(), 'traex');
-        await cli.selectOption('');
-        await save.tap();
-        await written;
-        assert.equal(write.defaults, null);
-      } else {
-        await cli.selectOption('traex');
-        await model.fill('verified-model');
-        await save.click();
-        await written;
-        assert.deepEqual(write.defaults.roles.executor.scenes.review.default, { cli: 'traex', model: 'verified-model' });
+      await activate(submit);
+      await row.getByText('saved-scene-model', { exact: true }).waitFor();
+      assert.deepEqual(writes[0], { ...original, scenes: { ...original.scenes,
+        [scenario]: { default: { cli: 'traex', model: 'saved-scene-model' } } } });
+      await page.reload();
+      await open();
+      await row.getByText('saved-scene-model', { exact: true }).waitFor();
+      await activate(edit);
+      await activate(sheet.getByRole('button', { name: zh ? '清除此类型的设置' : 'Clear settings for this type' }));
+      await activate(submit);
+      await row.getByText('inherited-model', { exact: true }).waitFor();
+      assert.deepEqual(writes[1], original);
+      if (!mobile) {
+        hasCatalog = false;
+        await page.reload();
+        await open();
+        await sheet.getByText(/Agent Team presets are unavailable/).waitFor();
+        const savedScene = sheet.getByRole('listitem').filter({ hasText: custom });
+        await savedScene.getByText('saved-custom-model').waitFor();
+        await activate(savedScene.getByRole('button', { name: 'Edit ' + custom }));
+        assert.equal(await profile('Model').inputValue(), 'saved-custom-model');
+        await activate(sheet.getByRole('button', { name: 'Cancel', exact: true }));
+        const legacyTiers = { terra: { cli: 'codex', model: 'legacy-tier-model', speed: 'flex' } };
+        settings = { revision: settings.revision + 1,
+          defaults: { cli: 'codex', model: 'legacy-model', effort: 'medium', speed: 'fast', tiers: legacyTiers } };
+        await page.reload();
+        await open();
+        await sheet.getByText('legacy-model', { exact: true }).waitFor();
+        await activate(sheet.getByRole('button', { name: 'Edit Direction default · no scene' }));
+        await profile('Model').fill('new-base-model');
+        await activate(submit);
+        await sheet.getByText('new-base-model', { exact: true }).waitFor();
+        assert.deepEqual(writes.at(-1), { default: { cli: 'codex', model: 'new-base-model', effort: 'medium', speed: 'fast' },
+          tiers: legacyTiers });
       }
     } finally { await page.close(); }
   }
