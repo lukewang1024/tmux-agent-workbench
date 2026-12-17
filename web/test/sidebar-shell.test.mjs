@@ -117,8 +117,17 @@ test('a killed lock helper cannot race its still-running tmux command', async (t
   process.kill(helperPid, 'SIGKILL');
   await assert.rejects(node.sidebarShell(input), /request is in progress/);
   await t.waitFor(async () => assert.equal((await node.panes()).filter((item) => item.sidebarShellFor === agentPane.key).length, 1), { timeout: 10000, interval: 100 });
+  let old;
+  if (process.env.WB_OLD_NODE_MODULE) {
+    const { pathToFileURL } = await import('node:url');
+    const { LocalNode: OldNode } = await import(pathToFileURL(process.env.WB_OLD_NODE_MODULE).href);
+    old = new OldNode({ socket });
+    old.catalog = node.catalog;
+    await assert.rejects(old.sidebarShell(input), /side terminal request is in progress/);
+  }
   const recovered = await node.sidebarShell(input);
   assert.notEqual(recovered.pane, agentPane.pane);
+  if (old) assert.equal((await old.sidebarShell(input)).key, recovered.key);
   assert.equal((await node.panes()).filter((item) => item.sidebarShellFor === agentPane.key).length, 1);
 });
 
@@ -147,4 +156,70 @@ test('a changed pane order aborts creation without tagging another pane', async 
   await tmux('split-window', '-d', '-t', base);
   await assert.rejects(pending, /Agent changed/);
   assert.equal((await node.panes()).filter((pane) => pane.sidebarShellFor).length, 0);
+});
+
+test('old and new gateways serialize both orders and preserve a killed old gateway lock', { skip: !process.env.WB_OLD_NODE_MODULE, timeout: 30000 }, async (t) => {
+  const { pathToFileURL } = await import('node:url');
+  const { LocalNode: OldNode } = await import(pathToFileURL(process.env.WB_OLD_NODE_MODULE).href);
+  const dir = await mkdtemp(join(tmpdir(), 'wb-side-mixed-'));
+  const socket = join(dir, 'tmux.sock');
+  const marker = join(dir, 'new-creating');
+  const tmux = (...args) => run('tmux', ['-S', socket, ...args]);
+  const tmuxPath = (await run('which', ['tmux'])).stdout.trim();
+  t.after(async () => { await tmux('kill-server').catch(() => {}); await rm(dir, { recursive: true, force: true }); });
+  await tmux('new-session', '-d', '-s', 'fixture', '-x', '120', '-y', '40', '-c', dir);
+  const node = new LocalNode({ socket });
+  const old = new OldNode({ socket });
+  const [agentPane] = await node.panes();
+  node.catalog = old.catalog = async () => ({ agents: [{ id: 'agent', pane: agentPane }] });
+  const input = { agent: 'agent', pane: agentPane.key, session: agentPane.session };
+  const socketId = createHash('sha256').update(socket).digest('hex').slice(0, 16);
+  const legacy = join(workbenchState, 'sidebar-shell-' + socketId + '-' + agentPane.key);
+  t.after(async () => { await rm(legacy, { recursive: true, force: true }); await rm(legacy + '.lock', { force: true }); });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const oldOpen = old.openLockedSidebarShell.bind(old);
+  old.openLockedSidebarShell = async (entry) => { entered.resolve(); await release.promise; return oldOpen(entry); };
+  const first = old.sidebarShell(input);
+  await entered.promise;
+  try { await assert.rejects(node.sidebarShell(input), /previous side terminal request/); }
+  finally { release.resolve(); }
+  const oldShell = await first;
+  assert.equal((await node.sidebarShell(input)).key, oldShell.key);
+  await tmux('kill-pane', '-t', oldShell.pane);
+  old.openLockedSidebarShell = oldOpen;
+
+  const { writeFile, chmod, access, readlink, unlink } = await import('node:fs/promises');
+  const shim = join(dir, 'tmux');
+  await writeFile(shim, '#!/bin/sh\ncase " $* " in *" if-shell "*) printf ready > "$WB_TEST_MARKER"; sleep 2;; esac\nexec "$WB_TEST_TMUX" "$@"\n');
+  await chmod(shim, 0o700);
+  node.env = { ...node.env, PATH: dir + ':' + process.env.PATH, WB_TEST_MARKER: marker, WB_TEST_TMUX: tmuxPath };
+  const second = node.sidebarShell(input);
+  await t.waitFor(() => access(marker), { timeout: 10000, interval: 50 });
+  await assert.rejects(old.sidebarShell(input), /side terminal request is in progress/);
+  const newShell = await second;
+  assert.equal((await old.sidebarShell(input)).key, newShell.key);
+  assert.equal((await node.panes()).filter((pane) => pane.sidebarShellFor === agentPane.key).length, 1);
+  await tmux('kill-pane', '-t', newShell.pane);
+
+  const oldMarker = join(dir, 'old-held');
+  const oldModule = pathToFileURL(process.env.WB_OLD_NODE_MODULE).href;
+  const script = `import {writeFile} from 'node:fs/promises'; import {LocalNode} from ${JSON.stringify(oldModule)}; const node=new LocalNode({socket:process.env.WB_TEST_SOCKET}); const pane=(await node.panes())[0]; node.catalog=async()=>({agents:[{id:'agent',pane}]}); node.openLockedSidebarShell=async()=>{await writeFile(process.env.WB_TEST_MARKER,'held'); await new Promise(resolve=>setTimeout(resolve,60000));}; await node.sidebarShell({agent:'agent',pane:pane.key,session:pane.session});`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, WB_TEST_SOCKET: socket, WB_TEST_MARKER: oldMarker }, stdio: ['ignore', 'ignore', 'ignore'] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  await t.waitFor(() => access(oldMarker), { timeout: 10000, interval: 50 });
+  child.kill('SIGKILL');
+  await once(child, 'exit');
+  await assert.rejects(node.sidebarShell(input), /previous side terminal request/);
+  assert.ok((await stat(legacy)).isDirectory());
+  await rm(legacy, { recursive: true }); // This directory was made by the killed test gateway.
+
+  const target = 'workbench-side-shell-flock-v1:' + agentPane.key;
+  await (await import('node:fs/promises')).symlink(target, legacy);
+  assert.equal(await readlink(legacy), target);
+  const repaired = await node.sidebarShell(input);
+  assert.ok(repaired.sidebarShellFor === agentPane.key);
+  await assert.rejects(readlink(legacy), { code: 'ENOENT' });
+  assert.equal((await old.sidebarShell(input)).key, repaired.key);
+  assert.equal((await node.panes()).filter((pane) => pane.sidebarShellFor === agentPane.key).length, 1);
 });

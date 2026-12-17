@@ -10,6 +10,8 @@ import sys
 
 def main():
     socket, lock_path, key, session, window, pane = sys.argv[1:]
+    marker = 'workbench-side-shell-flock-v1:' + key
+    guard_owned = False
     flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOFOLLOW', 0)
     lock_fd = os.open(lock_path + '.lock', flags, 0o600)
     try:
@@ -17,10 +19,18 @@ def main():
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {'error': 'busy'}
-        # A previous version used this directory. Never remove it: another old
-        # gateway might still own it, and it has no reliable ownership record.
-        if os.path.exists(lock_path):
+        # Legacy gateways use mkdir(lock_path). A uniquely marked symlink is
+        # also an atomic EEXIST for mkdir, but lets a later flock holder safely
+        # distinguish our own interrupted request from an old live directory.
+        if os.path.lexists(lock_path):
+            if not os.path.islink(lock_path) or os.readlink(lock_path) != marker:
+                return {'error': 'legacy_lock'}
+            os.unlink(lock_path)
+        try:
+            os.symlink(marker, lock_path)
+        except FileExistsError:
             return {'error': 'legacy_lock'}
+        guard_owned = True
         base = ['tmux', '-u', '-S', socket]
 
         def tmux(*args):
@@ -60,6 +70,8 @@ def main():
             return {'error': 'changed'}
         return {'pane': result}
     finally:
+        if guard_owned and os.path.islink(lock_path) and os.readlink(lock_path) == marker:
+            os.unlink(lock_path)
         os.close(lock_fd)
 
 
