@@ -66,7 +66,7 @@ function fitHistoryReply(id, result) {
 export class RemoteNode {
   pending = new Map();
 
-  constructor(socket, removed, current = () => true) {
+  constructor(socket, removed, current = () => true, rulesPublication) {
     this.socket = socket;
     this.authorized = () => {
       try { return current(); } catch { return false; }
@@ -75,6 +75,15 @@ export class RemoteNode {
       if (!this.authorized()) { socket.terminate(); return; }
       try {
         const message = JSON.parse(data);
+        if (message.rules === 'publication' && rulesPublication
+            && typeof message.id === 'string' && /^[a-f0-9-]{36}$/.test(message.id)) {
+          try {
+            send(socket, { id: message.id, rules: 'publication', result: rulesPublication() }, 17 * 1024);
+          } catch {
+            send(socket, { id: message.id, rules: 'publication', error: true });
+          }
+          return;
+        }
         const record = this.pending.get(message.id);
         if (!record) return;
         this.pending.delete(message.id);
@@ -167,13 +176,29 @@ async function maintainConnection(gateway, config, local, signal, sharedTasks) {
       let rulesReport;
       let nextRulesCheck = 0;
       let checkingRules = false;
+      let pendingRules;
       const connection = new AbortController();
+      const publication = () => new Promise((resolve) => {
+        const id = randomUUID();
+        const timeout = setTimeout(() => {
+          pendingRules = null;
+          resolve(undefined);
+        }, 3000);
+        const complete = (result) => {
+          clearTimeout(timeout);
+          pendingRules = null;
+          resolve(result);
+        };
+        pendingRules = { id, complete };
+        try { send(socket, { id, rules: 'publication' }); } catch { complete(undefined); }
+      });
       const refreshRules = async () => {
         if (!online || checkingRules || Date.now() < nextRulesCheck) return;
         nextRulesCheck = Date.now() + 30_000;
         checkingRules = true;
         try {
-          rulesReport = await reconcileRules(gateway, config, headers(config.id, config.credential), local, connection.signal);
+          rulesReport = await reconcileRules(gateway, config, headers(config.id, config.credential),
+            local, connection.signal, publication);
         } finally {
           checkingRules = false;
         }
@@ -195,6 +220,7 @@ async function maintainConnection(gateway, config, local, signal, sharedTasks) {
       socket.on('close', () => {
         clearInterval(timer);
         connection.abort();
+        pendingRules?.complete(undefined);
         signal.removeEventListener('abort', stop);
         local.close();
         resolve(online);
@@ -202,6 +228,10 @@ async function maintainConnection(gateway, config, local, signal, sharedTasks) {
       socket.on('message', async (data) => {
         let packet;
         try { packet = JSON.parse(data); } catch { socket.close(1002, 'Invalid request'); return; }
+        if (packet?.rules === 'publication') {
+          if (pendingRules?.id === packet.id) pendingRules.complete(packet.result);
+          return;
+        }
         if (typeof packet?.id !== 'string' || typeof packet.method !== 'string' || !packet.args) return;
         if (inFlight >= 32) {
           try { send(socket, { id: packet.id, error: { status: 429, message: 'The node is busy.' } }); } catch {}

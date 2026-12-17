@@ -3,9 +3,10 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { reconcileRules } from '../agent-rules.mjs';
-import { nodeProtocol } from '../connector.mjs';
+import { nodeProtocol, runConnector } from '../connector.mjs';
 import { startServer } from '../server.mjs';
 import { Store, writeJson } from '../state.mjs';
 
@@ -15,6 +16,48 @@ const version = createHash('sha256').update(
 ).digest('hex');
 const headers = ({ id, credential }) => ({
   'x-workbench-node': id, 'x-workbench-protocol': nodeProtocol, authorization: 'Bearer ' + credential,
+});
+
+test('a connector reconciles rules over the authenticated control channel without HTTP access to the rule route', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-rules-control-'));
+  const store = new Store(directory);
+  const peer = store.enroll(store.issue('node', 'control-peer'));
+  const enrolled = store.enrolled(peer.id).enrolled;
+  writeJson(join(directory, 'agent-rules-peers.json'), {
+    schema: 1, revision: 1, version, publication, nodes: { [peer.id]: enrolled },
+  });
+  const catalog = { snapshotAvailable: true, agents: [] };
+  const gateway = await startServer({
+    listen: '127.0.0.1:0', origin: 'https://rules.workbench.test', store, localName: 'fixture',
+    local: { cleanup() {}, close() {}, request: () => catalog },
+  });
+  const abort = new AbortController();
+  const origin = 'http://127.0.0.1:' + gateway.address.port;
+  const calls = [];
+  let installed = { schema: 1, node: peer.id, enrolled, state: 'waiting_for_publication' };
+  const fetch = globalThis.fetch;
+  globalThis.fetch = (url, ...args) => new URL(url).pathname === '/node/rules'
+    ? Promise.reject(new Error('the HTTP transport is unavailable in this fixture')) : fetch(url, ...args);
+  const running = runConnector({ ...peer, gateway: origin }, {
+    cleanup() {}, close() {}, request: () => catalog,
+    async coreCommand(args, { input }) {
+      calls.push(args[2]);
+      if (args[2] === 'apply') {
+        assert.deepEqual(JSON.parse(input).publication, publication);
+        installed = { ...installed, revision: 1, version, state: 'installed', native_queue: false };
+      }
+      return JSON.stringify(installed);
+    },
+  }, abort.signal);
+  t.after(async () => {
+    globalThis.fetch = fetch;
+    abort.abort();
+    await running;
+    await gateway.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  for (let attempt = 0; attempt < 40 && !calls.includes('sync'); attempt++) await delay(40);
+  assert.deepEqual(calls, ['status', 'apply', 'sync']);
 });
 
 test('paired rule publications are opt-in, scoped by enrollment and verified before emission', async (t) => {

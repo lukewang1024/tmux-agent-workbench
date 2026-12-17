@@ -59,7 +59,7 @@ function report(local, state = local.state) {
     ...(typeof local.native_queue === 'boolean' && { nativeQueue: local.native_queue }), checkedAt: Date.now() };
 }
 
-export async function reconcileRules(gateway, config, headers, local, signal) {
+export async function reconcileRules(gateway, config, headers, local, signal, pairedPublication) {
   if (signal.aborted || typeof local.coreCommand !== 'function') return null;
   const core = async (args, input) => JSON.parse(await local.coreCommand(['rules', 'peer', ...args], {
     optionalTmux: true, input, timeout: 12_000,
@@ -68,12 +68,19 @@ export async function reconcileRules(gateway, config, headers, local, signal) {
   if (!installed || installed.state === 'disabled') return null;
   if (installed.node !== config.id) return report(installed, 'pairing_mismatch');
   try {
-    const response = await fetch(gateway.origin + '/node/rules', {
-      headers, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
-    });
-    if (response.status === 204) return report(installed, 'waiting_for_approval');
-    if (!response.ok) return report(installed, 'publication_unavailable');
-    const body = await response.text();
+    const paired = await pairedPublication?.();
+    if (paired === null) return report(installed, 'waiting_for_approval');
+    let body;
+    if (paired === undefined) {
+      // A connector can still use the first rules-capable gateway during a
+      // rolling upgrade. The authenticated control channel takes precedence.
+      const response = await fetch(gateway.origin + '/node/rules', {
+        headers, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+      });
+      if (response.status === 204) return report(installed, 'waiting_for_approval');
+      if (!response.ok) return report(installed, 'publication_unavailable');
+      body = await response.text();
+    } else body = JSON.stringify(paired);
     if (Buffer.byteLength(body) > maxBytes) return report(installed, 'publication_invalid');
     const release = JSON.parse(body);
     if (release?.node !== config.id || release.enrolled !== installed.enrolled

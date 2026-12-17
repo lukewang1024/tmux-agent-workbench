@@ -1923,7 +1923,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
           const peer = new RemoteNode(ws, () => {
             catalogs.forget(id, peer);
             if (remote.get(id) === peer) remote.delete(id);
-          }, current);
+          }, current, () => {
+            limits.consume('rules.node', id, 30);
+            return publicationFor(store.directory, record);
+          });
           remote.set(id, peer);
           peer.heartbeat = true;
           ws.on('pong', () => { peer.heartbeat = true; });
