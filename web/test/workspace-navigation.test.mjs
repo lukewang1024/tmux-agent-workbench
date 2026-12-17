@@ -11114,7 +11114,7 @@ test('Agent, sidebar and switcher menus share semantic action order on desktop a
   }
 });
 
-test('read-only Agent menu omits unavailable actions without disturbing order', { skip: !playwright, timeout: 20000 }, async (t) => {
+test('read-only Agent menu explains Rename while preserving action order', { skip: !playwright, timeout: 20000 }, async (t) => {
   const direction = randomUUID();
   const pane = { key: '2.3.4.5', pane: '%4', window: '@4', session: '$5', direction, directionExpert: true };
   const agent = { id: 'viewer-owner', title: 'Viewer owner', kind: 'codex', state: 'idle', chat: true,
@@ -11136,6 +11136,10 @@ test('read-only Agent menu omits unavailable actions without disturbing order', 
     await page.locator('#chat-menu').click();
     const menu = page.locator('#sheet-body');
     await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
-    assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)), ['agentTerminal', 'filter']);
+    assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
+      ['agentTerminal', 'rename', 'filter']);
+    const rename = menu.getByRole('button', { name: 'Rename', exact: true });
+    assert.equal(await rename.isDisabled(), true);
+    await rename.getByText('Your Workbench access cannot rename this Agent.', { exact: true }).waitFor();
   } finally { await page.close(); }
 });
