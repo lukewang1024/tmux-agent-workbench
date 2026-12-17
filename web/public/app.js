@@ -1,3 +1,4 @@
+import { menuAction, orderMenuActions } from './menu-order.js?v=WORKBENCH_CACHE_VERSION';
 import { chatMath } from './chat-math.js?v=WORKBENCH_CACHE_VERSION';
 import { messageFilterLabels, messageFilterType, readMessageFilter, saveMessageFilter } from './message-filter.js?v=WORKBENCH_CACHE_VERSION';
 import { directionDescendants, directionForest, hasTransferredExecutor } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
@@ -675,7 +676,7 @@ function anchoredSheet(trigger, title, ...contents) {
 }
 
 function actionSheet(title, actions, anchor, trigger, { position } = {}) {
-  showSheet(title, actions, { anchor, trigger, position, menu: true, adaptive: !position });
+  showSheet(title, orderMenuActions(actions), { anchor, trigger, position, menu: true, adaptive: !position });
 }
 
 function closeSheet({ preserveLocation = false } = {}) {
@@ -1411,8 +1412,10 @@ function showTaskMenu(task, togglePin, anchor, trigger) {
     closeSheet();
     return togglePin();
   });
+  menuAction(pin, 'pin');
   pin.prepend(glyph('pin'));
   const remove = choice(t('deleteTask'), '', () => confirmDeleteTask(task, trigger));
+  menuAction(remove, 'close');
   remove.classList.add('danger');
   remove.prepend(glyph('close'));
   actionSheet(task.title, [pin, remove], anchor, trigger);
@@ -1620,7 +1623,7 @@ function closeChoice(title, machine, payload, allowed, { exited = false, directi
   row.prepend(glyph('close'));
   row.classList.add('danger');
   row.disabled = !allowed;
-  return row;
+  return menuAction(row, 'close');
 }
 
 function moveDestinations(item, machine) {
@@ -1936,18 +1939,20 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
     if (Number.isSafeInteger(ended) && ended > 0) {
       dismissRecords = choice(t('dismissEndedRecords'), t('endedRecordCount', { count: ended }),
         () => dismissEndedRecords(item, machine));
+      menuAction(dismissRecords, 'close');
       dismissRecords.prepend(glyph('dismiss-records'));
     }
   }
   if (item.terminatedAt) {
     if (!canWrite()) return;
     const count = item.expert ? stoppedDescendantCount(item, machine) : 0;
-    const dismiss = choice(t('dismissTerminatedAgent'), '', () => dismissTerminated(item, machine, count));
+    const dismiss = menuAction(choice(t('dismissTerminatedAgent'), '', () => dismissTerminated(item, machine, count)), 'close');
     actionSheet(title, dismissRecords ? [dismiss, dismissRecords] : [dismiss], anchor, trigger);
     return;
   }
   if (canWrite() && session && item.pane && machine.state === 'online') {
     const create = choice(t('newTerminal'), '', () => shellSheet(item, trigger));
+    menuAction(create, 'add');
     create.prepend(glyph('plus'));
     actions.push(create);
   }
@@ -1970,6 +1975,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
         : machine.agentRename !== true ? 'agentRenameUnsupported'
         : item.canRename !== true || item.stale || machine.catalogStale ? 'agentRenameChecking' : '';
       const rename = choice(t('renameAgent'), unavailable && t(unavailable), () => showAgentRename(item, machine, title, trigger));
+      menuAction(rename, 'rename');
       rename.prepend(glyph('edit'));
       rename.disabled = Boolean(unavailable);
       actions.push(rename);
@@ -1979,12 +1985,14 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
         { agent: item.id, pane: item.pane.key });
     if (direction) {
       const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(direction, trigger));
+      menuAction(add, 'add');
       add.prepend(glyph('plus'));
       actions.push(add);
     }
     if (includeTerminal) {
-      const terminal = choice(t('openTerminal'), '', () =>
+      const terminal = choice(t('agentTerminal'), '', () =>
         openPaneTerminal(machine.id, item.pane, { takeInput: item.state === 'blocked', title, trigger }));
+      menuAction(terminal, 'agentTerminal');
       terminal.prepend(glyph('terminal'));
       terminal.disabled = disconnected || machine.state !== 'online';
       actions.push(terminal);
@@ -1999,6 +2007,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
       closeSheet();
       await changeWorkspace('pin', payload);
     });
+    menuAction(pin, 'pin');
     pin.prepend(glyph('pin'));
     pin.disabled = Boolean(assistant) || workspaceChanges.pinPending(payload);
     actions.push(pin);
@@ -2007,6 +2016,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
   if (canWrite() && !session && item.pane && item.kind !== 'shell') {
     if (moveDestinations(item, machine).length) {
       const move = choice(t('moveAgent'), '', () => showMoveDestinations(item, machine, title, anchor, trigger));
+      menuAction(move, 'organize');
       move.prepend(glyph('sessions'));
       move.disabled = pendingAgentMoves.has(recordKey(item));
       actions.push(move);
@@ -2020,6 +2030,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
       byId('message-filter-options').replaceChildren(messageFilterOptions());
       messageFilterSheet.open({ anchor: trigger, trigger, menu: true, adaptive: true });
     });
+    menuAction(filter, 'filter');
     filter.prepend(glyph('filter'));
     actions.push(filter);
   }
@@ -2617,6 +2628,7 @@ function showConversationSwitcher() {
     const target = switcherDirection(latest);
     if (target) showSubdirectionForm(target, trigger, latest.machine.id);
   });
+  menuAction(add, 'add');
   add.prepend(glyph('plus'));
   add.dataset.listItemFocus = 'add-executor';
 
@@ -2632,7 +2644,7 @@ function showConversationSwitcher() {
       const draftKey = agent && unsentKey(record);
       const metadata = [
         agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane,
-        !item.chat && t('openTerminal'),
+        !item.chat && t(agent ? 'agentTerminal' : 'openTerminal'),
       ].filter(Boolean).join(' · ');
       const fingerprint = JSON.stringify([item.title, item.role, record.kind, record.host, record.confirmationCount,
         metadata, state, draftKey]);
@@ -2651,11 +2663,12 @@ function showConversationSwitcher() {
           openDirectionMember(latest.machine, target);
         },
       });
+      menuAction(row, 'access');
       rows.set(key, { row, fingerprint });
       return row;
     });
     if (switcherDirection(currentChats)) nextRows.push(add);
-    return nextRows;
+    return orderMenuActions(nextRows);
   }
   actionSheet(switcherLabel(chats), render(chats), trigger, trigger);
   updateConversationSwitcher = (latest) => {
@@ -2677,7 +2690,7 @@ function showConversationSwitcher() {
 function openDirectionMember(machine, member, ownerNode = machine.id) {
   if (!member.chat || member.agent?.blockedReason === 'hook_review') {
     openPaneTerminal(machine.id, member.pane, {
-      takeInput: member.agent?.state === 'blocked', title: member.title, trigger: byId('detail-direction'),
+      takeInput: member.agent?.state === 'blocked', title: member.title, agentTerminal: Boolean(member.agent), trigger: byId('detail-direction'),
     });
     return;
   }
@@ -2877,6 +2890,7 @@ function renderSessionTree(session) {
         open,
         menu: (row, actions) => itemMenu(row, (anchor, trigger) => {
           const terminal = choice(t('openTerminal'), '', open);
+          menuAction(terminal, 'access');
           terminal.prepend(glyph('terminal'));
           const payload = { node: session.node, scope: 'pane', pane: pane.key };
           actionSheet(title, [terminal, closeChoice(title, session.host, payload, pane.canClose)], anchor, trigger);
@@ -3046,9 +3060,7 @@ function paintComposer() {
   }
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
-  byId('chat-open-terminal').textContent = t(canWrite() && !terminalModeLabel && inputBlock !== 'preview_focus'
-    && !traeSignIn && !unreadableCodexInput && !waitingForTrae && !traeDraftInTerminal
-    && active.blockedReason !== 'acp_unavailable' ? 'respondInTerminal' : 'openTerminal');
+  byId('chat-open-terminal').textContent = t('agentTerminal');
   const exitMode = byId('chat-exit-mode');
   exitMode.hidden = !canWrite() || !terminalModeLabel;
   exitMode.disabled = disconnected || terminalModeRequests.has(active.node + '/' + active.pane.key);
@@ -5464,6 +5476,7 @@ function showCreateMenu(trigger) {
       else newAgentSheet(trigger);
     });
     item.disabled = !enabled;
+    menuAction(item, 'add');
     item.prepend(glyph(icon));
     return item;
   });
@@ -6376,8 +6389,9 @@ function mountChatTerminal(source) {
   }, source);
 }
 
-function terminalTitle(pane, title) {
-  return directionWindowTitle(t, title || pane.windowName || pane.pane, [pane]);
+function terminalTitle(pane, title, agentTerminal = true) {
+  const label = directionWindowTitle(t, title || pane.windowName || pane.pane, [pane]);
+  return agentTerminal ? t('agentTerminalTitle', { title: label }) : label;
 }
 
 function showChatTerminal(node, pane, label, { trigger, takeInput, restoring } = {}) {
@@ -6398,17 +6412,26 @@ function restoreAgentTerminal(terminal) {
   const pane = machine?.sessions?.map((session) => sessionPane(session, key)).find(Boolean)
     || machine?.agents?.find((agent) => agent.pane?.key === key)?.pane;
   if (!pane) return;
-  const title = terminal.title || terminalTitle(pane);
+  let title;
+  if (pane.sidebarShellFor) {
+    const previous = /^(?:Terminal|终端|Side terminal|侧边终端) · (.+) · (.+)$/.exec(terminal.title || '');
+    title = previous ? t('sideShellTitle', { host: previous[1], cwd: previous[2] }) : t('sideShellOpen');
+  } else {
+    const isAgent = machine.agents?.some((agent) => agent.pane?.key === key)
+      || /^(?:Agent terminal|Agent 终端) · /.test(terminal.title || '');
+    const previous = (terminal.title || '').replace(/^(?:Agent terminal|Agent 终端) · /, '');
+    title = terminalTitle(pane, previous, Boolean(isAgent));
+  }
   showChatTerminal(node, pane, title, { restoring: true });
   return { node, pane: key, title };
 }
 
-function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}) {
+function openPaneTerminal(node, pane, { takeInput = false, title, trigger, agentTerminal = true } = {}) {
   if (!pane || disconnected) return;
   if (route === 'agents') {
     closeSheet();
     toolDetails.close();
-    showChatTerminal(node, pane, terminalTitle(pane, title || active?.title), {
+    showChatTerminal(node, pane, terminalTitle(pane, title || active?.title, agentTerminal), {
       trigger, takeInput: Boolean(takeInput && canWrite()),
     });
     return;

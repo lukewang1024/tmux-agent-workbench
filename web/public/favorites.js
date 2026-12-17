@@ -1,6 +1,7 @@
 import { button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { favoriteFile, favoriteNameLimit, favoriteURL, validFavoriteEntry, validFavoriteFile } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
 import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { menuAction as markMenuAction } from './menu-order.js?v=WORKBENCH_CACHE_VERSION';
 
 const endpoint = '/api/favorites';
 const pinEndpoint = endpoint + '/pin';
@@ -129,10 +130,10 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
     return true;
   }
 
-  function menuAction(label, icon, run) {
+  function menuAction(label, icon, run, purpose) {
     const action = choice(label, '', run);
     action.prepend(glyph(icon));
-    return action;
+    return markMenuAction(action, purpose);
   }
 
   function editFromMenu(method, data, options) {
@@ -144,10 +145,10 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
     if (!canEdit() || selected || !isActive()) return false;
     const { id, name, pinned } = item;
     const pin = menuAction(t(pinned ? 'unpin' : 'pin'), 'pin',
-      () => editFromMenu('POST', { ids: [id], pinned: !pinned }, { focusId: id, path: pinEndpoint }));
-    const pick = menuAction(t('favoriteSelectMany'), 'select', () => startSelection(id));
+      () => editFromMenu('POST', { ids: [id], pinned: !pinned }, { focusId: id, path: pinEndpoint }), 'pin');
+    const pick = menuAction(t('favoriteSelectMany'), 'select', () => startSelection(id), 'organize');
     const remove = menuAction(t('remove'), 'close',
-      () => editFromMenu('DELETE', { ids: [id] }, { focusId: id }));
+      () => editFromMenu('DELETE', { ids: [id] }, { focusId: id }), 'close');
     remove.setAttribute('aria-label', t('favoriteRemove', { name }));
     remove.classList.add('danger');
     showMenu(name, [pin, pick, remove], anchor, trigger);
@@ -163,16 +164,16 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
       closeMenu();
       selected = new Set(favoriteRows().map((row) => row.dataset.favorite));
       paintSelection();
-    });
+    }, 'organize');
     all.disabled = ids.length === favoriteRows().length;
     const actions = [all];
     if (items.some(({ pinned }) => !pinned)) actions.push(menuAction(t('pin'), 'pin',
-      () => editFromMenu('POST', { ids, pinned: true }, { ...options, path: pinEndpoint })));
+      () => editFromMenu('POST', { ids, pinned: true }, { ...options, path: pinEndpoint }), 'pin'));
     if (items.some(({ pinned }) => pinned)) actions.push(menuAction(t('unpin'), 'pin',
-      () => editFromMenu('POST', { ids, pinned: false }, { ...options, path: pinEndpoint })));
+      () => editFromMenu('POST', { ids, pinned: false }, { ...options, path: pinEndpoint }), 'pin'));
     if (ids.length) {
       const remove = menuAction(t('favoriteRemoveSelected', { count: ids.length }), 'close',
-        () => editFromMenu('DELETE', { ids }, options));
+        () => editFromMenu('DELETE', { ids }, options), 'close');
       remove.classList.add('danger');
       actions.push(remove);
     }

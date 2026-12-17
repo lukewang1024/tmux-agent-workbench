@@ -69,7 +69,7 @@ const sessionActions = (page) => page.locator('#detail-terminal-actions .termina
 
 async function openAgentTerminal(page) {
   await page.locator('#chat-menu').click();
-  await page.locator('#overlay').getByRole('button', { name: /^(Open terminal|打开终端)$/ }).click();
+  await page.locator('#overlay').getByRole('button', { name: /^(Agent terminal|Agent 终端)$/ }).click();
 }
 
 test('Owner and Executor menus rename by keyboard and touch without dropping conversation input', {
@@ -123,7 +123,8 @@ test('Owner and Executor menus rename by keyboard and touch without dropping con
       const rename = desktop.getByRole('button', { name: 'Rename', exact: true });
       await rename.waitFor();
       await desktop.keyboard.press('Home');
-      assert.equal(await rename.evaluate((element) => element === document.activeElement), true);
+      assert.equal(await desktop.locator('#sheet-body .sheet-row').first().evaluate((element) => element === document.activeElement), true);
+      await rename.focus();
       await desktop.keyboard.press('Enter');
       return desktop.getByRole('textbox', { name: 'Agent name' });
     };
@@ -3902,7 +3903,7 @@ test('Owner menu fixes the direction while creating an Executor on a selected ma
       el.closest('.direction-branch')?.previousElementSibling?.querySelector('.record-open b')?.textContent);
     assert.equal(belongsTo, owner.title);
     await row('Remote executor').locator('.record-open').click({ button: 'right' });
-    await sheet.getByRole('button', { name: 'Open terminal', exact: true }).waitFor();
+    await sheet.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
     assert.equal(await sheet.getByRole('button', { name: 'Add Executor', exact: true }).count(), 0);
     await page.keyboard.press('Escape');
 
@@ -4365,7 +4366,7 @@ test('workspace shortcuts escape the focused terminal without entering the pane'
     if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
     else {
       await page.locator('#chat-menu').filter({ visible: true }).first().click();
-      await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+      await page.getByText('Agent terminal', { exact: true }).filter({ visible: true }).last().click();
     }
     await previewActions(page).getByRole('button', { name: 'Enable input' }).click();
     await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
@@ -4408,7 +4409,7 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
       if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
       else {
         await click(page.locator('#chat-menu').filter({ visible: true }).first());
-        await click(page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last());
+        await click(page.getByText('Agent terminal', { exact: true }).filter({ visible: true }).last());
       }
       const socket = await opened.promise;
       const send = (packet) => socket.send(JSON.stringify(packet));
@@ -5097,7 +5098,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
       else {
         await page.locator('#chat-menu').filter({ visible: true }).first().click();
-        await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+        await page.getByText('Agent terminal', { exact: true }).filter({ visible: true }).last().click();
       }
       const panel = page.locator('#link-panel .side-terminal');
       const screen = panel.locator('.terminal-screen');
@@ -5293,7 +5294,7 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
     if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
     else {
       await page.locator('#chat-menu').filter({ visible: true }).first().click();
-      await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+      await page.getByText('Agent terminal', { exact: true }).filter({ visible: true }).last().click();
     }
     const terminal = page.locator('#link-panel .side-terminal');
     const actions = previewActions(page);
@@ -5678,10 +5679,10 @@ test('the Codex composer waits for native input and Terminal adapts to the avail
       await menu.waitFor();
       assert.equal(await menu.getAttribute('aria-label'), 'More actions');
       assert.equal(await menu.getAttribute('data-tooltip'), 'More actions');
-      const terminal = header.getByRole('button', { name: 'Open command terminal', exact: true });
+      const terminal = header.getByRole('button', { name: 'Side terminal', exact: true });
       await terminal.waitFor();
       await menu.click();
-      const overflowTerminal = page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true });
+      const overflowTerminal = page.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true });
       await overflowTerminal.waitFor();
       await page.keyboard.press('Escape');
       await input.fill('Saved while initializing');
@@ -5848,7 +5849,7 @@ test('paired TraeX chat follows the visible sign-in picker on desktop and mobile
       await signIn();
       await page.locator('#chat-input').fill('Keep the web draft');
       assert.equal(await send.isDisabled(), true);
-      const terminal = page.locator('#chat-blocked').getByRole('button', { name: 'Open terminal', exact: true });
+      const terminal = page.locator('#chat-blocked').getByRole('button', { name: 'Agent terminal', exact: true });
       await terminal.click();
       await page.locator('#link-panel .side-terminal .xterm').waitFor();
       await t.waitFor(async () => {
@@ -6772,7 +6773,7 @@ test('Trae questions preserve native radio and checkbox selections while history
     const submit = form.getByRole('button', { name: 'Submit answers' });
     await submit.waitFor();
     assert.equal(await submit.isDisabled(), true);
-    assert.ok(await form.getByRole('button', { name: 'Respond in terminal' }).isVisible());
+    assert.ok(await form.getByRole('button', { name: 'Agent terminal' }).isVisible());
     const apple = form.getByRole('checkbox', { name: 'Apple' });
     await apple.check();
     await form.getByRole('checkbox', { name: 'Cherry' }).check();
@@ -7443,7 +7444,7 @@ test('Agent provider icons share one list and detail rendering path', {
       assert.equal(new URL(await provider.locator('img').getAttribute('src'), origin).pathname, '/providers/' + file);
       assert.equal(await page.locator('#chat-input').isVisible(), false);
       await row.locator('.item-menu').click();
-      await page.getByRole('button', { name: 'Open terminal', exact: true }).click();
+      await page.getByRole('button', { name: 'Agent terminal', exact: true }).click();
       await page.locator('#link-panel .side-terminal').waitFor();
       await page.keyboard.press('Escape');
       await page.locator('#link-panel .side-terminal').waitFor({ state: 'hidden' });
@@ -9556,7 +9557,7 @@ test('terminal actions keep short Chinese labels and accessible transition statu
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).tap();
     if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
-    else { await page.locator('#chat-menu').filter({ visible: true }).first().tap(); await page.getByText('打开终端', { exact: true }).filter({ visible: true }).last().tap(); }
+    else { await page.locator('#chat-menu').filter({ visible: true }).first().tap(); await page.getByText('Agent 终端', { exact: true }).filter({ visible: true }).last().tap(); }
     const actions = previewActions(page);
     const button = actions.locator('[data-terminal-control]');
     const links = actions.getByRole('button', { name: '链接', exact: true });
@@ -9711,7 +9712,7 @@ test('a shared large alternate-screen grid stays readable and pans without input
       if (preview) {
         await page.locator('#groups').getByText(agent.title, { exact: true }).click();
         if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
-        else { await page.locator('#chat-menu').filter({ visible: true }).first().click(); await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click(); }
+        else { await page.locator('#chat-menu').filter({ visible: true }).first().click(); await page.getByText('Agent terminal', { exact: true }).filter({ visible: true }).last().click(); }
       } else {
         await page.locator('#groups').getByText(session.title, { exact: true }).click();
         await page.locator('#groups .pane-row').first().click();
@@ -10127,7 +10128,7 @@ test('Sessions and Agent previews reveal the first terminal frame at the real tm
       });
       if (side && !await page.locator('#chat-header-terminal').isVisible()) {
         await page.locator('#chat-menu').filter({ visible: true }).first().click();
-        await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+        await page.getByText('Agent terminal', { exact: true }).filter({ visible: true }).last().click();
       } else if (side) await openAgentTerminal(page);
       if (!side) await page.locator('#groups .pane-row').click();
       const screen = side ? page.locator('#link-panel .terminal-screen') : page.locator('#term-screen');
@@ -10201,7 +10202,7 @@ test('mobile terminal entries use the available character grid at a readable siz
       await page.locator('#groups').getByText(title, { exact: true }).click();
       if (side && !await page.locator('#chat-header-terminal').isVisible()) {
         await page.locator('#chat-menu').filter({ visible: true }).first().click();
-        await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+        await page.getByText('Agent terminal', { exact: true }).filter({ visible: true }).last().click();
       } else if (side) await openAgentTerminal(page);
       else await page.locator('#groups .pane-row').click();
       const terminal = page.locator(side ? '#link-panel .side-terminal' : '#detail .terminal-panel');
@@ -10725,7 +10726,7 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       page.setDefaultTimeout(7000);
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText('Shell owner', { exact: true }).click();
-      const commandTerminal = page.getByRole('button', { name: 'Open command terminal' });
+      const commandTerminal = page.getByRole('button', { name: 'Side terminal' });
       if (mobile) await commandTerminal.tap();
       else { await commandTerminal.focus(); await page.keyboard.press('Enter'); }
       const panel = page.locator('#link-panel .side-terminal:visible');
@@ -10747,10 +10748,10 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       assert.ok(!(await tmux('capture-pane', '-p', '-t', owner)).includes(marker));
       await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
       await page.locator('#chat-menu').click();
-      await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+      await page.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true }).click();
       await panel.waitFor();
       if (mobile) await page.locator('#back-link-panel:visible').click();
-      await page.getByRole('button', { name: 'Open command terminal' }).click();
+      await page.getByRole('button', { name: 'Side terminal' }).click();
       await panel.waitFor();
       if (!mobile) assert.equal(await page.locator('#link-tabs [role="tab"]').count(), 2);
       assert.equal((await local.panes()).filter((pane) => pane.sidebarShellFor).length, 1);
@@ -10759,7 +10760,7 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       await page.locator('#groups').getByText('Other chat', { exact: true }).click();
       if (mobile) await page.locator('#back').click();
       await page.locator('#groups').getByText('Shell owner', { exact: true }).click();
-      await page.getByRole('button', { name: 'Open command terminal' }).click();
+      await page.getByRole('button', { name: 'Side terminal' }).click();
       await panel.waitFor();
       assert.equal((await local.panes()).find((pane) => pane.sidebarShellFor).key, shell.key);
     } finally { await page.close(); }
@@ -10783,14 +10784,164 @@ test('command terminal reports an unsupported connector and an offline node', { 
     });
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-    await page.getByRole('button', { name: 'Open command terminal' }).click();
+    await page.getByRole('button', { name: 'Side terminal' }).click();
     await page.locator('#toast').getByText('Update the connector on this machine to open a side terminal.').waitFor();
     assert.equal(attempts, 1);
     online = false;
     await page.reload();
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-    await page.getByRole('button', { name: 'Open command terminal' }).click();
+    await page.getByRole('button', { name: 'Side terminal' }).click();
     await page.locator('#toast').getByText('This machine is offline or unavailable.').waitFor();
     assert.equal(attempts, 1);
+  } finally { await page.close(); }
+});
+
+test('terminal names distinguish side and Agent terminals in both languages and layouts', { skip: !playwright, timeout: 45000 }, async (t) => {
+  for (const [locale, sideName, agentName, normalName] of [['en-US', 'Side terminal', 'Agent terminal', 'Open terminal'], ['zh-CN', '侧边终端', 'Agent 终端', '打开终端']]) {
+    const { origin, browser } = await fixture(t, undefined, { locale });
+    const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 80, rows: 24 };
+    const shell = { key: '1.2.9.10', pane: '%9', window: '@4', session: '$5', cols: 80, rows: 24, sidebarShellFor: pane.key, cwd: '/fixture' };
+    const agent = { id: 'labels-agent', title: 'Label fixture', kind: 'codex', state: 'idle', chat: true, pane };
+    const session = { id: '$5', title: 'Fixture session', pane, windows: [{ id: '@4', index: 1, title: 'Fixture window', panes: [pane, shell] }] };
+    for (const mobile of [false, true]) {
+      const page = await browser.newPage({ serviceWorkers: 'block', viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 }, isMobile: mobile, hasTouch: mobile });
+      page.setDefaultTimeout(7000);
+      try {
+        await page.routeWebSocket('**/api/terminal?*', (socket) => socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false })));
+        await page.route('**/api/**', (route) => {
+          const path = new URL(route.request().url()).pathname;
+          if (path === '/api/session') return route.continue();
+          if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent], sessions: [session] }] } });
+          if (path === '/api/sidebar-shell') return route.fulfill({ json: shell });
+          return route.fulfill({ json: {} });
+        });
+        await page.goto(origin + '/agents');
+        await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+        const headerButton = page.getByRole('button', { name: sideName, exact: true });
+        assert.equal(await headerButton.getAttribute('data-tooltip'), sideName);
+        await headerButton.focus();
+        await page.keyboard.press('Enter');
+        await page.locator('#link-panel .side-terminal:visible').waitFor();
+        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(sideName));
+        await page.reload();
+        await page.locator('#link-panel .side-terminal:visible').waitFor();
+        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(sideName));
+        await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
+        await page.locator('#chat-menu').click();
+        await page.locator('#overlay').getByRole('button', { name: agentName, exact: true }).click();
+        await page.locator('#link-panel .side-terminal:visible').waitFor();
+        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(agentName));
+        await page.reload();
+        await page.locator('#link-panel .side-terminal:visible').waitFor();
+        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(agentName));
+        if (mobile) await page.locator('#back-link-panel:visible').click();
+        await page.goto(origin + '/sessions');
+        await page.locator('#groups').getByText(session.title, { exact: true }).click();
+        const row = page.locator('#groups .pane-row').first();
+        if (!await row.isVisible()) await page.locator('#groups .session-toggle').first().click();
+        await row.click({ button: 'right' });
+        await page.locator('#overlay').getByRole('button', { name: normalName, exact: true }).waitFor();
+      } finally { await page.close(); }
+    }
+  }
+});
+
+test('Agent, sidebar and switcher menus share semantic action order on desktop and touch', { skip: !playwright, timeout: 45000 }, async (t) => {
+  const direction = randomUUID();
+  const ownerPane = { key: '2.3.4.5', pane: '%4', window: '@4', session: '$5', direction, directionExpert: true };
+  const executorPane = { key: '2.3.6.7', pane: '%6', window: '@6', session: '$5', direction };
+  const owner = { id: 'order-owner', title: 'Order owner', kind: 'codex', state: 'idle', chat: true, structured: true,
+    direction, expert: true, thread: randomUUID(), canRename: true, canClose: true, pane: ownerPane };
+  const executor = { id: 'order-executor', title: 'Order executor', kind: 'codex', state: 'working', chat: true, structured: true,
+    direction, thread: randomUUID(), canRename: true, canClose: false, pane: executorPane };
+  const node = { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agentRename: true,
+    directionSubdirectionCreation: true, sidebar: { launchProfiles: true }, agents: [owner, executor], pinnedAgents: [],
+    sessions: [{ id: '$5', title: 'Order direction', pane: ownerPane, windows: [
+      { id: '@4', index: 1, title: owner.title, panes: [ownerPane] },
+      { id: '@6', index: 2, title: executor.title, panes: [executorPane] },
+    ] }] };
+  const { origin, browser } = await fixture(t);
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ serviceWorkers: 'block', viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 }, isMobile: mobile, hasTouch: mobile });
+    page.setDefaultTimeout(7000);
+    try {
+      await page.route('**/api/**', (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === '/api/session') return route.continue();
+        if (path === '/api/workspace') return route.fulfill({ json: { nodes: [node], sharedTasks: true } });
+        return route.fulfill({ json: { messages: [] } });
+      });
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(owner.title, { exact: true }).click();
+      await page.locator('#chat-menu').focus();
+      await page.keyboard.press('Enter');
+      const menu = page.locator('#sheet-body');
+      await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
+      assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
+        ['add', 'agentTerminal', 'pin', 'rename', 'filter', 'close']);
+      if (!mobile) {
+        await page.keyboard.press('Home');
+        assert.equal(await menu.locator('.sheet-row').first().evaluate((row) => row === document.activeElement), true);
+        await page.keyboard.press('ArrowDown');
+        assert.equal(await menu.locator('.sheet-row').nth(1).evaluate((row) => row === document.activeElement), true);
+      }
+      await page.keyboard.press('Escape');
+      node.pinnedAgents = [owner];
+      await page.reload();
+      await page.locator('#chat-menu').click();
+      await menu.getByRole('button', { name: 'Unpin', exact: true }).waitFor();
+      assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
+        ['add', 'agentTerminal', 'pin', 'rename', 'filter', 'close']);
+      await page.keyboard.press('Escape');
+      node.pinnedAgents = [];
+      await page.reload();
+      if (mobile) await page.locator('#back').click();
+      const ownerRow = page.locator('#groups .record-row').filter({ hasText: owner.title }).first();
+      if (mobile) await ownerRow.locator('.item-menu').tap();
+      else await ownerRow.locator('.record-open').click({ button: 'right' });
+      await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
+      assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
+        ['add', 'agentTerminal', 'pin', 'rename', 'close']);
+      await page.keyboard.press('Escape');
+      const executorRow = page.locator('#groups .record-row').filter({ hasText: executor.title }).first();
+      if (!await executorRow.count()) await ownerRow.locator('.direction-toggle').click();
+      await executorRow.locator('.item-menu').click();
+      await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
+      assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
+        ['agentTerminal', 'pin', 'rename', 'close']);
+      assert.equal(await menu.locator('[data-menu-purpose="close"]').isDisabled(), true);
+      await page.keyboard.press('Escape');
+      await ownerRow.locator('.record-open').click();
+      await page.locator('#detail-direction').click();
+      const purposes = await menu.locator('[data-menu-purpose]').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose));
+      assert.equal(purposes[0], 'add');
+      assert.ok(purposes.slice(1).every((purpose) => purpose === 'access'));
+    } finally { await page.close(); }
+  }
+});
+
+test('read-only Agent menu omits unavailable actions without disturbing order', { skip: !playwright, timeout: 20000 }, async (t) => {
+  const direction = randomUUID();
+  const pane = { key: '2.3.4.5', pane: '%4', window: '@4', session: '$5', direction, directionExpert: true };
+  const agent = { id: 'viewer-owner', title: 'Viewer owner', kind: 'codex', state: 'idle', chat: true,
+    direction, expert: true, thread: randomUUID(), canRename: true, canClose: true, pane };
+  const node = { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agentRename: true,
+    directionSubdirectionCreation: true, sidebar: { launchProfiles: true }, agents: [agent],
+    sessions: [{ id: '$5', title: 'Direction', pane, windows: [] }] };
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  try {
+    await page.route('**/api/**', (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/session') return route.fulfill({ json: { authenticated: true, role: 'viewer', nodes: ['local'], viewId: 'fixture-viewer' } });
+      if (path === '/api/workspace') return route.fulfill({ json: { nodes: [node], sharedTasks: true } });
+      return route.fulfill({ json: { messages: [] } });
+    });
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-menu').click();
+    const menu = page.locator('#sheet-body');
+    await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
+    assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)), ['agentTerminal', 'filter']);
   } finally { await page.close(); }
 });

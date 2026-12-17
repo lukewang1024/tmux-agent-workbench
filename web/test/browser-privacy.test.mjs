@@ -658,7 +658,7 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
     await input.fill('Keep typing later');
     await links.getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
     await page.locator('#chat-menu').click();
-    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+    await page.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true }).click();
     await panel.locator('.side-terminal').waitFor();
     await panel.getByRole('button', { name: 'Enable input' }).waitFor();
     const compactTabs = panel.locator('#link-tab-trigger');
@@ -822,6 +822,8 @@ test('right panel tabs support middle click and scoped tab actions', { skip: !pl
     assert.equal(await action('Close tabs to the right').count(), 0);
     await action('Copy link').waitFor();
     await page.locator('.sheet').getByRole('link', { name: 'Open in browser' }).waitFor();
+    const tabMenu = await page.locator('#sheet-body .sheet-row').allTextContents();
+    assert.ok(tabMenu.findIndex((label) => label.includes('Copy link')) < tabMenu.findIndex((label) => label.includes('Close tab')));
     await page.keyboard.press('Escape');
 
     await tab('Workspace Markdown').click();

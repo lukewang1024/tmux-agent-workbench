@@ -370,7 +370,7 @@ test('Favorites close shortcut works from the list and previews with standalone 
     socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
   });
   await standalone.locator('#chat-menu').click();
-    await standalone.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+    await standalone.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true }).click();
   const terminal = panel(standalone).locator('.terminal-screen');
   await terminal.focus();
   await standalone.keyboard.press('Meta+w');
@@ -518,6 +518,7 @@ test('favorite row menus support selection, shared pins and batch removal on des
   assert.equal(await row(desktop, 'Website').count(), 1);
 
   await row(desktop, 'Source file').getByRole('button', { name: 'Source file', exact: true }).click({ button: 'right' });
+  assert.deepEqual(await desktop.locator('#sheet-body .sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)), ['pin', 'organize', 'close']);
   await menu(desktop, 'Select favorites').click();
   const sourcePick = rows(desktop).getByRole('checkbox', { name: 'Select Source file' });
   assert.equal(await sourcePick.isChecked(), true);
