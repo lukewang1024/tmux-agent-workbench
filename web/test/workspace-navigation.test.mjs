@@ -10628,12 +10628,12 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       shell = side;
       await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
       await panel.locator('.terminal-initial').waitFor({ state: 'detached' });
+      await t.waitFor(async () => assert.ok((await tmux('capture-pane', '-p', '-t', side.pane)).length), { timeout: 10000, interval: 100 });
       await panel.locator('.xterm-helper-textarea').focus();
       const marker = mobile ? 'phone-shell-marker' : 'browser-shell-marker';
       await page.keyboard.type('printf ' + marker, { delay: 30 });
       await page.keyboard.press('Enter');
-      await page.waitForTimeout(1500);
-      assert.ok((await tmux('capture-pane', '-p', '-t', side.pane)).includes(marker));
+      await t.waitFor(async () => assert.ok((await tmux('capture-pane', '-p', '-t', side.pane)).includes(marker)), { timeout: 10000, interval: 100 });
       assert.ok(!(await tmux('capture-pane', '-p', '-t', owner)).includes(marker));
       await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
       await page.locator('#chat-menu').click();
