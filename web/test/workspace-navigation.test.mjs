@@ -10595,6 +10595,7 @@ test('command terminal opens an independent real tmux shell on desktop and phone
   const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
   t.after(async () => { await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
   const owner = await tmux('-f', '/dev/null', 'new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'sandbox', '-x', '160', '-y', '40', '-c', directory, '/bin/sh');
+  await tmux('set-option', '-g', 'default-shell', '/bin/sh');
   const session = await tmux('display-message', '-p', '-t', owner, '#{session_id}');
   const window = await tmux('display-message', '-p', '-t', owner, '#{window_id}');
   const sibling = await tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', session, '-c', directory, '/bin/sh');
