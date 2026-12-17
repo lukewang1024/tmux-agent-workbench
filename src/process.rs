@@ -200,6 +200,164 @@ pub(crate) fn uses_local_codex_queue(agent: &AgentProcess) -> bool {
         })
 }
 
+/// Verify an explicit local resume against the primary rollout that the
+/// original TUI still owns for writing. A closed history file or a filename
+/// searched by session ID is not evidence of the current session.
+#[cfg(target_os = "linux")]
+pub(crate) fn live_codex_resume_rollout(agent: &AgentProcess) -> Option<String> {
+    if !uses_local_codex_queue(agent) {
+        return None;
+    }
+    let mut resume = None;
+    if !matches_live_process(agent, |process| {
+        resume = explicit_codex_resume(process.cmd());
+        resume.is_some()
+    }) {
+        return None;
+    }
+    let resume = resume?;
+    let environment = agent_environment(agent, &["HOME", "CODEX_HOME"])?;
+    let path = |key: &str| {
+        environment
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| PathBuf::from(value))
+    };
+    let home = path("CODEX_HOME").or_else(|| path("HOME").map(|path| path.join(".codex")))?;
+    if !home.is_absolute() {
+        return None;
+    }
+    let roots: Vec<_> = ["sessions", "archived_sessions"]
+        .into_iter()
+        .filter_map(|name| home.join(name).canonicalize().ok())
+        .collect();
+    let proc = PathBuf::from(format!("/proc/{}", agent.fingerprint.pid));
+    (owns_resume_rollout(&proc, &roots, &resume) && is_live_agent(agent)).then_some(resume)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn live_codex_resume_rollout(_agent: &AgentProcess) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn owns_resume_rollout(proc: &Path, roots: &[PathBuf], resume: &str) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let Ok(entries) = std::fs::read_dir(proc.join("fd")) else {
+        return false;
+    };
+    let mut rollouts = HashMap::new();
+    for entry in entries.flatten() {
+        let fd = entry.path();
+        let Ok(target) = std::fs::read_link(&fd) else {
+            continue;
+        };
+        let Some(name) = target.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_prefix("rollout-")
+            .and_then(|name| name.strip_suffix(".jsonl"))
+        else {
+            continue;
+        };
+        let Some(id) = stem
+            .len()
+            .checked_sub(36)
+            .and_then(|start| stem.get(start..))
+        else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(id).is_err() {
+            continue;
+        }
+        let Ok(canonical) = target.canonicalize() else {
+            // A session being deleted or moved must not authorize an enqueue.
+            return false;
+        };
+        if roots.iter().any(|root| canonical.starts_with(root))
+            && writable_descriptor(proc, &entry.file_name())
+        {
+            let id = id.to_owned();
+            rollouts.entry(canonical).or_insert((fd, target, id));
+        }
+    }
+    if rollouts.len() != 1 {
+        return false;
+    }
+    let Some((canonical, (fd, target, id))) = rollouts.into_iter().next() else {
+        return false;
+    };
+    if id != resume {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fd)
+    else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let same_file = |path: &Path| {
+        std::fs::metadata(path).is_ok_and(|current| {
+            current.is_file() && current.dev() == metadata.dev() && current.ino() == metadata.ino()
+        })
+    };
+    if !metadata.is_file() || !same_file(&canonical) {
+        return false;
+    }
+    #[derive(serde::Deserialize)]
+    struct RolloutHeader {
+        #[serde(rename = "type")]
+        kind: String,
+        payload: RolloutIdentity,
+    }
+    #[derive(serde::Deserialize)]
+    struct RolloutIdentity {
+        id: String,
+        source: String,
+        thread_source: Option<String>,
+    }
+    let mut header = Vec::new();
+    if BufReader::new(file.take(64 * 1024))
+        .read_until(b'\n', &mut header)
+        .is_err()
+        || !header.ends_with(b"\n")
+    {
+        return false;
+    }
+    serde_json::from_slice::<RolloutHeader>(&header).is_ok_and(|value| {
+        value.kind == "session_meta"
+            && value.payload.id == resume
+            && value.payload.source == "cli"
+            && value
+                .payload
+                .thread_source
+                .as_deref()
+                .is_none_or(|source| source == "user")
+    }) && std::fs::read_link(&fd).is_ok_and(|current| current == target)
+        && same_file(&fd)
+        && fd
+            .file_name()
+            .is_some_and(|number| writable_descriptor(proc, number))
+}
+
+#[cfg(target_os = "linux")]
+fn writable_descriptor(proc: &Path, fd: &OsStr) -> bool {
+    std::fs::read_to_string(proc.join("fdinfo").join(fd))
+        .ok()
+        .and_then(|info| {
+            let flags = info.lines().find_map(|line| line.strip_prefix("flags:"))?;
+            i32::from_str_radix(flags.trim(), 8).ok()
+        })
+        .is_some_and(|flags| matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR))
+}
+
 pub(crate) fn live_codex_control_socket(identity: &ProcessFingerprint) -> Option<PathBuf> {
     let pid = Pid::from_u32(identity.pid);
     let mut system = System::new();
@@ -907,6 +1065,55 @@ fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_resume_requires_the_unique_open_primary_writer() {
+        use super::owns_resume_rollout;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let proc = directory.path().join("proc");
+        let roots = [directory.path().join("sessions")];
+        fs::create_dir_all(proc.join("fd")).unwrap();
+        fs::create_dir_all(proc.join("fdinfo")).unwrap();
+        fs::create_dir(&roots[0]).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let put_rollout = |id: &str, source: &str| {
+            let file = roots[0].join(format!("rollout-fixture-{id}.jsonl"));
+            let header = serde_json::json!({"type": "session_meta", "payload": {
+                "id": id, "source": source, "thread_source": "user", "unused": "x".repeat(22000)
+            }});
+            fs::write(&file, format!("{header}\n")).unwrap();
+            file
+        };
+        let first = put_rollout(&id, "cli");
+        symlink(&first, proc.join("fd/7")).unwrap();
+        fs::write(proc.join("fdinfo/7"), "flags:\t0100000\n").unwrap();
+        assert!(
+            !owns_resume_rollout(&proc, &roots, &id),
+            "the TUI only opened history for reading"
+        );
+        fs::write(proc.join("fdinfo/7"), "flags:\t0102001\n").unwrap();
+        assert!(owns_resume_rollout(&proc, &roots, &id));
+        assert!(!owns_resume_rollout(&proc, &roots, &other));
+
+        let second = put_rollout(&other, "cli");
+        symlink(second, proc.join("fd/8")).unwrap();
+        fs::write(proc.join("fdinfo/8"), "flags:\t0102001\n").unwrap();
+        assert!(
+            !owns_resume_rollout(&proc, &roots, &id),
+            "the process has two writable rollouts"
+        );
+        fs::remove_file(proc.join("fd/8")).unwrap();
+        put_rollout(&id, "exec");
+        assert!(
+            !owns_resume_rollout(&proc, &roots, &id),
+            "the rollout was not a primary interactive CLI session"
+        );
+    }
+
     #[test]
     fn recognizes_the_native_agy_wrapper_binary() {
         let aliases = super::agent_aliases();

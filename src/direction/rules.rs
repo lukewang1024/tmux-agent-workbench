@@ -271,6 +271,30 @@ fn local_process(agent: &AgentSnapshot) -> Option<AgentProcess> {
     (agent.kind != AgentKind::Codex || process::uses_local_codex_queue(&process)).then_some(process)
 }
 
+/// This readback is scoped to rules. Other Workbench workflows continue to
+/// use the daemon's binding. In particular it never overwrites a hook ID.
+fn bind_open_resumes(snapshot: &mut Snapshot) -> HashSet<String> {
+    let mut recovered = HashSet::new();
+    for agent in &mut snapshot.agents {
+        if agent.kind != AgentKind::Codex
+            || !live(agent)
+            || agent.relay_focus.is_some()
+            || agent.verified_session_id.is_some()
+            || agent.hook_session_id.is_some()
+            || agent.needs_hook_review()
+        {
+            continue;
+        }
+        if let Some(thread) =
+            local_process(agent).and_then(|process| process::live_codex_resume_rollout(&process))
+        {
+            agent.verified_session_id = Some(thread);
+            recovered.insert(agent.instance_id.clone());
+        }
+    }
+    recovered
+}
+
 /// The old hook protocol still supplies title and grouping context. Rules use
 /// that same output channel after the daemon has accepted the lifecycle event.
 pub(crate) fn hook_context(
@@ -385,7 +409,33 @@ fn record_observation(receipts: &mut Receipts, direction: Uuid, recipient: &Reci
 }
 
 fn caller_context(paths: &Paths, server: &ServerIdentity) -> Result<VerifiedCaller, String> {
-    let caller = require_caller(paths, server)?;
+    let caller = match require_caller(paths, server) {
+        Ok(caller) => caller,
+        Err(error) => {
+            // With a shared Codex backend only the backend's immediate tool
+            // process has authority to name its thread. A rollout readback
+            // cannot substitute a pane or an arbitrary environment override.
+            let Some(process::DirectionCaller::CodexTool(thread)) =
+                process::direction_caller().ok().flatten()
+            else {
+                return Err(error);
+            };
+            let mut current = snapshot(paths, server)?;
+            let recovered = bind_open_resumes(&mut current);
+            if !current.agents.iter().any(|agent| {
+                recovered.contains(&agent.instance_id)
+                    && agent.verified_session_id.as_deref() == Some(thread.as_str())
+            }) {
+                return Err(error);
+            }
+            super::verified_caller_in_snapshot(
+                paths,
+                server,
+                Caller::Local(process::DirectionCaller::CodexTool(thread)),
+                current,
+            )?
+        }
+    };
     let direction =
         Uuid::parse_str(&caller.identity.direction).map_err(|error| error.to_string())?;
     if !local_direction(
@@ -412,10 +462,21 @@ fn self_receipt(
             "the caller's direction is outside the approved audience for this version".into(),
         );
     }
+    let mut current = snapshot(paths, server)?;
+    let recovered = bind_open_resumes(&mut current);
     let thread = caller
         .thread
+        .or_else(|| {
+            current
+                .agents
+                .iter()
+                .find(|agent| {
+                    agent.instance_id == caller.instance && recovered.contains(&agent.instance_id)
+                })
+                .and_then(|agent| workflow_thread(paths, agent))
+        })
         .ok_or("the calling Agent has no verified thread")?;
-    let session = Session::by_thread(paths, &caller.snapshot, thread)
+    let session = Session::by_thread(paths, &current, thread)
         .filter(|session| {
             session.agent.instance_id == caller.instance && local_process(session.agent).is_some()
         })
@@ -549,9 +610,10 @@ pub fn synchronize(
     dry_run: bool,
 ) -> Result<Value, String> {
     let pack = require_pack(paths)?;
-    let caller = caller_context(paths, server)?;
+    let mut caller = caller_context(paths, server)?;
     let own = Uuid::parse_str(&caller.identity.direction).map_err(|error| error.to_string())?;
     let audience = audience(paths, &pack, own, approved)?;
+    bind_open_resumes(&mut caller.snapshot);
     let tmux = Tmux::new(server.clone());
     let mut remaining = limit;
     let mut capabilities = HashMap::new();
@@ -741,6 +803,15 @@ fn verified_queue_lifecycle(session: &Session<'_>) -> bool {
     if agent.hook_health == HookHealth::Healthy {
         return true;
     }
+    if agent.hook_health == HookHealth::Missing
+        && agent.hook_session_id.is_none()
+        && !matches!(agent.base_state, BaseState::Blocked | BaseState::Unknown)
+    {
+        return local_process(agent)
+            .and_then(|process| process::live_codex_resume_rollout(&process))
+            .as_deref()
+            == Some(session.native_id.as_str());
+    }
     // A stable disagreement between the screen and the last hook affects the
     // activity display. A native queue works for either activity state when
     // both session identity fields still bind the same original thread.
@@ -777,7 +848,8 @@ fn enqueue(
     recipient: &Recipient,
     file: &Path,
 ) -> Result<(Status, Option<&'static str>), String> {
-    let latest = snapshot(paths, server)?;
+    let mut latest = snapshot(paths, server)?;
+    bind_open_resumes(&mut latest);
     let tmux = Tmux::new(server.clone());
     if !local_direction(&tmux, &pane.session, direction)? {
         return Ok((Status::Pending, Some("direction_changed")));
