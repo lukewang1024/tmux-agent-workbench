@@ -10597,8 +10597,11 @@ test('command terminal opens an independent real tmux shell on desktop and phone
   const owner = await tmux('-f', '/dev/null', 'new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'sandbox', '-x', '160', '-y', '40', '-c', directory, '/bin/sh');
   const session = await tmux('display-message', '-p', '-t', owner, '#{session_id}');
   const window = await tmux('display-message', '-p', '-t', owner, '#{window_id}');
+  const sibling = await tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', session, '-c', directory, '/bin/sh');
+  const siblingWindow = await tmux('display-message', '-p', '-t', sibling, '#{window_id}');
   const local = new LocalNode({ socket });
-  local.snapshot = async () => ({ agents: [{ instance_id: 'fixture', label: 'Shell owner', kind: 'codex', display_state: 'idle', base_state: 'idle', hook_session_id: randomUUID(), target: { pane_id: owner, session_id: session, session_name: 'Sandbox', window_id: window } }], sessions: [{ session_id: session, session_name: 'Sandbox', last_active_pane_id: owner, rollup_state: 'idle', agent_count: 1 }] });
+  const agents = [[owner, window, 'Shell owner'], [sibling, siblingWindow, 'Other chat']].map(([pane, win, label], index) => ({ instance_id: 'fixture-' + index, label, kind: 'codex', display_state: 'idle', base_state: 'idle', hook_session_id: randomUUID(), target: { pane_id: pane, session_id: session, session_name: 'Sandbox', window_id: win } }));
+  local.snapshot = async () => ({ agents, sessions: [{ session_id: session, session_name: 'Sandbox', last_active_pane_id: owner, rollup_state: 'idle', agent_count: 2 }] });
   local.supportsSubdirectionCreation = local.supportsAgentMove = local.supportsGroupClose = local.supportsConfirmationSkip = async () => false;
   local.confirmationCounts = async () => null;
   const request = local.request.bind(local);
@@ -10639,6 +10642,14 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       await panel.waitFor();
       if (!mobile) assert.equal(await page.locator('#link-tabs [role="tab"]').count(), 2);
       assert.equal((await local.panes()).filter((pane) => pane.sidebarShellFor).length, 1);
+      await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
+      if (mobile) await page.locator('#back').click();
+      await page.locator('#groups').getByText('Other chat', { exact: true }).click();
+      if (mobile) await page.locator('#back').click();
+      await page.locator('#groups').getByText('Shell owner', { exact: true }).click();
+      await page.getByRole('button', { name: 'Open command terminal' }).click();
+      await panel.waitFor();
+      assert.equal((await local.panes()).find((pane) => pane.sidebarShellFor).key, shell.key);
     } finally { await page.close(); }
   }
 });
