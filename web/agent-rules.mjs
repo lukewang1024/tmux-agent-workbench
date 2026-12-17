@@ -55,7 +55,8 @@ function report(local, state = local.state) {
   const { node, enrolled, revision, version } = local;
   const counts = Object.fromEntries(states.filter((name) => Number.isSafeInteger(local.counts?.[name]))
     .map((name) => [name, local.counts[name]]));
-  return { schema: 1, node, enrolled, revision, version, state, counts, checkedAt: Date.now() };
+  return { schema: 1, node, enrolled, revision, version, state, counts,
+    ...(typeof local.native_queue === 'boolean' && { nativeQueue: local.native_queue }), checkedAt: Date.now() };
 }
 
 export async function reconcileRules(gateway, config, headers, local, signal) {

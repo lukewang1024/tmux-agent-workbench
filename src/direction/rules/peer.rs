@@ -10,6 +10,12 @@ pub(super) struct Binding {
     pub(super) node: String,
     enrolled: u64,
     socket: PathBuf,
+    #[serde(default = "native_queue_enabled")]
+    pub(super) native_queue: bool,
+}
+
+fn native_queue_enabled() -> bool {
+    true
 }
 
 impl Binding {
@@ -208,7 +214,7 @@ fn observe(
         return Ok(json!({"schema": 1, "state": "disabled"}));
     };
     let mut status = json!({"schema": 1, "node": binding.node, "enrolled": binding.enrolled,
-                           "state": "waiting_for_publication"});
+                           "state": "waiting_for_publication", "native_queue": binding.native_queue});
     let Some(release) = binding.current(paths)? else {
         return Ok(status);
     };

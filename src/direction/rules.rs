@@ -694,7 +694,11 @@ impl Scan<'_> {
                 entry.status()
             } else if withholding_context(&receipts, &recipient) {
                 (Status::Pending, Some("prior_process_enqueue_unresolved"))
-            } else if let Some(reason) = queue_readiness(&session, &mut self.capabilities) {
+            } else if let Some(reason) = queue_readiness(
+                &session,
+                &mut self.capabilities,
+                self.pack.peer.as_ref().is_none_or(|peer| peer.native_queue),
+            ) {
                 let state = if matches!(
                     reason,
                     "no_verified_queue" | "no_supported_transport" | "foreign_codex_backend"
@@ -845,6 +849,7 @@ pub fn synchronize(
 fn queue_readiness(
     session: &Session<'_>,
     capabilities: &mut HashMap<String, bool>,
+    native_queue: bool,
 ) -> Option<&'static str> {
     let agent = session.agent;
     if matches!(
@@ -855,7 +860,7 @@ fn queue_readiness(
     }
     // A public native queue for the actual executable avoids any TUI input.
     // Other CLIs receive context only through a verified lifecycle boundary.
-    if agent.kind != AgentKind::Codex {
+    if agent.kind != AgentKind::Codex || !native_queue {
         return Some(if hook_capable(agent.kind) {
             "next_lifecycle_hook"
         } else {
@@ -1048,6 +1053,8 @@ struct PeerReport {
     #[serde(default)]
     counts: HashMap<String, usize>,
     checked_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_queue: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
