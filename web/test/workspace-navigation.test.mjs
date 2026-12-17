@@ -9601,7 +9601,7 @@ test('a shared large alternate-screen grid stays readable and pans without input
       await page.evaluate(() => { window.gridFrames = []; const tick = () => { const x = window.testTerminal; if (x?.element) window.gridFrames.push({ font: x.options.fontSize, visibility: getComputedStyle(x.element).visibility }); requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
       if (preview) {
         await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-        if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').click();
+        if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
         else { await page.locator('#chat-menu').filter({ visible: true }).first().click(); await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click(); }
       } else {
         await page.locator('#groups').getByText(session.title, { exact: true }).click();
@@ -10093,7 +10093,7 @@ test('mobile terminal entries use the available character grid at a readable siz
       if (side && !await page.locator('#chat-header-terminal').isVisible()) {
         await page.locator('#chat-menu').filter({ visible: true }).first().click();
         await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
-      } else if (side) await page.locator('#chat-header-terminal').click();
+      } else if (side) await openAgentTerminal(page);
       else await page.locator('#groups .pane-row').click();
       const terminal = page.locator(side ? '#link-panel .side-terminal' : '#detail .terminal-panel');
       const screen = terminal.locator('.terminal-screen');
