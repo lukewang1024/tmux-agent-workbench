@@ -10615,7 +10615,9 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       page.setDefaultTimeout(7000);
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText('Shell owner', { exact: true }).click();
-      await page.getByRole('button', { name: 'Open command terminal' }).click();
+      const commandTerminal = page.getByRole('button', { name: 'Open command terminal' });
+      if (mobile) await commandTerminal.tap();
+      else { await commandTerminal.focus(); await page.keyboard.press('Enter'); }
       const panel = page.locator('#link-panel .side-terminal:visible');
       await panel.waitFor();
       const panes = await local.panes();
@@ -10652,4 +10654,33 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       assert.equal((await local.panes()).find((pane) => pane.sidebarShellFor).key, shell.key);
     } finally { await page.close(); }
   }
+});
+
+test('command terminal reports an unsupported connector and an offline node', { skip: !playwright, timeout: 20000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5' };
+  const agent = { id: 'old-connector-agent', title: 'Old connector Agent', kind: 'codex', state: 'idle', chat: true, pane };
+  let online = true;
+  let attempts = 0;
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  try {
+    await page.route('**/api/**', (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/session') return route.continue();
+      if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: online ? 'online' : 'offline', snapshotAvailable: true, agents: [agent] }] } });
+      if (path === '/api/sidebar-shell') { attempts++; return route.fulfill({ status: 409, json: { error: 'Update the connector on this machine to open a side terminal.' } }); }
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.getByRole('button', { name: 'Open command terminal' }).click();
+    await page.locator('#toast').getByText('Update the connector on this machine to open a side terminal.').waitFor();
+    assert.equal(attempts, 1);
+    online = false;
+    await page.reload();
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.getByRole('button', { name: 'Open command terminal' }).click();
+    await page.locator('#toast').getByText('This machine is offline or unavailable.').waitFor();
+    assert.equal(attempts, 1);
+  } finally { await page.close(); }
 });
