@@ -1990,9 +1990,10 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
       actions.push(add);
     }
     if (includeTerminal) {
-      const terminal = choice(t('agentTerminal'), '', () =>
-        openPaneTerminal(machine.id, item.pane, { takeInput: item.state === 'blocked', title, trigger }));
-      menuAction(terminal, 'agentTerminal');
+      const agentTerminal = item.kind !== 'shell';
+      const terminal = choice(t(agentTerminal ? 'agentTerminal' : 'openTerminal'), '', () =>
+        openPaneTerminal(machine.id, item.pane, { takeInput: item.state === 'blocked', title, trigger, agentTerminal }));
+      menuAction(terminal, agentTerminal ? 'agentTerminal' : 'access');
       terminal.prepend(glyph('terminal'));
       terminal.disabled = disconnected || machine.state !== 'online';
       actions.push(terminal);
