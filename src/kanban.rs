@@ -1707,6 +1707,7 @@ fn run_as(
             revision,
             choice,
             inputs.continuation,
+            inputs.executor_defaults.as_ref(),
         ),
         Command::Route {
             id,
@@ -1732,7 +1733,6 @@ fn run_as(
                 .filter(|task| task.primary(&actor))
                 .ok_or("only this task's direction owner can route it")?;
             let target_node = shared::target_node(node.as_deref(), &actor)?;
-            let plan = choice.plan(&routing::Policy::load(paths)?)?;
             if !preview
                 && let Some(receipt) = task
                     .history
@@ -1743,7 +1743,7 @@ fn run_as(
                 if receipt.from_revision == revision
                     && receipt.action == action
                     && receipt.node == target_node.unwrap_or("local")
-                    && receipt.plan == plan
+                    && choice.matches_recorded(&receipt.plan)?
                     && receipt.pane == pane
                     && expected_thread.is_none_or(|thread| receipt.thread == thread)
                 {
@@ -1759,6 +1759,14 @@ fn run_as(
             if matches!(task.state, Status::Done | Status::Backlog) {
                 return Err("choose an unfinished task with a direction owner".into());
             }
+            let settings =
+                shared::executor_defaults(paths, &actor, inputs.executor_defaults.as_ref())?;
+            if !preview
+                && (choice.expected_defaults_revision.is_some() || settings.defaults.is_some())
+                && choice.expected_defaults_revision != Some(settings.revision)
+            {
+                return Err("The direction's Executor defaults changed or were not previewed. Preview the dispatch again and confirm its settings revision.".into());
+            }
             let owner = task.owner.as_ref().expect("verified task Owner");
             let target = match inputs.dispatch {
                 Some(target) => target,
@@ -1769,6 +1777,32 @@ fn run_as(
                     return Err("the target node has not verified its dispatch capabilities".into());
                 }
             };
+            let plan = if let Some(resolved) = &target.resolved {
+                if resolved.defaults_revision != settings.revision
+                    || !choice.matches_plan_request(resolved)?
+                {
+                    return Err("The execution node resolved a different dispatch. Refresh the direction settings and preview again.".into());
+                }
+                resolved.clone()
+            } else {
+                if target_node.is_some()
+                    && (settings.defaults.is_some() || choice.scene_requested())
+                {
+                    return Err("Update the execution node before using the direction or scene for a graded assignment.".into());
+                }
+                choice.plan(
+                    &routing::Policy::load(paths)?,
+                    &settings,
+                    owner.direction,
+                    target.role,
+                )?
+            };
+            if !preview
+                && (plan.require_account || choice.expected_selection.is_some())
+                && choice.expected_selection.as_deref() != Some(plan.selection_key()?.as_str())
+            {
+                return Err("The execution profile changed or was not previewed. Preview the dispatch again and confirm its selection key.".into());
+            }
             let mut executor = target.executor.clone();
             executor.node = target_node.map(str::to_owned);
             if expected_thread.is_some_and(|thread| executor.thread != thread) {
@@ -1804,10 +1838,10 @@ fn run_as(
                 _ => return Err("choose Assign for a new card, Resume for the current Executor, or Reassign for a different Executor".into()),
             }
             if preview {
-                return Ok(target.preview(&plan, action));
+                return target.preview(&plan, action);
             }
             let receipt = routing::Receipt {
-                actual: target.verify(&plan.selected)?,
+                actual: target.verify(&plan)?,
                 plan,
                 action,
                 node: target_node.unwrap_or("local").into(),
@@ -1952,6 +1986,17 @@ fn run_as(
                             .ok_or("the calling machine has not verified its Owner")?
                     };
                     owner.session.clear();
+                    if executor.is_some()
+                        && shared::executor_defaults(
+                            paths,
+                            &actor,
+                            inputs.executor_defaults.as_ref(),
+                        )?
+                        .defaults
+                        .is_some()
+                    {
+                        return Err("This direction has Executor defaults. Create the card, then use kanban route to verify the tier, CLI and model before assigning.".into());
+                    }
                     let executor = executor
                         .map(|pane| {
                             if actor.node.is_none() {
@@ -2043,6 +2088,12 @@ fn run_as(
                 .remove(&id)
                 .filter(|task| task.primary(&actor))
                 .ok_or("only this task's direction owner can delegate it")?;
+            if shared::executor_defaults(paths, &actor, inputs.executor_defaults.as_ref())?
+                .defaults
+                .is_some()
+            {
+                return Err("This direction has Executor defaults. Use kanban route to verify the tier, CLI and model before assigning or reassigning.".into());
+            }
             if handoff_note.is_none() && task.executor.is_some() {
                 return Err(
                     "use kanban route --action reassign or kanban reassign to change this task's current Executor"

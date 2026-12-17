@@ -1,5 +1,5 @@
 use super::*;
-use crate::direction::ContinuationTarget;
+use crate::direction::{ContinuationTarget, ProfileCheck};
 
 #[derive(Clone, Debug, clap::Args, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +60,8 @@ pub(super) struct Receipt {
     pane: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actual: Option<routing::Profile>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -67,6 +69,7 @@ pub(super) struct Receipt {
 pub(super) struct Observation {
     original: Option<ContinuationTarget>,
     replacement: Option<Executor>,
+    replacement_profile: Option<routing::Profile>,
 }
 
 pub(super) struct Intake {
@@ -666,6 +669,8 @@ pub(super) fn advance_local(paths: &Paths, server: &ServerIdentity) -> Result<()
                     return Ok(());
                 }
                 let owner = task.owner.as_ref().expect("authorized task Owner");
+                let settings = shared::executor_defaults(paths, &job.actor, None)?;
+                let profile = profile_check(task, &settings);
                 let target = direction::continue_executor(
                     paths,
                     server,
@@ -673,6 +678,7 @@ pub(super) fn advance_local(paths: &Paths, server: &ServerIdentity) -> Result<()
                     job.executor.direction.unwrap_or(owner.direction),
                     None,
                     false,
+                    profile.as_ref(),
                 )?;
                 match &target {
                     ContinuationTarget::Ready {
@@ -694,6 +700,7 @@ pub(super) fn advance_local(paths: &Paths, server: &ServerIdentity) -> Result<()
                 Some(Observation {
                     original: Some(target),
                     replacement: None,
+                    replacement_profile: None,
                 })
             };
             run(
@@ -704,6 +711,7 @@ pub(super) fn advance_local(paths: &Paths, server: &ServerIdentity) -> Result<()
                 job.revision,
                 job.choice,
                 observation,
+                None,
             )?;
             Ok::<(), String>(())
         })();
@@ -765,6 +773,21 @@ fn original(task: &Task, board: &State) -> Option<&'static str> {
     }
 }
 
+fn profile_check(
+    task: &Task,
+    settings: &direction::executor_defaults::Settings,
+) -> Option<ProfileCheck> {
+    let dispatch = task.latest_dispatch().filter(|receipt| {
+        task.executor
+            .as_ref()
+            .is_some_and(|executor| executor.thread == receipt.thread)
+    });
+    (settings.defaults.is_some() || dispatch.is_some_and(|receipt| receipt.plan.require_account))
+        .then(|| ProfileCheck {
+            expected: dispatch.map(|receipt| receipt.actual.clone()),
+        })
+}
+
 pub(super) fn authorize_bridge(
     paths: &Paths,
     server: Option<&ServerIdentity>,
@@ -772,6 +795,7 @@ pub(super) fn authorize_bridge(
     id: u64,
     revision: u64,
     choice: Choice,
+    defaults: Option<&direction::executor_defaults::Settings>,
 ) -> Result<Value, String> {
     let choice = choice.validated()?;
     let _lock = if choice.preview {
@@ -796,11 +820,13 @@ pub(super) fn authorize_bridge(
         .as_ref()
         .and_then(|executor| executor.direction)
         .unwrap_or(owner.direction);
+    let profile = profile_check(task, &shared::executor_defaults(paths, actor, defaults)?);
     Ok(json!({
         "recorded": false,
         "owner": owner,
         "executor": executor,
         "executorDirection": direction,
+        "profile": profile,
     }))
 }
 
@@ -813,6 +839,8 @@ fn response(task: &Task, receipt: &Receipt, repeated: bool) -> Value {
         "outcome": receipt.outcome, "id": task.id, "revision": task.revision, "state": task.state,
         "requestId": receipt.choice.request_id, "executor": receipt.executor, "pane": receipt.pane,
         "fallbackReason": receipt.fallback_reason,
+        "actual": receipt.actual,
+        "source": receipt.actual.as_ref().map(|_| if matches!(receipt.outcome, Outcome::Replacement) { "explicit" } else { "original" }),
         "repeated": repeated,
         "delivery": task.delivery_status(),
         "deliveryPending": pending,
@@ -829,6 +857,7 @@ pub(super) fn run(
     revision: u64,
     choice: Choice,
     observation: Option<Observation>,
+    defaults: Option<&direction::executor_defaults::Settings>,
 ) -> Result<Value, String> {
     let choice = choice.validated()?;
     let _lock = if choice.preview {
@@ -846,6 +875,7 @@ pub(super) fn run(
     check_task(paths, server, &board, task, revision)?;
     reserve(paths, actor, id, revision, &choice)?;
     let owner = task.owner.as_ref().expect("authorized task Owner");
+    let profile = profile_check(task, &shared::executor_defaults(paths, actor, defaults)?);
     let server_required = || server.ok_or("Connect to the original Workbench node and retry.");
     let target = if let Some(reason) = original(task, &board) {
         ContinuationTarget::Unavailable {
@@ -867,6 +897,7 @@ pub(super) fn run(
                 direction,
                 None,
                 !choice.preview,
+                profile.as_ref(),
             )?
         } else {
             ContinuationTarget::Waiting { reason: "The original Executor's paired node has not verified its state. Reconnect that node or update Workbench on both nodes and retry.".into() }
@@ -896,12 +927,16 @@ pub(super) fn run(
         );
         return Ok(plan);
     }
-    let (mut executor, pane, outcome, fallback_reason) = match target {
+    let (mut executor, pane, outcome, fallback_reason, actual) = match target {
         ContinuationTarget::Ready {
             executor,
             pane,
             resumed,
+            actual,
         } => {
+            if profile.is_some() && actual.is_none() {
+                return Err("The paired node did not verify the original Executor's live model and account. Update Workbench and retry.".into());
+            }
             let previous = task
                 .executor
                 .as_ref()
@@ -925,6 +960,7 @@ pub(super) fn run(
                     Outcome::Reused
                 },
                 None,
+                actual,
             )
         }
         ContinuationTarget::Unavailable { ref reason } if choice.fallback_pane.is_some() => {
@@ -933,23 +969,25 @@ pub(super) fn run(
                 .as_ref()
                 .expect("checked fallback pane");
             let thread = choice.fallback_thread.expect("checked fallback thread");
-            let executor =
-                if let Some(verified) = observation.and_then(|verified| verified.replacement) {
-                    verified
-                } else if owner.node.is_none() {
-                    direction::verify_continuation_fallback(
-                        paths,
-                        server_required()?,
-                        owner.direction,
-                        pane,
-                        thread,
-                    )?
-                } else {
-                    return Err(
+            let executor = if let Some(verified) = observation
+                .as_ref()
+                .and_then(|verified| verified.replacement.clone())
+            {
+                verified
+            } else if owner.node.is_none() {
+                direction::verify_continuation_fallback(
+                    paths,
+                    server_required()?,
+                    owner.direction,
+                    pane,
+                    thread,
+                )?
+            } else {
+                return Err(
                     "The Owner's node has not verified the replacement pane. Reconnect and retry."
                         .into(),
                 );
-                };
+            };
             if executor.thread != thread
                 || executor.direction != Some(owner.direction)
                 || task
@@ -962,6 +1000,16 @@ pub(super) fn run(
                         .into(),
                 );
             }
+            let actual = if profile.is_some() {
+                Some(if owner.node.is_none() {
+                    direction::continuation_live_profile(paths, server_required()?, pane, thread)?
+                } else {
+                    observation.and_then(|verified| verified.replacement_profile)
+                        .ok_or("The paired node did not verify the replacement's live model and account.")?
+                })
+            } else {
+                None
+            };
             (
                 Executor {
                     node: owner.node.clone(),
@@ -970,6 +1018,7 @@ pub(super) fn run(
                 pane.clone(),
                 Outcome::Replacement,
                 Some(reason.clone()),
+                actual,
             )
         }
         ContinuationTarget::Unavailable { .. } => {
@@ -1016,6 +1065,7 @@ pub(super) fn run(
             notice,
             pane,
             fallback_reason,
+            actual,
         });
         Ok(true)
     })?;

@@ -3918,6 +3918,80 @@ test('Owner menu fixes the direction while creating an Executor on a selected ma
   } finally { await page.close(); }
 });
 
+test('Owners edit and clear scene defaults on desktop and mobile', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const direction = randomUUID();
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
+  const agent = { id: 'scene-owner', title: 'Scene direction', direction, kind: 'codex',
+    expert: true, chat: true, state: 'idle', pane };
+  const machine = { id: 'local', name: 'Local', state: 'online', snapshotAvailable: true,
+    directionSubdirectionCreation: true, sidebar: { launchProfiles: true }, agents: [agent],
+    sessions: [{ id: pane.session, title: agent.title, pane, windows: [] }] };
+  let settings = { revision: 0, defaults: null };
+  let write;
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile });
+    page.setDefaultTimeout(6500);
+    const sheet = page.locator('#sheet-body');
+    try {
+      await page.route('**/api/**', (route) => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.pathname === '/api/session') return route.continue();
+        if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [machine] } });
+        if (url.pathname === '/api/direction-executor-defaults') {
+          if (request.method() === 'POST') {
+            write = request.postDataJSON();
+            assert.equal(write.direction, direction);
+            assert.equal(write.revision, settings.revision);
+            settings = { revision: settings.revision + 1, defaults: write.defaults };
+          } else assert.equal(url.searchParams.get('direction'), direction);
+          return route.fulfill({ json: settings });
+        }
+        return route.fulfill({ json: { messages: [] } });
+      });
+      await page.goto(origin + '/agents');
+      const row = page.locator('#groups .record-open').filter({ hasText: agent.title });
+      const menu = sheet.getByRole('button', { name: 'Executor defaults', exact: true });
+      if (mobile) {
+        await row.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
+        await menu.waitFor();
+        await row.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
+        await menu.tap();
+      } else {
+        await row.click({ button: 'right' });
+        await menu.click();
+      }
+      const role = sheet.getByLabel('Applies to', { exact: true });
+      await role.selectOption('executor');
+      const scene = sheet.getByLabel('Scene (optional)', { exact: true });
+      await scene.fill('review');
+      await scene.blur();
+      const cli = sheet.getByLabel('CLI', { exact: true });
+      const model = sheet.getByLabel('Model', { exact: true }).first();
+      const save = sheet.getByRole('button', { name: 'Save Executor defaults' });
+      const written = page.waitForResponse((response) => response.url().endsWith('/api/direction-executor-defaults')
+        && response.request().method() === 'POST');
+      if (mobile) {
+        assert.equal(await cli.inputValue(), 'traex');
+        await cli.selectOption('');
+        await save.tap();
+        await written;
+        assert.equal(write.defaults, null);
+      } else {
+        await cli.selectOption('traex');
+        await model.fill('verified-model');
+        await save.click();
+        await written;
+        assert.deepEqual(write.defaults.roles.executor.scenes.review.default, { cli: 'traex', model: 'verified-model' });
+      }
+    } finally { await page.close(); }
+  }
+});
+
 test('Executor entries share the Owner and execution machine choices on desktop and mobile', {
   skip: !playwright, timeout: 45_000,
 }, async (t) => {

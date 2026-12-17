@@ -41,7 +41,7 @@ import { validAbsolutePreviewPath, validRelativePreviewPath } from './file-previ
 
 const run = promisify(execFile);
 const browserModules = ['chat-math.js', 'access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
-  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
+  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'direction-defaults.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'menu-order.js', 'mermaid-preview.js', 'message-filter.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-links.js', 'terminal-viewport.js', 'terminal-selection.js', 'terminal-zoom.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
@@ -844,9 +844,27 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
   }
 
+  async function directionExecutorDefaults(req, session, nodeId, direction, update) {
+    if (!hasThread(direction)) throw new Failure(400, 'Choose a Workbench direction.');
+    try {
+      const { thread, executorDefaults } = await requestNode(req, session, nodeId,
+        'kanban-call', { mode: 'dispatch-owner', direction }, true);
+      if (!hasThread(thread) || !executorDefaults) {
+        throw new Failure(409, 'Update Workbench on the Owner’s machine to use direction Executor defaults.');
+      }
+      if (update === undefined) return executorDefaults;
+      return await requestNode(req, session, nodeId, 'direction-executor-defaults', { direction, thread, update }, true);
+    } catch (error) {
+      if (isUnsupportedNodeOperation(error) || /unknown variant|Unsupported peer task operation/i.test(error.message)) {
+        throw new Failure(409, 'Update the Workbench Connector and Core on the Owner’s machine.');
+      }
+      throw error;
+    }
+  }
+
   async function addWorkspaceSubdirection(req, session, input) {
-    const { node: host, owner, name, message, requestId } = input;
-    if (input.hostOwner !== undefined) throw new Failure(400, 'Choose a Workbench direction.');
+    const { node: host, owner, name, message, requestId, dispatchTier, scene } = input;
+    if (input.hostOwner !== undefined || input.executorDefaults !== undefined) throw new Failure(400, 'Choose a Workbench direction.');
     if (owner === undefined) {
       const profile = await resolveLaunchProfile(req, session, host, input.profile, 'executor');
       return requestNode(req, session, host, 'add-subdirection',
@@ -874,19 +892,26 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (!hosted) {
         const profile = await resolveLaunchProfile(req, session, host, input.profile, 'executor');
         return await requestNode(req, session, host, 'add-subdirection', {
-          session: owner.session, direction: owner.direction, name, message, profile, requestId,
+          session: owner.session, direction: owner.direction, name, message, profile, requestId, dispatchTier, scene,
         }, true);
       }
       const destination = await requestNode(req, session, host, 'catalog', {}, true);
       if (destination.hostedSubdirectionCreation !== true || !destination.snapshotAvailable) {
         throw new Failure(503, 'This machine does not support adding subdirections yet.');
       }
-      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'executor');
+      const [profile, executorDefaults, launchOptions] = await Promise.all([
+        resolveLaunchProfile(req, session, host, input.profile, 'executor'),
+        directionExecutorDefaults(req, session, owner.node, owner.direction),
+        requestNode(req, session, host, 'launch-options', { target: 'managed' }, true),
+      ]);
+      if (launchOptions.directionExecutorDefaults !== true) {
+        throw new Failure(409, 'Update Workbench on the execution machine before using direction Executor defaults.');
+      }
       grantNode(session, owner.node, true);
       // Remember the host before dispatch so a lost launch reply cannot hide an Executor from Close direction.
       directionRoster.registerHost(owner.node, owner.direction, host);
       return await requestNode(req, session, host, 'add-subdirection', {
-        hostOwner: owner.node, direction: owner.direction, name, message, profile, requestId,
+        hostOwner: owner.node, direction: owner.direction, name, message, profile, requestId, dispatchTier, scene, executorDefaults,
       }, true);
     } finally {
       startingHostedExecutors.delete(key);
@@ -1175,6 +1200,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
       }
       return json(res, {});
     }
+    if (path === '/api/direction-executor-defaults' && ['GET', 'POST'].includes(method)) {
+      requireOwner(session);
+      const input = method === 'POST' ? await body(req) : Object.fromEntries(request.searchParams);
+      const { node: nodeId, direction, revision, defaults } = input;
+      if (method === 'POST' && (!Number.isSafeInteger(revision) || revision < 0
+          || !Object.hasOwn(input, 'defaults') || (defaults !== null && (Array.isArray(defaults) || typeof defaults !== 'object')))) {
+        throw new Failure(400, 'Choose a direction and supply its Executor defaults revision.');
+      }
+      return json(res, await directionExecutorDefaults(req, session, nodeId, direction,
+        method === 'POST' ? { revision, defaults } : undefined));
+    }
     if (path === '/api/agent-launch-options' && method === 'GET') {
       const target = request.searchParams.get('target');
       const options = await requestNode(req, session, request.searchParams.get('node'), 'launch-options',
@@ -1183,7 +1219,33 @@ export async function startServer({ local, localName, store, listen, origin, cer
         && (options.executorLaunchProfile === true ? options.dispatchPolicy
           : await local.kanbanCall({ mode: 'run', actor: { role: 'observer', title: 'Workbench administrator' },
             command: { command: 'dispatch-policy' } }));
-      return json(res, { ...normalizeLaunchOptions(options), ...(dispatchPolicy && { dispatchPolicy }) });
+      const direction = request.searchParams.get('direction');
+      const ownerNode = request.searchParams.get('ownerNode');
+      const executionNode = request.searchParams.get('node');
+      const scene = request.searchParams.get('scene') || undefined;
+      let selections;
+      if (target === 'executor' && direction && options.directionExecutorDefaults === true) {
+        const settings = await directionExecutorDefaults(req, session, ownerNode, direction);
+        const tiers = ['luna', 'terra', 'sol'];
+        if (!options.agentTeamDispatch && (settings.defaults || scene)) {
+          selections = Object.fromEntries(tiers.map((tier) => [tier, {
+            issue: 'Update Agent Team on the execution machine or explicitly choose a verified profile for this launch.',
+          }]));
+        }
+        if (options.agentTeamDispatch) {
+          selections = Object.fromEntries(await Promise.all(tiers.map(async (tier) => {
+            try {
+              return [tier, await requestNode(req, session, executionNode, 'executor-selection', {
+                direction, role: 'subdirection', tier, scene, settings,
+              })];
+            } catch (error) {
+              return [tier, { issue: error.message }];
+            }
+          })));
+        }
+      }
+      return json(res, { ...normalizeLaunchOptions(options), ...(dispatchPolicy && { dispatchPolicy }),
+        ...(selections && { selections }) });
     }
     if (path === '/api/workspace' && method === 'GET') {
       const result = await catalogs.read(request.searchParams.getAll('hide').slice(0, 4), () => {
@@ -1401,9 +1463,12 @@ export async function startServer({ local, localName, store, listen, origin, cer
       }
       const input = await body(req);
       const { node: target, pane, revision, action, preview, requestId, expectedThread,
-        tier, reason, cli, model, effort, speed, overrideReason } = input;
+        tier, reason, cli, model, effort, speed, overrideReason, expectedDefaultsRevision, expectedSelection, scene } = input;
       if (!Number.isSafeInteger(revision) || revision < 1 || !/^%[0-9]+$/.test(pane)
           || !['assign', 'reassign', 'resume'].includes(action) || !['luna', 'terra', 'sol'].includes(tier)
+          || (expectedDefaultsRevision !== undefined && (!Number.isSafeInteger(expectedDefaultsRevision) || expectedDefaultsRevision < 0))
+          || (expectedSelection !== undefined && (typeof expectedSelection !== 'string' || !/^[a-f0-9]{64}$/.test(expectedSelection)))
+          || (scene !== undefined && (typeof scene !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(scene)))
           || typeof preview !== 'boolean' || typeof reason !== 'string' || !reason.trim()
           || !hasThread(expectedThread) || !hasThread(requestId)
           || [cli, model, effort, speed, overrideReason].some((value) => value != null && typeof value !== 'string')) {
@@ -1424,7 +1489,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
         mode: 'run',
         actor: { role: 'owner', direction: task.owner.direction, thread, title: 'Workbench administrator (' + actor(session) + ')' },
         command: { command: 'route', id, node: target, pane, revision, action, preview, requestId, expectedThread,
-          tier, reason, cli, model, effort, speed, overrideReason },
+          tier, reason, cli, model, effort, speed, overrideReason, expectedDefaultsRevision, expectedSelection, scene },
       }, origin === 'local' ? undefined : origin);
       return json(res, result);
     }

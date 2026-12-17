@@ -24,10 +24,12 @@ use crate::status_menu::{LaunchSettings, shell_quote};
 use crate::tmux::Tmux;
 
 mod continuation;
+pub mod executor_defaults;
 mod reports;
 mod workflow;
 pub(crate) use continuation::{
-    ContinuationTarget, continue_executor, verify_continuation_fallback,
+    ContinuationTarget, ProfileCheck, continuation_live_profile, continue_executor,
+    verify_continuation_fallback,
 };
 pub use reports::stage_report;
 use workflow::Session;
@@ -810,6 +812,43 @@ pub fn recommend_executor(
     Ok(json!({"tier": recommendation.tier, "reason": recommendation.reason}))
 }
 
+fn launch_fingerprint(payload: impl Serialize, scene: Option<&str>) -> Result<String, String> {
+    let mut bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    if let Some(scene) = scene {
+        if !executor_defaults::valid_scene(scene) {
+            return Err("Enter a valid Executor scene ID.".into());
+        }
+        bytes.push(0);
+        bytes.extend_from_slice(scene.as_bytes());
+    }
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+struct ExecutorScope<'a> {
+    direction: Uuid,
+    role: executor_defaults::MemberRole,
+    scene: Option<&'a str>,
+    settings: &'a executor_defaults::Settings,
+}
+
+fn launch_scope<'a>(
+    direction: &str,
+    owner: bool,
+    scene: Option<&'a str>,
+    settings: &'a executor_defaults::Settings,
+) -> Result<ExecutorScope<'a>, String> {
+    Ok(ExecutorScope {
+        direction: Uuid::parse_str(direction).map_err(|error| error.to_string())?,
+        role: if owner {
+            executor_defaults::MemberRole::Subdirection
+        } else {
+            executor_defaults::MemberRole::Executor
+        },
+        scene,
+        settings,
+    })
+}
+
 pub fn spawn(
     paths: &Paths,
     server: &ServerIdentity,
@@ -821,6 +860,7 @@ pub fn spawn(
     dispatch_reason: Option<&str>,
     explicit_profile: Option<&LaunchSettings>,
     request_id: Option<Uuid>,
+    scene: Option<&str>,
 ) -> Result<String, String> {
     if let Some(message) = message {
         validate_message(message)?;
@@ -845,6 +885,7 @@ pub fn spawn(
                 owner,
                 dispatch_tier,
                 dispatch_reason,
+                scene,
             );
         }
     }
@@ -864,16 +905,18 @@ pub fn spawn(
     }
     let request = request_id
         .map(|id| {
-            serde_json::to_vec(&(
-                owner,
-                name,
-                message,
-                dispatch_tier,
-                dispatch_reason,
-                explicit_profile,
-            ))
-            .map(|fingerprint| format!("{id}:{:x}", Sha256::digest(fingerprint)))
-            .map_err(|error| error.to_string())
+            launch_fingerprint(
+                (
+                    owner,
+                    name,
+                    message,
+                    dispatch_tier,
+                    dispatch_reason,
+                    explicit_profile,
+                ),
+                scene,
+            )
+            .map(|fingerprint| format!("{id}:{fingerprint}"))
         })
         .transpose()?;
     let launch_lock = lock(paths, server)?;
@@ -902,6 +945,8 @@ pub fn spawn(
     }
     let tier =
         dispatch_tier.or_else(|| explicit_profile.and_then(LaunchSettings::explicit_dispatch_tier));
+    let direction = Uuid::parse_str(&token).map_err(|error| error.to_string())?;
+    let settings = executor_defaults::Settings::load(paths, direction)?;
     let profile = executor_launch_profile(
         paths,
         explicit_profile,
@@ -909,6 +954,7 @@ pub fn spawn(
         message,
         tier,
         dispatch_reason,
+        launch_scope(&token, owner, scene, &settings)?,
     )?;
     let launch_lock = lock(paths, server)?;
     let expert = owner_target(server, session)?;
@@ -947,6 +993,7 @@ fn executor_launch_profile(
     message: Option<&str>,
     tier: Option<crate::kanban::DispatchTier>,
     reason: Option<&str>,
+    scope: ExecutorScope<'_>,
 ) -> Result<LaunchSettings, String> {
     if reason.is_some_and(|reason| {
         reason.trim().is_empty() || reason.len() > 1000 || reason.chars().any(char::is_control)
@@ -954,9 +1001,6 @@ fn executor_launch_profile(
         return Err(
             "Enter a dispatch reason of up to 1000 bytes without control characters".into(),
         );
-    }
-    if let Some(profile) = profile {
-        profile.validate_executor_launch()?;
     }
     let recommendation = if let Some(tier) = tier {
         crate::kanban::classification::Recommendation {
@@ -969,7 +1013,7 @@ fn executor_launch_profile(
                 recommendation.reason = format!("Automatic grading (Luna medium Standard): {}", recommendation.reason);
                 recommendation
             }
-            Err(_) if profile.is_some() => crate::kanban::classification::Recommendation {
+            Err(_) if profile.is_some() && scope.settings.defaults.is_none() && scope.scene.is_none() => crate::kanban::classification::Recommendation {
                 tier: crate::kanban::DispatchTier::Terra,
                 reason: "Automatic grading was unavailable; the explicit launch configuration was retained".into(),
             },
@@ -981,16 +1025,40 @@ fn executor_launch_profile(
             reason: "Default recommendation for ordinary engineering; choose a tier when task scope is known".into(),
         }
     };
+    let explicit = profile.and_then(|profile| {
+        profile
+            .executor_codex_profile()
+            .or_else(|| profile.executor_live_profile())
+    });
     if let Some(profile) = profile {
-        return Ok(profile
-            .clone()
-            .with_dispatch_context(recommendation.tier, Some(&recommendation.reason)));
+        profile.validate_executor_launch()?;
     }
-    crate::kanban::routing::Policy::load(paths)?
-        .launch_profile(recommendation.tier)
-        .map(|profile| {
-            profile.with_dispatch_context(recommendation.tier, Some(&recommendation.reason))
-        })
+    let selection = scope.settings.resolve(
+        &crate::kanban::routing::Policy::load(paths)?,
+        scope.direction,
+        scope.role,
+        recommendation.tier,
+        scope.scene,
+        explicit.as_ref(),
+    )?;
+    let selected = match profile {
+        Some(profile) => profile.clone(),
+        None => LaunchSettings::for_dispatch(&selection.selected, recommendation.tier)?,
+    };
+    if (selection.strict
+        && (profile.is_none() || scope.settings.defaults.is_some() || scope.scene.is_some()))
+        || (profile.is_none() && !selected.uses_codex())
+    {
+        validate_direction_selection(&selected)?;
+    } else {
+        selected.validate_executor_launch()?;
+    }
+    let selected =
+        selected.with_dispatch_context(recommendation.tier, Some(&recommendation.reason));
+    let mut selection = selection;
+    selection.strict = selection.strict
+        && (profile.is_none() || scope.settings.defaults.is_some() || scope.scene.is_some());
+    Ok(selected.with_executor_selection(selection))
 }
 
 /// Product action for a caller that can already operate Workbench.
@@ -1005,6 +1073,7 @@ pub fn add_subdirection(
     request_id: Option<Uuid>,
     dispatch_tier: Option<crate::kanban::DispatchTier>,
     dispatch_reason: Option<&str>,
+    scene: Option<&str>,
 ) -> Result<String, String> {
     add_product_member(
         paths,
@@ -1018,6 +1087,7 @@ pub fn add_subdirection(
         true,
         dispatch_tier,
         dispatch_reason,
+        scene,
     )
 }
 
@@ -1029,9 +1099,11 @@ pub fn add_executor(
     name: &str,
     profile: Option<&LaunchSettings>,
     request_id: Option<Uuid>,
+    scene: Option<&str>,
 ) -> Result<String, String> {
     add_product_member(
         paths, server, session, direction, name, None, profile, request_id, false, None, None,
+        scene,
     )
 }
 
@@ -1047,6 +1119,7 @@ fn add_product_member(
     owner: bool,
     dispatch_tier: Option<crate::kanban::DispatchTier>,
     dispatch_reason: Option<&str>,
+    scene: Option<&str>,
 ) -> Result<String, String> {
     if let Some(message) = message {
         validate_message(message)?;
@@ -1060,21 +1133,23 @@ fn add_product_member(
     });
     if request_id.is_none() && legacy_web_caller() {
         return start_legacy_launch(
-            paths, server, session, direction, name, message, profile, owner, tier, reason,
+            paths, server, session, direction, name, message, profile, owner, tier, reason, scene,
         );
     }
     let request = request_id
         .map(|id| {
-            serde_json::to_vec(&(
-                name,
-                message,
-                profile,
-                owner,
-                dispatch_tier,
-                dispatch_reason,
-            ))
-            .map(|fingerprint| format!("{id}:{:x}", Sha256::digest(fingerprint)))
-            .map_err(|error| error.to_string())
+            launch_fingerprint(
+                (
+                    name,
+                    message,
+                    profile,
+                    owner,
+                    dispatch_tier,
+                    dispatch_reason,
+                ),
+                scene,
+            )
+            .map(|fingerprint| format!("{id}:{fingerprint}"))
         })
         .transpose()?;
     let launch_lock = lock(paths, server)?;
@@ -1090,7 +1165,19 @@ fn add_product_member(
         }
     }
     drop(launch_lock);
-    let profile = executor_launch_profile(paths, profile, Some(name), message, tier, reason)?;
+    let settings = executor_defaults::Settings::load(
+        paths,
+        Uuid::parse_str(direction).map_err(|error| error.to_string())?,
+    )?;
+    let profile = executor_launch_profile(
+        paths,
+        profile,
+        Some(name),
+        message,
+        tier,
+        reason,
+        launch_scope(direction, owner, scene, &settings)?,
+    )?;
     let launch_lock = lock(paths, server)?;
     verify_direction(&tmux_command, &session, direction)?;
     if !host_owner(&tmux_command, &session)?.is_empty() {
@@ -1242,6 +1329,7 @@ fn start_legacy_launch(
     owner: bool,
     tier: Option<crate::kanban::DispatchTier>,
     reason: Option<&str>,
+    scene: Option<&str>,
 ) -> Result<String, String> {
     let _guard = lock_legacy_request(paths, server)?;
     let tmux_command = Tmux::new(server.clone());
@@ -1250,19 +1338,20 @@ fn start_legacy_launch(
     if !host_owner(&tmux_command, &session)?.is_empty() {
         return Err("the selected Workbench direction changed or is no longer managed here".into());
     }
-    let fingerprint = serde_json::to_vec(&(
-        &server.key,
-        &session,
-        direction,
-        name,
-        message,
-        profile,
-        owner,
-        tier,
-        reason,
-    ))
-    .map_err(|error| error.to_string())?;
-    let digest = format!("{:x}", Sha256::digest(fingerprint));
+    let digest = launch_fingerprint(
+        (
+            &server.key,
+            &session,
+            direction,
+            name,
+            message,
+            profile,
+            owner,
+            tier,
+            reason,
+        ),
+        scene,
+    )?;
     let request = format!("legacy-{digest}:{digest}");
     let index = paths
         .state_dir
@@ -1635,6 +1724,7 @@ fn start_legacy_launch(
             owner,
             tier,
             reason: reason.map(str::to_owned),
+            scene: scene.map(str::to_owned),
             request: request.clone(),
             phase: "queued".into(),
             error: None,
@@ -1875,6 +1965,8 @@ pub fn legacy_launch_worker(
     })?;
     drop(guard);
     let outcome = (|| {
+        let direction = Uuid::parse_str(&state.direction).map_err(|error| error.to_string())?;
+        let settings = executor_defaults::Settings::load(paths, direction)?;
         let profile = executor_launch_profile(
             paths,
             state.profile.as_ref(),
@@ -1882,6 +1974,12 @@ pub fn legacy_launch_worker(
             state.message.as_deref(),
             state.tier,
             state.reason.as_deref(),
+            launch_scope(
+                &state.direction,
+                state.owner,
+                state.scene.as_deref(),
+                &settings,
+            )?,
         )?;
         let guard = lock(paths, server)?;
         verify_direction(&tmux_command, &state.session, &state.direction)?;
@@ -2257,6 +2355,8 @@ pub struct HostedSubdirection<'a> {
     pub profile: Option<&'a LaunchSettings>,
     pub dispatch_tier: Option<crate::kanban::DispatchTier>,
     pub dispatch_reason: Option<&'a str>,
+    pub executor_defaults: Option<executor_defaults::Settings>,
+    pub scene: Option<&'a str>,
 }
 
 pub fn add_hosted_subdirection(
@@ -2273,6 +2373,8 @@ pub fn add_hosted_subdirection(
         profile,
         dispatch_tier,
         dispatch_reason,
+        executor_defaults,
+        scene,
     } = input;
     if !crate::kanban::valid_node(owner_node) {
         return Err("invalid direction owner machine".into());
@@ -2281,10 +2383,12 @@ pub fn add_hosted_subdirection(
     if let Some(message) = message {
         validate_message(message)?;
     }
-    let fingerprint = serde_json::to_vec(&(name, message, profile, dispatch_tier, dispatch_reason))
-        .map_err(|error| error.to_string())?;
+    let fingerprint = launch_fingerprint(
+        (name, message, profile, dispatch_tier, dispatch_reason),
+        scene,
+    )?;
     let request_id = request_id.to_string();
-    let request = format!("{request_id}:{:x}", Sha256::digest(fingerprint));
+    let request = format!("{request_id}:{fingerprint}");
     let direction = direction.to_string();
     let preflight_lock = lock(paths, server)?;
     let tmux_command = Tmux::new(server.clone());
@@ -2315,7 +2419,17 @@ pub fn add_hosted_subdirection(
             .filter(|_| tier.is_some())
             .map(|profile| profile.dispatch_context().1)
     });
-    let profile = executor_launch_profile(paths, profile, Some(name), message, tier, reason)?;
+    let settings = executor_defaults.ok_or("Update the Owner and gateway before starting a hosted Executor; the direction's defaults could not be read.")?;
+    settings.validate()?;
+    let profile = executor_launch_profile(
+        paths,
+        profile,
+        Some(name),
+        message,
+        tier,
+        reason,
+        launch_scope(&direction, true, scene, &settings)?,
+    )?;
     let launch_lock = lock(paths, server)?;
     let sessions = tmux(
         &tmux_command,
@@ -2429,6 +2543,8 @@ struct LegacyLaunch {
     tier: Option<crate::kanban::DispatchTier>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scene: Option<String>,
     request: String,
     phase: String,
     error: Option<String>,
@@ -2788,6 +2904,14 @@ struct PendingLaunch {
     recommended: crate::kanban::routing::Profile,
     selected: crate::kanban::routing::Profile,
     #[serde(default)]
+    source: crate::kanban::routing::Source,
+    #[serde(default)]
+    defaults_revision: Option<u64>,
+    #[serde(default)]
+    strict: bool,
+    #[serde(default)]
+    scene: Option<String>,
+    #[serde(default)]
     permission: Option<String>,
     phase: String,
 }
@@ -2822,6 +2946,7 @@ fn live_readback(
     pid: u32,
     kind: &str,
     tmux_command: &Tmux,
+    check_account: bool,
 ) -> Option<Value> {
     let helper = live_readback_helper()?;
     let position = tmux(
@@ -2860,7 +2985,7 @@ fn live_readback(
         return None;
     }
     let request = json!({"kind": kind, "pid": pid, "cwd": directory,
-        "state": paths.state_dir, "screen": {"text": screen, "cursor": cursor, "x": column}});
+        "state": paths.state_dir, "checkAccount": check_account, "screen": {"text": screen, "cursor": cursor, "x": column}});
     let request_path =
         std::path::Path::new(directory).join(format!(".readback-{}", Uuid::new_v4()));
     let mut file = OpenOptions::new()
@@ -2974,7 +3099,7 @@ fn live_readback_matches(
                     }
                     _ => true,
                 },
-                _ => true,
+                _ => value.eq_ignore_ascii_case(wanted),
             };
         }
         value.eq_ignore_ascii_case(wanted)
@@ -3232,6 +3357,10 @@ mod live_readback_tests {
             reason: "test".into(),
             recommended: selected.clone(),
             selected: selected.clone(),
+            source: Default::default(),
+            defaults_revision: None,
+            strict: false,
+            scene: None,
             permission: None,
             phase: "waiting".into(),
         };
@@ -3327,7 +3456,7 @@ fn supported_staged_version(cli: &str, output: &str) -> bool {
     let first = output.lines().next().unwrap_or("").trim();
     matches!(
         (cli, first),
-        ("traex", "traecli 0.221.0") | ("antigravity", "1.5.29")
+        ("traex", "traecli 0.221.0" | "traecli 0.223.0") | ("antigravity", "1.5.29")
     )
 }
 
@@ -3344,6 +3473,89 @@ fn live_helper_supports(capability: &str) -> bool {
         .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
         .and_then(|value| value.get(capability).and_then(Value::as_u64))
         == Some(1)
+}
+
+fn staged_profile(cli: &str) -> bool {
+    cli == "codex"
+        || matches!(cli, "claude" | "traex" | "antigravity")
+            && (cli == "claude" || supported_staged_cli(cli))
+            && live_readback_helper().is_some()
+            && LaunchSettings::executor_live_runtime_available()
+            && match cli {
+                "antigravity" => live_helper_supports("acpDelivery"),
+                "traex" => live_helper_supports("traexFirstScreen"),
+                _ => true,
+            }
+}
+
+fn validate_direction_selection(settings: &LaunchSettings) -> Result<(), String> {
+    use crate::kanban::routing;
+    settings.validate_executor_launch()?;
+    if settings.executor_codex_profile().is_some() {
+        require_launch_login("codex", "codex")?;
+        return Ok(());
+    }
+    let profile = settings
+        .executor_live_profile()
+        .ok_or("Choose a CLI with a verified Executor startup reader.")?;
+    if !matches!(profile.cli.as_str(), "claude" | "traex") || !staged_profile(&profile.cli) {
+        return Err(format!(
+            "This node cannot verify {} model and account settings before its first task. Update the node or choose an available CLI.",
+            profile.cli
+        ));
+    }
+    match profile.cli.as_str() {
+        "traex" => {
+            require_launch_login("traex", "TraeX")?;
+            routing::validate_provider_model(&profile, &routing::traex_models()?)?;
+        }
+        "claude" => {
+            require_launch_login("claude", "Claude Code")?;
+            routing::validate_provider_model(&profile, &routing::claude_models()?)?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn require_launch_login(program: &str, label: &str) -> Result<(), String> {
+    let mut command = crate::command::new(program);
+    let authenticated = if program == "claude" {
+        command.args(["auth", "status"]);
+        crate::manager_session::command_output(&mut command, Duration::from_secs(5))
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+            .is_some_and(|status| {
+                status["apiProvider"] == "firstParty" && status["loggedIn"] == true
+            })
+    } else {
+        launch_login_status(command)
+    };
+    if authenticated {
+        Ok(())
+    } else {
+        Err(format!(
+            "This node could not verify the {label} account. Sign in on this node or choose an available CLI."
+        ))
+    }
+}
+
+fn launch_login_status(mut command: std::process::Command) -> bool {
+    command.args(["login", "status"]);
+    crate::manager_session::command_output_with_stderr(&mut command, Duration::from_secs(4))
+        .ok()
+        .filter(|output| output.status.success())
+        .is_some_and(|output| {
+            [&output.stdout, &output.stderr].iter().any(|stream| {
+                String::from_utf8_lossy(stream).lines().any(|line| {
+                    let line = line.trim().to_ascii_lowercase();
+                    line == "logged in"
+                        || line.starts_with("logged in using ")
+                        || line.starts_with("logged in as ")
+                })
+            })
+        })
 }
 
 fn start_member(
@@ -3409,21 +3621,26 @@ fn start_member(
         .or_else(|| profile.executor_live_profile());
     // Preserve the old launch path for missing readers and unknown provider
     // versions; its receipt records that first-turn settings were not checked.
-    let staged = expected.as_ref().is_some_and(|profile| {
-        profile.cli == "codex"
-            || ((profile.cli == "claude" || supported_staged_cli(&profile.cli))
-                && match profile.cli.as_str() {
-                    "antigravity" => live_helper_supports("acpDelivery"),
-                    "traex" => live_helper_supports("traexFirstScreen"),
-                    _ => true,
-                }
-                && live_readback_helper().is_some()
-                && LaunchSettings::executor_live_runtime_available())
-    });
+    let staged = expected
+        .as_ref()
+        .is_some_and(|profile| staged_profile(&profile.cli));
+    let metadata = profile.executor_selection();
+    let strict = metadata.is_some_and(|selection| selection.strict);
+    if strict && !staged {
+        return Err("This node cannot verify the selected Executor before its first task. Choose an available CLI.".into());
+    }
+    let source = metadata
+        .map(|selection| selection.source)
+        .unwrap_or_default();
+    let defaults_revision = metadata.map(|selection| selection.revision);
+    let scene = metadata.and_then(|selection| selection.scene.as_deref());
     let (tier, reason) = profile.dispatch_context();
-    let recommended = crate::kanban::routing::Policy::load(paths)?
-        .profile(tier)
-        .clone();
+    let recommended = match metadata {
+        Some(metadata) => metadata.recommended.clone(),
+        None => crate::kanban::routing::Policy::load(paths)?
+            .profile(tier)
+            .clone(),
+    };
     let models = expected
         .as_ref()
         .filter(|profile| profile.cli == "codex")
@@ -3520,6 +3737,10 @@ fn start_member(
             reason: reason.to_owned(),
             recommended: recommended.clone(),
             selected: expected.clone(),
+            source,
+            defaults_revision,
+            strict,
+            scene: scene.map(str::to_owned),
             permission: profile.executor_live_permission().map(str::to_owned),
             phase: if staged { "waiting" } else { "delivering" }.into(),
         };
@@ -3643,9 +3864,17 @@ fn start_member(
         )?
         .parse::<u32>()
         .map_err(|_| "Could not identify the Executor process")?;
-        let actual = live_readback(paths, &pane, directory, pid, &expected.cli, tmux_command);
+        let actual = live_readback(
+            paths,
+            &pane,
+            directory,
+            pid,
+            &expected.cli,
+            tmux_command,
+            false,
+        );
         let receipt = json!({"tier": tier, "reason": reason, "recommended": recommended,
-            "selected": expected, "selectedPermission": profile.executor_live_permission(),
+            "source": source, "defaultsRevision": defaults_revision, "scene": scene, "selected": expected, "selectedPermission": profile.executor_live_permission(),
             "actual": actual, "overrideReason": (expected != &recommended).then_some("Explicit launch configuration"),
             "verification": "CLI launch arguments supplied; first-turn settings not verified"});
         crate::state_file::update::<Value, _>(
@@ -3724,6 +3953,16 @@ fn verify_and_deliver_launch(
     {
         return Err("The Executor settings reader or Node.js is unavailable. Install the Workbench Web components and Node.js, then retry.".into());
     }
+    let matches = |status: &Value| {
+        live_readback_matches(status, expected, pending.permission.as_deref())
+            && (!pending.strict
+                || (status["authenticated"] == true
+                    && status["model"]
+                        .as_str()
+                        .is_some_and(|model| !model.is_empty())
+                    && (expected.effort.is_empty() || status["effort"].is_string())
+                    && (pending.permission.is_none() || status["permission"].is_string())))
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
     let actual = loop {
         if expected.cli != "codex" {
@@ -3734,6 +3973,7 @@ fn verify_and_deliver_launch(
                 live_pid,
                 &expected.cli,
                 tmux_command,
+                pending.strict,
             ) {
                 if actual.get("authenticated").and_then(Value::as_bool) == Some(false) {
                     return Err(
@@ -3741,11 +3981,11 @@ fn verify_and_deliver_launch(
                             .into(),
                     );
                 }
-                if live_readback_matches(&actual, expected, pending.permission.as_deref()) {
+                if matches(&actual) {
                     break actual;
                 }
                 if actual.get("inputReady").and_then(Value::as_bool) == Some(true) {
-                    return Err("The Executor reports a model or setting that differs from the selected configuration. Check the retained terminal and choose the intended configuration before retrying.".into());
+                    return Err("The Executor did not confirm the selected model, account or settings. Inspect its terminal or choose a verified configuration.".into());
                 }
             }
             if Instant::now() >= deadline {
@@ -3824,8 +4064,9 @@ fn verify_and_deliver_launch(
         "partial status before first instruction; unknown fields are not verified"
     };
     let selection = json!({"tier": tier, "reason": reason, "recommended": recommended,
+        "source": pending.source, "defaultsRevision": pending.defaults_revision, "scene": pending.scene,
         "selected": expected, "selectedPermission": pending.permission, "actual": actual,
-        "overrideReason": (expected != recommended).then_some("Explicit launch configuration"),
+        "overrideReason": (pending.source == crate::kanban::routing::Source::Explicit).then_some("Explicit launch configuration"),
         "verification": verification});
     let position = tmux(
         tmux_command,
@@ -3868,11 +4109,9 @@ fn verify_and_deliver_launch(
                 live_pid,
                 &expected.cli,
                 tmux_command,
+                pending.strict,
             )
-            .is_some_and(|status| {
-                status == actual
-                    && live_readback_matches(&status, expected, pending.permission.as_deref())
-            })
+            .is_some_and(|status| status == actual && matches(&status))
     };
     if !ready {
         return Err(
@@ -4599,6 +4838,113 @@ fn dispatch_idle(agent: &crate::model::AgentSnapshot) -> bool {
         )
 }
 
+pub(crate) fn executor_member_role(
+    server: &ServerIdentity,
+    pane: &str,
+) -> Result<executor_defaults::MemberRole, String> {
+    let target = crate::task_placement::target(server, pane)?;
+    let role = panes(&Tmux::new(server.clone()), &target.session_id)?
+        .into_iter()
+        .find(|role| !role.dead && role.pane == target.pane_id && role.window == target.window_id)
+        .ok_or("The Executor changed while verifying its role.")?;
+    Ok(if role.role() == Role::SubdirectionOwner {
+        executor_defaults::MemberRole::Subdirection
+    } else {
+        executor_defaults::MemberRole::Executor
+    })
+}
+
+pub(crate) fn verified_dispatch_agent(
+    paths: &Paths,
+    server: &ServerIdentity,
+    pane: &str,
+    thread: Uuid,
+) -> Result<crate::model::AgentSnapshot, String> {
+    let current = snapshot(paths, server)?;
+    let session = Session::by_thread(paths, &current, thread)
+        .filter(|session| session.agent.target.pane_id == pane)
+        .ok_or("The Executor changed while verifying its CLI.")?;
+    session.require_delivery()?;
+    Ok(session.agent.clone())
+}
+
+pub(crate) fn dispatch_agent_login(agent: &crate::model::AgentSnapshot) -> bool {
+    let Some(fingerprint) = agent.process.clone() else {
+        return false;
+    };
+    let environment = process::agent_environment(
+        &AgentProcess {
+            kind: agent.kind,
+            fingerprint,
+            resume_session_id: None,
+        },
+        QUEUE_ENVIRONMENT,
+    );
+    environment.is_some_and(|env| launch_login_status(queue_command("codex", &env)))
+}
+
+pub(crate) fn provider_dispatch_profile(
+    paths: &Paths,
+    server: &ServerIdentity,
+    agent: &crate::model::AgentSnapshot,
+) -> (&'static str, Option<crate::kanban::routing::Profile>, bool) {
+    let cli = match agent.kind {
+        AgentKind::Trae => "traex",
+        AgentKind::Claude => "claude",
+        AgentKind::Opencode => "opencode",
+        AgentKind::Antigravity => "antigravity",
+        AgentKind::Dsh => "dsh",
+        AgentKind::Pi => "pi",
+        _ => "unsupported",
+    };
+    let ready = dispatch_idle(agent);
+    let actual = (|| {
+        if !ready || !matches!(cli, "traex" | "claude") || !staged_profile(cli) {
+            return None;
+        }
+        let pid = agent.process.as_ref()?.pid;
+        let pane = &agent.target.pane_id;
+        let tmux_command = Tmux::new(server.clone());
+        let cwd = tmux(
+            &tmux_command,
+            &["display-message", "-p", "-t", pane, "#{pane_current_path}"],
+        )
+        .ok()?;
+        let status = live_readback(paths, pane, &cwd, pid, cli, &tmux_command, true)?;
+        if status["inputReady"] != true || status["authenticated"] != true {
+            return None;
+        }
+        let model = status["model"].as_str().filter(|model| !model.is_empty())?;
+        Some(crate::kanban::routing::Profile {
+            cli: cli.into(),
+            model: model.into(),
+            effort: status["effort"].as_str().unwrap_or_default().into(),
+            speed: String::new(),
+        })
+    })();
+    (cli, actual, ready)
+}
+
+pub(crate) fn matches_dispatch_profile(
+    actual: &crate::kanban::routing::Profile,
+    selected: &crate::kanban::routing::Profile,
+) -> bool {
+    if actual.cli != selected.cli || actual.model.is_empty() {
+        return false;
+    }
+    if actual.cli == "codex" {
+        return actual == selected;
+    }
+    selected.speed.is_empty()
+        && live_readback_matches(
+            &json!({
+                "model": actual.model, "effort": actual.effort, "inputReady": true, "authenticated": true,
+            }),
+            selected,
+            None,
+        )
+}
+
 pub(crate) fn dispatch_executor_screen(
     paths: &Paths,
     server: &ServerIdentity,
@@ -5030,7 +5376,10 @@ const QUEUE_ENVIRONMENT: &[&str] = &[
     "TRAECLI_HOME",
 ];
 
-fn queue_command(program: &str, environment: &[(String, String)]) -> std::process::Command {
+pub(crate) fn queue_command(
+    program: &str,
+    environment: &[(String, String)],
+) -> std::process::Command {
     let mut command = crate::command::new(program);
     for &key in QUEUE_ENVIRONMENT {
         command.env_remove(key);

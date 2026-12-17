@@ -221,6 +221,7 @@ test('gateway and connector bind paired identity, discover targets and deliver o
         case 'directions': return { directions: [{ direction: 'remote-id', name: 'Peer', node: 'spoofed' }] };
         case 'executors': return { executors: [{ direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', pane: '%3' }] };
         case 'owner': return { direction: input.direction, name: 'Peer', node: 'spoofed' };
+        case 'dispatch-owner': return { thread: 'owner-thread', executorDefaults: { revision: 0, defaults: null } };
         case 'executor': return { direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', node: 'spoofed' };
         case 'queue':
           if (queueFailures-- > 0) throw new Failure(409, 'Target is temporarily unavailable.');
@@ -233,7 +234,7 @@ test('gateway and connector bind paired identity, discover targets and deliver o
     local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin: 'http://localhost',
   });
   config.gateway = 'http://127.0.0.1:' + server.address.port;
-  const actor = { role: 'owner', title: 'Fixture owner', direction: 'remote-id', node: 'spoofed' };
+  const actor = { role: 'owner', title: 'Fixture owner', thread: 'owner-thread', direction: 'remote-id', node: 'spoofed' };
   const run = (socket, command, fields = {}) => socketRequest(socket, JSON.stringify({ mode: 'run', actor, command, ...fields }) + '\n');
   const post = (input, extraHeaders = {}) => fetch(config.gateway + '/node/tasks', {
     method: 'POST',
@@ -288,7 +289,7 @@ test('gateway and connector bind paired identity, discover targets and deliver o
     assert.deepEqual(calls.at(-1).owner, { direction: 'remote-id', name: 'Peer', node: 'other' });
     assert.equal(calls.at(-1).executor, undefined);
     assert.deepEqual(await run(connectorPath, { ...own, executor: '%3' }), { result: { accepted: true } });
-    assert.deepEqual(remoteCalls.at(-1), { mode: 'executor', pane: '%3', direction: 'remote-id' });
+    assert.deepEqual(remoteCalls.findLast(({ mode }) => mode === 'executor'), { mode: 'executor', pane: '%3', direction: 'remote-id' });
     assert.deepEqual(calls.at(-1).executor, { direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', node: 'other' });
 
     const sameNode = await run(connectorPath, { command: 'delegate', pane: '%3', direction: 'ignored' });
@@ -331,8 +332,11 @@ test('hosted subdirections validate the exact Owner and are included in its clos
   const boot = (name) => ({ socket: join(path, name + '.sock'), marker: join(path, name + '.json') });
   let capable = false;
   const local = {
-    cleanup() {}, close() {}, kanbanBridgeInfo: () => boot('gateway'), kanbanCall: () => ({ deliveries: [] }),
-    request(method) {
+    cleanup() {}, close() {}, kanbanBridgeInfo: () => boot('gateway'), kanbanCall: (args) => args.mode === 'dispatch-owner'
+      ? { thread: randomUUID(), executorDefaults: { revision: 0, defaults: null } }
+      : { deliveries: [] },
+    request(method, args) {
+      if (method === 'kanban-call') return this.kanbanCall(args);
       assert.equal(method, 'catalog');
       return { snapshotAvailable: true, agents: [owner] };
     },
@@ -342,7 +346,7 @@ test('hosted subdirections validate the exact Owner and are included in its clos
     request(method, args) {
       if (method === 'catalog') return { hostedSubdirectionCreation: capable, snapshotAvailable: true,
         agents: launches.length ? [executor] : [] };
-      if (method === 'launch-options') return { executorLaunchProfile: true, providers: [{ id: 'codex', managed: true }] };
+      if (method === 'launch-options') return { executorLaunchProfile: true, directionExecutorDefaults: true, providers: [{ id: 'codex', managed: true }] };
       assert.equal(method, 'add-subdirection');
       launches.push(args);
       return { pane: hostedPane, paneId: hostedPane.pane };
@@ -371,10 +375,17 @@ test('hosted subdirections validate the exact Owner and are included in its clos
     assert.equal((await post('/api/subdirections', payload, peerOnly)).status, 403);
     assert.equal((await post('/api/subdirections', { ...payload, owner: { ...payload.owner, pane: '5.6.7.8' } })).status, 409);
     assert.deepEqual(launches, []);
+    const settingsPath = '/api/direction-executor-defaults?node=local&direction=' + direction;
+    assert.equal((await fetch(origin + settingsPath, { headers: { cookie: peerOnly } })).status, 403);
+    assert.equal((await post('/api/direction-executor-defaults', { node: 'local', direction,
+      revision: 0, defaults: null }, peerOnly)).status, 403);
+    assert.deepEqual(await (await fetch(origin + settingsPath, { headers: { cookie: user } })).json(),
+      { revision: 0, defaults: null });
     const created = await post('/api/subdirections', payload);
-    assert.equal(created.status, 201);
-    assert.deepEqual((await created.json()).pane, hostedPane);
-    assert.deepEqual(launches, [{ direction, name: 'Hosted', requestId: payload.requestId, hostOwner: 'local' }]);
+    const response = await created.json();
+    assert.equal(created.status, 201, JSON.stringify(response));
+    assert.deepEqual(response.pane, hostedPane);
+    assert.deepEqual(launches, [{ direction, name: 'Hosted', requestId: payload.requestId, hostOwner: 'local', executorDefaults: { revision: 0, defaults: null } }]);
     const preview = await post('/api/close', { node: 'local', scope: 'agent', agent: owner.id,
       pane: ownerPane.key, previewDirection: true });
     assert.equal(preview.status, 200);
@@ -876,6 +887,7 @@ test('graded routing checks the task ACL and obtains settings from the target co
       assert.equal(method, 'kanban-call');
       requirePeerTaskCall(input, node);
       calls.push([node, input]);
+      if (input.mode === 'dispatch-owner') return { thread, executorDefaults: { revision: 0, defaults: null } };
       if (old) throw new Failure(400, 'Unsupported peer task operation.');
       return observation;
     },
@@ -897,7 +909,7 @@ test('graded routing checks the task ACL and obtains settings from the target co
   assert.deepEqual(result.dispatch, observation);
   assert.equal(result.actor.node, 'source');
   assert.deepEqual(calls.splice(0).map(([node, call]) => [node, call.mode]), [
-    ['local', 'dispatch-authorize'], ['next', 'dispatch-target'], ['local', 'run'],
+    ['local', 'dispatch-authorize'], ['source', 'dispatch-owner'], ['next', 'dispatch-target'], ['local', 'run'],
   ]);
   recorded = true;
   const retry = await gateway.run(input, 'source');

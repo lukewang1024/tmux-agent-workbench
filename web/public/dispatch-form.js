@@ -2,6 +2,7 @@ import { button, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export const dispatchTiers = ['luna', 'terra', 'sol'];
 export const dispatchTierLabel = (tier) => tier && tier[0].toUpperCase() + tier.slice(1);
+export const dispatchSourceLabel = (t, source = 'global') => t('dispatchSource-' + source);
 export const dispatchProfileLabel = (profile) => profile
   ? [profile.cli, profile.model, profile.effort, profile.speed].filter(Boolean).join(' · ') : '';
 
@@ -10,6 +11,10 @@ export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
   const machine = make('select');
   const executor = make('select');
   const tier = make('select');
+  const scene = make('input');
+  scene.pattern = '[a-z0-9][a-z0-9_\\-]{0,39}';
+  scene.maxLength = 40;
+  scene.placeholder = t('executorDefaultsNoScene');
   const reason = make('textarea');
   const criteria = make('p', 'sheet-note');
   const override = make('input');
@@ -33,6 +38,8 @@ export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
   const node = task.executor?.node ?? task.owner.node ?? 'local';
   let candidates = [];
   let models = [];
+  let provider;
+  let liveProfile;
   let generation = 0;
   let preview;
   let waiting = false;
@@ -59,17 +66,19 @@ export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
 
   function refresh() {
     const selected = activeExecutor();
-    const canOverride = models.length > 0;
-    machine.disabled = tier.disabled = reason.disabled = waiting;
+    const isCodex = provider === 'codex';
+    const canOverride = isCodex ? models.length > 0 : Boolean(liveProfile);
+    machine.disabled = tier.disabled = reason.disabled = scene.disabled = waiting;
     executor.disabled = waiting || !candidates.length;
     override.disabled = waiting || !canOverride;
     overrideFields.hidden = !override.checked;
     for (const field of [model, effort, speed, overrideReason]) {
-      field.disabled = waiting || !override.checked;
+      field.disabled = waiting || !override.checked || (!isCodex && field !== overrideReason);
     }
     criteria.textContent = t('dispatchCriteria-' + tier.value);
     check.disabled = waiting || !selected || !reason.value.trim()
-      || (override.checked && (!model.value || !effort.value || !overrideReason.value.trim()));
+      || !scene.validity.valid || (override.checked && (!canOverride || (isCodex && (!model.value || !effort.value))
+        || !overrideReason.value.trim()));
     apply.disabled = check.disabled || !preview?.ready;
   }
 
@@ -90,6 +99,7 @@ export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
     const current = ++generation;
     candidates = [];
     models = [];
+    provider = liveProfile = undefined;
     override.checked = false;
     options(executor, []);
     invalidate();
@@ -122,17 +132,30 @@ export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
       const result = await request('POST', {
         node: machine.value, pane: target.pane, expectedThread: target.thread, revision: task.revision,
         tier: tier.value, reason: reason.value.trim(), action, preview: isPreview, requestId,
-        ...(override.checked && { cli: 'codex', model: model.value, effort: effort.value, speed: speed.value,
-          overrideReason: overrideReason.value.trim() }),
+        ...(scene.value && { scene: scene.value }),
+        ...(!isPreview && preview.plan.defaultsRevision !== undefined
+          && { expectedDefaultsRevision: preview.plan.defaultsRevision }),
+        ...(!isPreview && preview.selectionKey && { expectedSelection: preview.selectionKey }),
+        ...(override.checked && {
+          ...(provider === 'codex' ? { cli: provider, model: model.value, effort: effort.value, speed: speed.value } : liveProfile),
+          overrideReason: overrideReason.value.trim(),
+        }),
       });
       if (!isPreview) return saved(result);
       preview = result;
       models = result.models;
-      options(model, models.map(({ id, label }) => ({ value: id, name: label })), model.value || result.actual?.model);
-      loadEfforts();
-      if (!override.checked && result.actual?.effort) effort.value = result.actual.effort;
+      provider = result.provider || result.actual?.cli || 'codex';
+      liveProfile = result.actual;
+      options(model, (provider !== 'codex' && liveProfile
+        ? [{ id: liveProfile.model, label: liveProfile.model }] : models)
+        .map(({ id, label }) => ({ value: id, name: label })), model.value || liveProfile?.model);
+      if (provider === 'codex') {
+        loadEfforts();
+        if (!override.checked && liveProfile?.effort) effort.value = liveProfile.effort;
+      } else options(effort, liveProfile?.effort ? [{ value: liveProfile.effort, name: liveProfile.effort }] : []);
       description.replaceChildren(
         make('p', 'sheet-note', t('dispatchRecommendation', { profile: dispatchProfileLabel(result.plan.recommended) })),
+        make('p', 'sheet-note', t('dispatchSource', { source: dispatchSourceLabel(t, result.plan.source) })),
         make('p', 'sheet-note', t('dispatchObserved', { profile: dispatchProfileLabel(result.actual) || t('dispatchUnknown') })),
         make('p', 'sheet-note', t((result.queuesAssignment ?? action !== 'resume')
           ? 'dispatchSendsAssignment' : 'dispatchKeepsDelivery')),
@@ -153,12 +176,18 @@ export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
   overrideFields.append(label('model', model), label('launchReasoning', effort),
     label('chatSpeed', speed), label('dispatchOverrideReason', overrideReason));
   form.append(label('subdirectionExecutionMachine', machine), label('dispatchExecutor', executor),
-    label('dispatchTier', tier), criteria, label('dispatchReason', reason), overrideToggle,
+    label('dispatchTier', tier), criteria, label('executorScene', scene), label('dispatchReason', reason), overrideToggle,
     overrideFields, description, status, sheetActions(button(t('cancel'), 'plain', cancel), check, apply));
   machine.addEventListener('change', loadExecutors);
   model.addEventListener('change', loadEfforts);
-  for (const field of [executor, tier, override, model, effort, speed]) field.addEventListener('change', invalidate);
-  for (const field of [reason, overrideReason]) field.addEventListener('input', invalidate);
+  executor.addEventListener('change', () => {
+    models = [];
+    provider = liveProfile = undefined;
+    override.checked = false;
+    invalidate();
+  });
+  for (const field of [tier, override, model, effort, speed]) field.addEventListener('change', invalidate);
+  for (const field of [scene, reason, overrideReason]) field.addEventListener('input', invalidate);
   form.addEventListener('submit', (event) => { event.preventDefault(); send(false); });
   void loadExecutors();
   return form;

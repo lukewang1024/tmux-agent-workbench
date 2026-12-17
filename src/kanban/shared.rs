@@ -98,6 +98,23 @@ pub(super) struct Inputs {
     pub previous_executor_checked: bool,
     pub dispatch: Option<routing::Target>,
     pub continuation: Option<continuation::Observation>,
+    pub executor_defaults: Option<direction::executor_defaults::Settings>,
+}
+
+pub(super) fn executor_defaults(
+    paths: &Paths,
+    actor: &Actor,
+    remote: Option<&direction::executor_defaults::Settings>,
+) -> Result<direction::executor_defaults::Settings, String> {
+    let direction = actor
+        .direction
+        .ok_or("This operation needs a verified direction Owner.")?;
+    if actor.node.is_none() {
+        return direction::executor_defaults::Settings::load(paths, direction);
+    }
+    let settings = remote.ok_or("The paired Owner node did not verify the direction's Executor defaults. Update Workbench on both nodes and retry.")?;
+    settings.validate()?;
+    Ok(settings.clone())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,24 +132,33 @@ pub(super) enum Request {
         dispatch: Option<routing::Target>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuation: Option<continuation::Observation>,
+        #[serde(default)]
+        executor_defaults: Option<direction::executor_defaults::Settings>,
     },
     ContinueAuthorize {
         actor: Actor,
         task: u64,
         revision: u64,
         choice: continuation::Choice,
+        #[serde(default)]
+        executor_defaults: Option<direction::executor_defaults::Settings>,
     },
+    ExecutorProfileCapabilities,
     ContinueTarget {
         executor: Executor,
         direction: Uuid,
         #[serde(rename = "hostOwner", default)]
         host_owner: Option<String>,
         launch: bool,
+        #[serde(default)]
+        profile: Option<direction::ProfileCheck>,
     },
     ContinueFallback {
         direction: Uuid,
         pane: String,
         thread: Uuid,
+        #[serde(default)]
+        verify_profile: bool,
     },
     Confirm {
         actor: Actor,
@@ -150,6 +176,8 @@ pub(super) enum Request {
     DispatchTarget {
         pane: String,
         direction: Option<Uuid>,
+        #[serde(default)]
+        resolution: Option<routing::ResolutionRequest>,
     },
     DispatchAuthorize {
         actor: Actor,
@@ -235,6 +263,7 @@ impl Request {
             previous_executor_checked: false,
             dispatch: None,
             continuation: None,
+            executor_defaults: None,
         }
     }
 
@@ -1014,6 +1043,7 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             previous_executor_checked,
             dispatch,
             continuation,
+            executor_defaults,
         } => {
             validate_actor(&actor)?;
             if matches!(&command, Command::List { limit, .. } if !(1..=200).contains(limit)) {
@@ -1031,6 +1061,7 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                     previous_executor_checked,
                     dispatch,
                     continuation,
+                    executor_defaults,
                 },
             )
         }
@@ -1039,6 +1070,7 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             task,
             revision,
             choice,
+            executor_defaults,
         } => {
             validate_actor(&actor)?;
             continuation::authorize_bridge(
@@ -1048,13 +1080,16 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                 task,
                 revision,
                 choice,
+                executor_defaults.as_ref(),
             )
         }
+        Request::ExecutorProfileCapabilities => Ok(json!({"directionExecutorDefaults": true})),
         Request::ContinueTarget {
             executor,
             direction,
             host_owner,
             launch,
+            profile,
         } => Ok(json!(direction::continue_executor(
             paths,
             tmux()?,
@@ -1062,18 +1097,27 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             direction,
             host_owner.as_deref(),
             launch,
+            profile.as_ref(),
         )?)),
         Request::ContinueFallback {
             direction,
             pane,
             thread,
-        } => Ok(json!(direction::verify_continuation_fallback(
-            paths,
-            tmux()?,
-            direction,
-            &pane,
-            thread
-        )?)),
+            verify_profile,
+        } => {
+            let executor =
+                direction::verify_continuation_fallback(paths, tmux()?, direction, &pane, thread)?;
+            let mut value = json!(executor);
+            if verify_profile {
+                value["actual"] = json!(direction::continuation_live_profile(
+                    paths,
+                    tmux()?,
+                    &pane,
+                    thread
+                )?);
+            }
+            Ok(value)
+        }
         Request::Confirm { actor, task } => {
             validate_actor(&actor)?;
             authorize_confirmation(paths, task, &actor)?;
@@ -1096,12 +1140,22 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             direction,
             &pane
         )?)),
-        Request::DispatchTarget { pane, direction } => Ok(json!(routing::Target::inspect(
-            paths,
-            tmux()?,
+        Request::DispatchTarget {
+            pane,
             direction,
-            &pane
-        )?)),
+            resolution,
+        } => {
+            let mut target = routing::Target::inspect(paths, tmux()?, direction, &pane)?;
+            if let Some(request) = resolution {
+                target.resolved = Some(request.choice.plan(
+                    &routing::Policy::load(paths)?,
+                    &request.settings,
+                    request.direction,
+                    target.role,
+                )?);
+            }
+            Ok(json!(target))
+        }
         Request::DispatchAuthorize {
             actor,
             task,
@@ -1122,10 +1176,27 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                         .is_some_and(|receipt| receipt.request_id == id)
                 })
             });
-            Ok(json!({ "executor": card.executor, "recorded": recorded }))
+            let defaults = if card
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.node.is_none())
+                && !recorded
+            {
+                Some(direction::executor_defaults::Settings::load(
+                    paths,
+                    card.owner.as_ref().expect("verified Owner").direction,
+                )?)
+            } else {
+                None
+            };
+            Ok(
+                json!({ "executor": card.executor, "recorded": recorded, "executorDefaults": defaults }),
+            )
         }
         Request::DispatchOwner { direction } => {
-            Ok(json!({ "thread": direction::kanban_owner_thread(paths, tmux()?, direction)? }))
+            let thread = direction::kanban_owner_thread(paths, tmux()?, direction)?;
+            Ok(json!({ "thread": thread,
+                "executorDefaults": direction::executor_defaults::Settings::load(paths, direction)? }))
         }
         Request::Confirmations { task } => {
             let items = crate::confirmations::Board::new(paths, tmux()?)
@@ -1686,7 +1757,9 @@ mod tests {
         let call = |value: Value| run_bridge(&paths, &value.to_string()).unwrap();
         let pending = || call(json!({"mode":"pending"}))["deliveries"].clone();
         let run = |actor: &Value, command: Value| {
-            call(json!({"mode":"run","actor":actor,"command":command}))
+            call(
+                json!({"mode":"run","actor":actor,"command":command,"executor_defaults":{"revision":0,"defaults":null}}),
+            )
         };
 
         call(
@@ -1694,7 +1767,7 @@ mod tests {
         );
         call(json!({"mode":"ack","task":id,"key":pending()[0]["key"]}));
         call(
-            json!({"mode":"run","actor":owner,"command":{"command":"delegate","id":id,"revision":2,"pane":"%5","node":"worker-host"},"executor":{"node":"worker-host","direction":worker_direction,"thread":worker_thread,"title":"Worker"}}),
+            json!({"mode":"run","actor":owner,"command":{"command":"delegate","id":id,"revision":2,"pane":"%5","node":"worker-host"},"executor_defaults":{"revision":0,"defaults":null},"executor":{"node":"worker-host","direction":worker_direction,"thread":worker_thread,"title":"Worker"}}),
         );
         call(json!({"mode":"ack","task":id,"key":pending()[0]["key"]}));
         run(
@@ -1802,6 +1875,7 @@ mod tests {
         let task = command(json!({
             "mode":"run", "actor":owner,
             "command":{"command":"delegate","id":id,"revision":2,"pane":"%5","node":"executor-host"},
+            "executor_defaults":{"revision":0,"defaults":null},
             "executor":{"node":"executor-host","direction":executor_dir,"thread":thread,"title":"Executor"}
         })).unwrap();
         assert_eq!(task["revision"], 3);
@@ -1968,6 +2042,7 @@ mod tests {
         let direct = json!({
             "mode":"run", "actor":owner,
             "command":{"command":"create","title":"Owner intake","description":"Check the result","source":"own:1","executor":"%5"},
+            "executor_defaults":{"revision":0,"defaults":null},
             "owner":{"node":"owner-host","direction":owner_dir,"name":"Remote direction"},
             "executor":{"node":"owner-host","direction":owner_dir,"thread":thread,"title":"Executor"}
         });

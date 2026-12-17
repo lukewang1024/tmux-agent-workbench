@@ -1,9 +1,14 @@
-import { claudeAuthentication, localDeliver, localReadback, terminalReadback } from './executor-readback.mjs';
+import { claudeAuthentication, localDeliver, localReadback, terminalReadback, traexAuthentication } from './executor-readback.mjs';
 import { readFile } from 'node:fs/promises';
 
 try {
   if (process.argv[2] === '--capabilities') {
     process.stdout.write(JSON.stringify({ acpDelivery: 1, traexFirstScreen: 1 }));
+    process.exit(0);
+  }
+  if (process.argv[2] === '--claude-models') {
+    const { readClaudeConversationModels } = await import('./launch-adapters.mjs');
+    process.stdout.write(JSON.stringify(await readClaudeConversationModels(process.env)));
     process.exit(0);
   }
   const request = JSON.parse(await readFile(process.argv[2], 'utf8'));
@@ -15,6 +20,9 @@ try {
   if (!result) throw new Error('Unsupported provider');
   if (request.kind === 'claude' && result.authenticated !== false) {
     result.authenticated = await claudeAuthentication(request.pid, request.cwd);
+  }
+  if (request.kind === 'traex' && result.inputReady && request.checkAccount === true) {
+    result.authenticated = await traexAuthentication(request.pid, request.cwd);
   }
   process.stdout.write(JSON.stringify(result));
 } catch {

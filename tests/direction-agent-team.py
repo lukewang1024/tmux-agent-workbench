@@ -896,6 +896,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             hosted_direction = str(uuid.uuid4())
             hosted = success(result(run([core, 'direction', 'add-hosted-subdirection',
                                          '--owner-node', 'owner-node', '--direction', hosted_direction,
+                                         '--executor-defaults={"revision":0,"defaults":null}',
                                          '--name', 'Past paired Executor', '--request-id', str(uuid.uuid4()),
                                          '--profile={"tool":"codex","model":"gpt-6.1-terra",'
                                          '"effort":"high","no_fast":true}'])))['pane']

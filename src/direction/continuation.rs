@@ -2,7 +2,10 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::kanban::Executor;
+use crate::kanban::{
+    Executor,
+    routing::{self, Profile},
+};
 use crate::tmux::TmuxSource;
 
 pub(crate) const RESUME_OPTION: &str = "@workbench_continuation_thread";
@@ -16,12 +19,19 @@ fn unix_seconds() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ProfileCheck {
+    pub expected: Option<Profile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub(crate) enum ContinuationTarget {
     Ready {
         executor: Executor,
         pane: String,
         resumed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actual: Option<Profile>,
     },
     Restorable {
         provider: AgentKind,
@@ -391,13 +401,18 @@ fn launch_saved(
     executor: &Executor,
     direction: Uuid,
     saved: &SavedExecutor,
+    selected: Option<&Profile>,
 ) -> Result<ContinuationTarget, String> {
     let cwd = saved
         .cwd
         .to_str()
         .ok_or("Invalid Executor working directory.")?;
     let title = member_title(&executor.title).unwrap_or("Executor");
-    let argv = command(paths, saved)?;
+    let argv = if let Some(selected) = selected {
+        LaunchSettings::for_recovery(selected, &saved.native_id)?
+    } else {
+        command(paths, saved)?
+    };
     // Use the original local profile directories. A profile selected by the
     // calling Owner or inherited from another tmux Session must not win.
     let mut environment = vec!["env".to_owned()];
@@ -551,6 +566,7 @@ pub(crate) fn continue_executor(
     direction: Uuid,
     hosting_for: Option<&str>,
     launch: bool,
+    profile: Option<&ProfileCheck>,
 ) -> Result<ContinuationTarget, String> {
     let _guard = if launch {
         Some(lock(paths, server)?)
@@ -645,10 +661,25 @@ pub(crate) fn continue_executor(
                 ));
             }
         };
+        let actual = if let Some(profile) = profile {
+            let actual = match continuation_live_profile(paths, server, pane, checked.thread) {
+                Ok(actual) => actual,
+                Err(reason) => return Ok(waiting(reason)),
+            };
+            if resumed && profile.expected.as_ref() != Some(&actual) {
+                return Ok(waiting(
+                    "The recovered Executor's live profile differs from the saved profile. Inspect the original terminal or choose a verified replacement.",
+                ));
+            }
+            Some(actual)
+        } else {
+            None
+        };
         return Ok(ContinuationTarget::Ready {
             executor: checked,
             pane: pane.clone(),
             resumed,
+            actual,
         });
     }
     if let Some(member) = recovery {
@@ -713,18 +744,77 @@ pub(crate) fn continue_executor(
     if let Some(blocker) = credentials(program, &saved) {
         return Ok(blocker);
     }
+    let selected = if let Some(profile) = profile {
+        let Some(expected) = profile.expected.as_ref() else {
+            return Ok(unavailable(
+                "This older assignment has no verified model for automatic recovery. Reopen the original session manually or explicitly choose a verified replacement.",
+            ));
+        };
+        if expected.cli != program || !matches!(program, "codex" | "traex") {
+            return Ok(unavailable(
+                "This provider's saved account and model cannot be verified for automatic recovery. Reopen the original session or explicitly choose a verified replacement.",
+            ));
+        }
+        let command = queue_command(program, &saved.environment);
+        if !launch_login_status(command) {
+            return Ok(unavailable(
+                "Could not verify the original CLI's account on this node. Sign in to its original profile or choose a verified replacement.",
+            ));
+        }
+        let catalog = if program == "codex" {
+            routing::codex_models_with(&saved.environment)
+        } else if staged_profile("traex") {
+            routing::traex_models_with(&saved.environment)
+        } else {
+            Err("This node does not support live TraeX recovery verification.".into())
+        };
+        if let Err(reason) = catalog
+            .and_then(|models| routing::validate_provider_model(expected, &models))
+            .and_then(|()| LaunchSettings::for_recovery(expected, &saved.native_id).map(|_| ()))
+        {
+            return Ok(unavailable(reason));
+        }
+        Some(expected)
+    } else {
+        None
+    };
     if !launch {
         return Ok(ContinuationTarget::Restorable {
             provider: saved.kind,
         });
     }
     if let Some(session) = session {
-        return launch_saved(paths, &tmux, &session, executor, direction, &saved);
+        return launch_saved(
+            paths, &tmux, &session, executor, direction, &saved, selected,
+        );
     }
     let (session, bootstrap) = reopen_host(&tmux, &direction_id, host)?;
-    let result = launch_saved(paths, &tmux, &session, executor, direction, &saved);
+    let result = launch_saved(
+        paths, &tmux, &session, executor, direction, &saved, selected,
+    );
     let _ = super::tmux(&tmux, &["kill-pane", "-t", &bootstrap]);
     result
+}
+
+pub(crate) fn continuation_live_profile(
+    paths: &Paths,
+    server: &ServerIdentity,
+    pane: &str,
+    thread: Uuid,
+) -> Result<Profile, String> {
+    let agent = verified_dispatch_agent(paths, server, pane, thread)?;
+    let missing = "The original Executor's model or account could not be verified. Open its terminal or choose a verified replacement.";
+    if agent.kind == AgentKind::Codex {
+        let (verified, ready, footer) = dispatch_executor_screen(paths, server, None, pane)?;
+        if verified.thread != thread || !ready || !dispatch_agent_login(&agent) {
+            return Err(missing.into());
+        }
+        return routing::parse_codex_footer(&footer, &routing::codex_models()?)
+            .ok_or_else(|| missing.into());
+    }
+    provider_dispatch_profile(paths, server, &agent)
+        .1
+        .ok_or_else(|| missing.into())
 }
 
 pub(crate) fn verify_continuation_fallback(

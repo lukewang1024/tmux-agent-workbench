@@ -476,3 +476,29 @@ from stored history and older connectors.
     sh tests/p0.sh
 
 The Web tests create and remove disposable tmux servers on isolated sockets.
+
+## Executor defaults by direction
+
+Open the direction Owner's menu in Agents and choose **Executor defaults**.
+Set a shared default or select **Executor** or **Add Executor** to configure
+the independent Executor and subdirection launch roles separately. Leave
+**Scene** blank to edit that role's default. Set a scene ID to edit the
+profile used when a launch or a graded dispatch names that scene. Choose
+**Inherit default** to remove the selected setting.
+
+Agent Team resolves a one-time profile first, then the matching role and scene,
+the direction's defaults, and the execution node's Agent Team global policy.
+With no scene, resolution starts at the direction's defaults. The Luna,
+Terra and Sol risk tiers remain independent of the CLI. A direction with
+Executor defaults uses graded routing to assign its cards. Preview the target
+and confirm with the returned Executor thread, settings revision and selection
+key. The record shows the profile source and the model observed on the target.
+
+A launch checks the execution node's CLI and catalog. It waits for the live
+profile and account whenever Agent Team selected a new managed profile. Missing
+credentials or an unverifiable profile leave the task undelivered and give the
+Owner a chance to choose another eligible profile or Executor. Continuation
+verifies the original session and uses its recorded profile when reopening it.
+Existing directions with no scene or custom configuration use the prior Workbench
+tier settings until an Agent Team global policy replaces them. Update the gateway,
+Owner and execution node for hosted defaults and verified scene dispatch.

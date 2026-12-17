@@ -35,6 +35,17 @@ test('TraeX first screen reads only the verified idle placeholder and footer', (
   assert.equal(terminalReadback('traex', { ...screen, text: screen.text.replace(banner, banner + '\nHooks need review'), cursor: 4 }).inputReady, false);
 });
 
+test('TraeX current footer verifies the model and effort without accepting a draft', () => {
+  const text = ['',
+    '  █ ─ ─ █  TRAE CLI (v0.223.0)', '', line,
+    '\x1b[1m❯\x1b[0m \x1b[2mExplain this codebase\x1b[0m',
+    line, '  DeepSeek-V4.1-Flash-1214 medium · Context 100% unused · /work', '  ? for shortcuts'].join('\n');
+  assert.deepEqual(terminalReadback('traex', { text, cursor: 4, x: 2 }), {
+    inputReady: true, model: 'DeepSeek-V4.1-Flash-1214', effort: 'medium', permission: 'default', authenticated: null,
+  });
+  assert.equal(terminalReadback('traex', { text: text.replace('Explain this codebase', 'My draft'), cursor: 4, x: 10 }).inputReady, false);
+});
+
 test('Claude authentication checks the launched process environment', { skip: process.platform !== 'linux' }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'wb-auth-'));
   const executable = join(directory, 'claude');

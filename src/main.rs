@@ -77,6 +77,9 @@ enum DirectionCommand {
         /// Explicit launch configuration, taking precedence over the recommended tier.
         #[arg(long)]
         profile: Option<String>,
+        /// Optional Agent Team scenario for this launch.
+        #[arg(long)]
+        scene: Option<String>,
     },
     /// Finish a launch after its startup prompt has been resolved.
     FinishLaunch {
@@ -90,6 +93,33 @@ enum DirectionCommand {
         #[arg(long)]
         token: uuid::Uuid,
     },
+    /// Manage the default Executor CLI for your direction.
+    ExecutorDefaults {
+        #[command(subcommand)]
+        command: tmux_agent_workbench::direction::executor_defaults::Command,
+    },
+    #[command(hide = true)]
+    WebExecutorDefaults {
+        #[arg(long)]
+        direction: uuid::Uuid,
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long)]
+        update: Option<String>,
+    },
+    #[command(hide = true)]
+    WebExecutorSelection {
+        #[arg(long)]
+        direction: uuid::Uuid,
+        #[arg(long, value_enum)]
+        role: tmux_agent_workbench::direction::executor_defaults::MemberRole,
+        #[arg(long, value_enum)]
+        tier: tmux_agent_workbench::kanban::DispatchTier,
+        #[arg(long)]
+        scene: Option<String>,
+        #[arg(long)]
+        defaults: String,
+    },
     /// Add an Executor from a Workbench product surface.
     AddExecutor {
         #[arg(long)]
@@ -102,6 +132,9 @@ enum DirectionCommand {
         profile: Option<String>,
         #[arg(long)]
         request_id: Option<uuid::Uuid>,
+        /// Optional Agent Team scenario for this launch.
+        #[arg(long)]
+        scene: Option<String>,
     },
     /// Add a named subdirection from a Workbench product surface.
     AddSubdirection {
@@ -123,6 +156,9 @@ enum DirectionCommand {
         dispatch_tier: Option<tmux_agent_workbench::kanban::DispatchTier>,
         #[arg(long, requires = "dispatch_tier")]
         dispatch_reason: Option<String>,
+        /// Optional Agent Team scenario for this launch.
+        #[arg(long)]
+        scene: Option<String>,
     },
     /// Run an Executor for a direction whose Owner lives on another Workbench node.
     AddHostedSubdirection {
@@ -142,6 +178,11 @@ enum DirectionCommand {
         dispatch_tier: Option<tmux_agent_workbench::kanban::DispatchTier>,
         #[arg(long, requires = "dispatch_tier")]
         dispatch_reason: Option<String>,
+        #[arg(long, hide = true)]
+        executor_defaults: Option<String>,
+        /// Optional Agent Team scenario for this launch.
+        #[arg(long)]
+        scene: Option<String>,
     },
     Assign {
         #[arg(long)]
@@ -2494,6 +2535,33 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 session.map_or_else(|| direction::calling_session(&server), Ok)
             };
             let result = match command {
+                DirectionCommand::ExecutorDefaults { command } => serde_json::to_value(
+                    direction::executor_defaults::run(&paths, &server, command)?,
+                )?,
+                DirectionCommand::WebExecutorDefaults {
+                    direction,
+                    owner,
+                    update,
+                } => {
+                    let update = update.as_deref().map(serde_json::from_str).transpose()?;
+                    serde_json::to_value(direction::executor_defaults::web(
+                        &paths, &server, direction, owner, update,
+                    )?)?
+                }
+                DirectionCommand::WebExecutorSelection {
+                    direction,
+                    role,
+                    tier,
+                    scene,
+                    defaults,
+                } => direction::executor_defaults::preview(
+                    &paths,
+                    direction,
+                    role,
+                    tier,
+                    scene.as_deref(),
+                    &serde_json::from_str(&defaults)?,
+                )?,
                 DirectionCommand::Create { name, profile } => {
                     let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
                     let pane = direction::create(&paths, &server, &name, profile.as_ref())?;
@@ -2529,6 +2597,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     dispatch_reason,
                     request_id,
                     profile,
+                    scene,
                 } => {
                     let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
                     let pane = direction::spawn(
@@ -2542,6 +2611,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         dispatch_reason.as_deref(),
                         profile.as_ref(),
                         request_id,
+                        scene.as_deref(),
                     )?;
                     serde_json::json!({ "launchReceipt": direction::launch_receipt(&server, &pane), "pane": pane, "launchState": "starting" })
                 }
@@ -2559,6 +2629,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     name,
                     profile,
                     request_id,
+                    scene,
                 } => {
                     let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
                     let pane = direction::add_executor(
@@ -2569,6 +2640,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         &name,
                         profile.as_ref(),
                         request_id,
+                        scene.as_deref(),
                     )?;
                     serde_json::json!({ "launchReceipt": direction::launch_receipt(&server, &pane), "pane": pane, "launchState": "starting" })
                 }
@@ -2581,6 +2653,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     dispatch_tier,
                     dispatch_reason,
+                    scene,
                 } => {
                     let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
                     let pane = direction::add_subdirection(
@@ -2594,6 +2667,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         request_id,
                         dispatch_tier,
                         dispatch_reason.as_deref(),
+                        scene.as_deref(),
                     )?;
                     if let Some(profile) = profile {
                         profile.remember_direction_launch(&paths, true);
@@ -2609,6 +2683,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     profile,
                     dispatch_tier,
                     dispatch_reason,
+                    executor_defaults,
+                    scene,
                 } => {
                     let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
                     let pane = direction::add_hosted_subdirection(
@@ -2621,8 +2697,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             message: message.as_deref(),
                             request_id,
                             profile: profile.as_ref(),
+                            scene: scene.as_deref(),
                             dispatch_tier,
                             dispatch_reason: dispatch_reason.as_deref(),
+                            executor_defaults: executor_defaults
+                                .as_deref()
+                                .map(serde_json::from_str)
+                                .transpose()?,
                         },
                     )?;
                     if let Some(profile) = profile {

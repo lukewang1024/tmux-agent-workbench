@@ -185,6 +185,51 @@ pub(crate) fn command_output(command: &mut Command, timeout: Duration) -> io::Re
     }
 }
 
+pub(crate) fn command_output_with_stderr(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<Output> {
+    use std::io::Read;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let read = |stream: Box<dyn Read + Send>| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = stream.take(65_537).read_to_end(&mut bytes).map(|_| bytes);
+            let _ = send.send(result);
+        });
+        receive
+    };
+    let stdout = read(Box::new(child.stdout.take().expect("piped stdout")));
+    let stderr = read(Box::new(child.stderr.take().expect("piped stderr")));
+    let started = std::time::Instant::now();
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "Workbench command timed out");
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let receive = |stream: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>| {
+                stream
+                    .recv_timeout(timeout.saturating_sub(started.elapsed()))
+                    .map_err(|_| timed_out())?
+            };
+            return Ok(Output {
+                status,
+                stdout: receive(stdout)?,
+                stderr: receive(stderr)?,
+            });
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(timed_out());
+        }
+        crate::compat::sleep(Duration::from_millis(20));
+    }
+}
+
 fn tmux_environment_value(tmux: &Tmux, name: &str) -> Option<String> {
     let output = tmux
         .output_with_timeout(&["show-environment", "-g", name], COMMAND_TIMEOUT)

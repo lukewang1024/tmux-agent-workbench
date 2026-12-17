@@ -1,7 +1,7 @@
 import { AgentRole, agentRoleLabel, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { dispatchProfileLabel, dispatchTierLabel } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
+import { dispatchProfileLabel, dispatchSourceLabel, dispatchTierLabel } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
 
 export function taskHref(id) { return id ? '/tasks/' + id : '/tasks'; }
 
@@ -268,6 +268,7 @@ export function kanbanTaskDetails(id, {
         tier: dispatchTierLabel(receipt.tier), profile,
       })), make('p', '', receipt.reason));
       if (recommended !== profile) item.append(make('p', '', t('dispatchRecommendation', { profile: recommended })));
+      if (receipt.source) item.append(make('p', '', t('dispatchSource', { source: dispatchSourceLabel(t, receipt.source) })));
       if (receipt.overrideReason) item.append(make('p', '', t('dispatchOverrideReceipt', {
         reason: receipt.overrideReason,
       })));

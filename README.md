@@ -1644,3 +1644,9 @@ to the lead. Send `/close` in the corresponding topic to disconnect while
 preserving the local agent. No global daemon stop is offered in the menu.
 Botmux scans the default tmux server; custom sockets are rejected explicitly.
 Pane identity and agent ancestry are checked before preparing the command.
+
+A direction Owner can run `tmux-agent-workbench direction executor-defaults show`
+to inspect the configuration, `executor-defaults set --revision REV --defaults JSON`
+to update it, and `executor-defaults clear --revision REV` to inherit Agent
+Team's global settings. Pass `--scene NAME` to `direction spawn` or `kanban route`
+to select a scene. A one-time `--profile` or route override takes precedence.

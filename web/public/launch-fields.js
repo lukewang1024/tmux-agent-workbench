@@ -68,17 +68,22 @@ export function launchFields({ t, target, load, update, setPicker }) {
   let customized = false;
   let automatic = false;
   let defaults;
+  let selections;
+  let selectedSource;
+  let useTierSelection;
 
   const findProvider = (id) => providers.find((item) => item.id === id);
   const speedLabel = (speed) => t(speed === 'ultrafast' ? 'launchUltraFast' : 'launchFast');
 
   function paint() {
     choose.hidden = !ready;
-    reset.hidden = !last || !customized || !editor.hidden;
+    reset.hidden = !(last || useTierSelection) || !customized || !editor.hidden;
     if (!profile) return;
     const provider = findProvider(profile.tool);
     if (automatic && !customized) {
-      status.textContent = t('dispatchLaunchAutomaticHint');
+      status.textContent = selectedSource
+        ? t('dispatchSource-' + selectedSource) + ' · ' + [provider.name, profile.model, profile.effort].filter(Boolean).join(' · ')
+        : t('dispatchLaunchAutomaticHint');
       return;
     }
     const mode = customized ? 'customLaunchConfiguration' : lastMode || 'defaultLaunchConfiguration';
@@ -91,6 +96,19 @@ export function launchFields({ t, target, load, update, setPicker }) {
     const warning = target === 'executor' && provider.executorVerifiedLaunch === false
       ? ' · ' + t('executorVerificationUnavailable') : '';
     status.replaceChildren(make('b', '', t(mode)), document.createTextNode(' · ' + summary + warning));
+  }
+
+  function tierPreset(key) {
+    return selections ? selections[key]?.profile : defaults?.[key];
+  }
+
+  function tierAvailable(preset) {
+    const provider = findProvider(preset?.cli);
+    if (!provider) return false;
+    if (preset.cli === 'codex' && (!provider.explicitLaunchSpeed || !preset.model || !preset.effort
+        || !['standard', ...speeds].includes(preset.speed))) return false;
+    return (!preset.model || provider.models.some(({ id }) => id === preset.model))
+      && (!preset.effort || effortOptions(provider, preset.model).includes(preset.effort));
   }
 
   function launchTierOptions(policy) {
@@ -107,17 +125,28 @@ export function launchFields({ t, target, load, update, setPicker }) {
     tier.append(choice('auto', t('dispatchLaunchAutomatic')));
     tier.append(choice('', t('dispatchLaunchCustom')));
     for (const key of dispatchTiers) {
-      const preset = policy[key];
-      const provider = findProvider(preset?.cli);
-      const available = preset?.cli === 'codex' && provider?.explicitLaunchSpeed
-        && effortOptions(provider, preset.model).includes(preset.effort)
-        && ['standard', ...speeds].includes(preset.speed);
+      const preset = tierPreset(key);
+      const available = tierAvailable(preset);
       tier.append(choice(key, dispatchTierLabel(key) + (available ? ' · ' + preset.model
         : ' · ' + t('dispatchLaunchUnavailable')), !available));
     }
   }
 
   tier.onchange = () => {
+    if (useTierSelection) {
+      const key = dispatchTiers.includes(tier.value) ? tier.value : 'terra';
+      const preset = tierPreset(key);
+      selectedSource = selections?.[key]?.source;
+      const provider = findProvider(preset?.cli);
+      profile = tierAvailable(preset) ? preserveProfile({ model: preset.model, effort: preset.effort,
+        ...(preset.speed === 'standard' ? { no_fast: true } : { speed: preset.speed }) }, provider, target) : null;
+      automatic = true;
+      customized = false;
+      if (!profile) status.textContent = selections?.[key]?.issue || t('dispatchLaunchUnavailable');
+      paint();
+      update();
+      return;
+    }
     if (tier.value === 'auto') {
       const preset = defaults?.terra;
       const provider = findProvider(preset?.cli);
@@ -156,11 +185,13 @@ export function launchFields({ t, target, load, update, setPicker }) {
     choose.setAttribute('aria-expanded', 'false');
   }
 
-  async function machine(node) {
-    if (node?.id === nodeId) return;
-    nodeId = node?.id;
+  async function machine(node, scene = '') {
+    const key = node ? node.id + '/' + scene : null;
+    if (key === nodeId) return;
+    nodeId = key;
     const expected = ++generation;
     closeEditor();
+    selections = selectedSource = useTierSelection = undefined;
     launchTierOptions(null);
     element.hidden = !node?.sidebar?.launchProfiles;
     ready = element.hidden;
@@ -172,7 +203,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
     update();
     if (ready) return;
     try {
-      const data = await load(node, target);
+      const data = await load(node, target, scene);
       if (generation !== expected) return;
       providers = data.providers.filter((provider) => !managedTarget(target) || provider.managed);
       if (!providers.length) throw new Error(t('noAgentLauncher'));
@@ -184,6 +215,8 @@ export function launchFields({ t, target, load, update, setPicker }) {
         lastMode = saved === roleProfile ? 'lastLaunchConfiguration' : 'lastQuickLaunchConfiguration';
       }
       profile = last || preserveProfile(null, providers[0], target);
+      selections = data.selections;
+      useTierSelection = target === 'executor' && data.directionExecutorDefaults === true;
       launchTierOptions(data.dispatchPolicy);
       if (target === 'executor' && data.dispatchPolicy) {
         tier.value = 'auto';
@@ -199,6 +232,12 @@ export function launchFields({ t, target, load, update, setPicker }) {
   }
 
   reset.onclick = () => {
+    if (useTierSelection) {
+      tier.value = 'auto';
+      tier.onchange();
+      choose.focus({ preventScroll: true });
+      return;
+    }
     profile = last;
     tier.value = '';
     automatic = target === 'executor' && Boolean(defaults);
@@ -292,7 +331,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
       profile = { ...preserveProfile({ model: selectedModel(), effort: effort.value,
         yolo: permission.value === 'yolo', speed: speed.value,
         no_fast: speed.value === (provider.explicitLaunchSpeed ? 'default' : 'off') }, provider, target), ...dispatch };
-      tier.value = '';
+      if (!useTierSelection) tier.value = '';
       customized = true;
       done();
     };
@@ -318,5 +357,6 @@ export function launchFields({ t, target, load, update, setPicker }) {
   };
 
   return { element, machine, get ready() { return ready && editor.hidden && (!defaults || Boolean(profile)); },
-    profile: () => automatic && !customized ? undefined : profile || undefined };
+    profile: () => automatic && !customized ? undefined : profile || undefined,
+    dispatchTier: () => useTierSelection && dispatchTiers.includes(tier.value) ? tier.value : undefined };
 }

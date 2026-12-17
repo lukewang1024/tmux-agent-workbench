@@ -30,14 +30,34 @@ async function hasCredentialHelper(env, cwd) {
   return false;
 }
 
-export async function claudeAuthentication(pid, cwd) {
+async function agentEnvironment(pid) {
   if (process.platform !== 'linux') return null;
+  const bytes = await readFile(`/proc/${pid}/environ`, 'utf8');
+  return Object.fromEntries(bytes.split('\0').flatMap((item) => {
+    const separator = item.indexOf('=');
+    return separator > 0 ? [[item.slice(0, separator), item.slice(separator + 1)]] : [];
+  }));
+}
+
+export async function traexAuthentication(pid, cwd) {
   try {
-    const bytes = await readFile(`/proc/${pid}/environ`, 'utf8');
-    const env = Object.fromEntries(bytes.split('\0').flatMap((item) => {
-      const separator = item.indexOf('=');
-      return separator > 0 ? [[item.slice(0, separator), item.slice(separator + 1)]] : [];
-    }));
+    const env = await agentEnvironment(pid);
+    if (!env) return null;
+    const { stdout, stderr } = await run('traex', ['login', 'status'], { cwd, env, timeout: 4000, maxBuffer: 16384 })
+      .catch((error) => ({ stdout: error.stdout, stderr: error.stderr }));
+    const status = [stdout, stderr].map((output) => (output || '').trim()).join('\n');
+    if (/^logged in(?: (?:as|using) .+)?$/im.test(status)) return true;
+    if (/^not logged in[.!]?$/im.test(status)) return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function claudeAuthentication(pid, cwd) {
+  try {
+    const env = await agentEnvironment(pid);
+    if (!env) return null;
     if (customAuth.some((name) => env[name]) || await hasCredentialHelper(env, cwd)) return null;
     const output = await run('claude', ['auth', 'status'], { cwd, env, timeout: 5000, maxBuffer: 16384 })
       .catch((error) => ({ stdout: error.stdout }));
@@ -51,7 +71,7 @@ export async function claudeAuthentication(pid, cwd) {
 function traexFirstScreen(screen) {
   const raw = screen.text.split('\n');
   const rows = raw.map(stripStyle);
-  if (!rows.some((row) => /\bTRAE CLI \(v0\.221\.0\)/.test(row)) || screen.x !== 2) return null;
+  if (!rows.some((row) => /\bTRAE CLI \(v0\.(?:221|223)\.0\)/.test(row)) || screen.x !== 2) return null;
   if (rows.some((row) => /Hooks need review|Sign in to use TRAE CLI|Do you trust|^\s*[◆◈❖⋄✧✦]\s+\S/i.test(row))) return null;
   const box = frame({ raw, rows, cursor: screen.cursor, x: screen.x }, traeTop, border);
   if (!box || box.lines.length !== 1 || !/^❯(?:\s|$)/u.test(box.lines[0])) return null;
@@ -59,7 +79,7 @@ function traexFirstScreen(screen) {
   const dim = /❯(?:\x1b\[[\d;:]*m)*[ \u00a0](?:\x1b\[[\d;:]*m)*\x1b\[(?:0;)?2(?:;\d+)*m/u;
   if (text && !dim.test(raw[box.before + 1])) return null;
   const [status, help] = box.footer.trimStart().split('\n');
-  const match = /^(\S+)\s+(none|minimal|low|medium|high|xhigh|max|ultra)\s+·\s+(?:\/|~|[A-Za-z]:[\\/])/i.exec(status);
+  const match = /^(\S+)\s+(none|minimal|low|medium|high|xhigh|max|ultra)\s+·\s+(?:Context 100% unused\s+·\s+)?(?:\/|~|[A-Za-z]:[\\/])/i.exec(status);
   if (!match || !/^\s*\? for shortcuts\s*$/i.test(help || '')) return null;
   return { inputReady: true, model: match[1], effort: match[2].toLowerCase(), permission: null, authenticated: null };
 }

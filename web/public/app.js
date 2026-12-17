@@ -20,6 +20,7 @@ import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBE
 import { mountCreationProgress } from './creation-progress.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
+import { directionDefaultsForm } from './direction-defaults.js?v=WORKBENCH_CACHE_VERSION';
 import { dispatchForm } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
 import { activityStatus, bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
@@ -1988,6 +1989,9 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
       menuAction(add, 'add');
       add.prepend(glyph('plus'));
       actions.push(add);
+      if (accessRole === 'owner') {
+        actions.push(choice(t('executorDefaults'), '', () => showDirectionExecutorDefaults(direction, trigger)));
+      }
     }
     if (includeTerminal) {
       const agentTerminal = item.kind !== 'shell';
@@ -2700,6 +2704,17 @@ function openDirectionMember(machine, member, ownerNode = machine.id) {
   openRecord(withMachine(member.agent, machine));
 }
 
+function showDirectionExecutorDefaults(selection, trigger) {
+  const { node, direction } = selection.target;
+  const endpoint = '/api/direction-executor-defaults';
+  const form = directionDefaultsForm({
+    t, read: () => api(pathWith(endpoint, { node, direction })),
+    save: (update) => api(endpoint, 'POST', { node, direction, ...update }),
+    close: closeSheet,
+  });
+  anchoredSheet(trigger, t('executorDefaults'), form);
+}
+
 function showSubdirectionForm(selection, trigger, preferred = selection.target.node, direction = selection.session.title) {
   const { target } = selection;
   const initial = subdirectionLocation(target, selection.owner);
@@ -2707,7 +2722,7 @@ function showSubdirectionForm(selection, trigger, preferred = selection.target.n
   let previousLaunch;
   const form = subdirectionForm({
     t, direction, hosts: initial.hosts, preferred, legacyHost: initial.legacy ? target.node : undefined,
-    loadOptions: loadLaunchOptions, setPicker,
+    loadOptions: (node, role, scene) => loadLaunchOptions(node, role, target, scene), setPicker,
     create(fields, node) {
       const current = subdirectionLocation(target, initial.owner);
       if (!canWrite() || !current?.hosts.some(({ id }) => id === node.id)) {
@@ -5327,8 +5342,9 @@ function switchModule() {
   });
 }
 
-function loadLaunchOptions(node, target) {
-  return api(pathWith('/api/agent-launch-options', { node: node.id, target }));
+function loadLaunchOptions(node, target, owner, scene) {
+  return api(pathWith('/api/agent-launch-options', { node: node.id, target,
+    ...(owner && { ownerNode: owner.node, direction: owner.direction }), ...(scene && { scene }) }));
 }
 
 function launchWorkspaceAgent(form, node, target) {

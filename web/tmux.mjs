@@ -242,6 +242,8 @@ function terminalBytes(value) {
   return decoded.subarray(0, length);
 }
 
+const validDispatchScene = (scene) => typeof scene === 'string' && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(scene);
+
 function launchProfileArgs(profile) {
   if (profile === undefined) return [];
   if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw new Failure(400, 'Invalid launch options.');
@@ -928,9 +930,12 @@ export class LocalNode {
     return args;
   }
 
-  async launch({ session, pane, newSession, role, profile, requestId }) {
+  async launch({ session, pane, newSession, role, profile, requestId, scene }) {
     const options = await this.launchProfile(profile, role === undefined ? 'agent' : role === LaunchRole.Executor ? 'executor' : 'managed',
       role === LaunchRole.Executor);
+    if (scene !== undefined && (role !== LaunchRole.Executor || !validDispatchScene(scene))) {
+      throw new Failure(400, 'Choose a valid Executor scene.');
+    }
     if (role === LaunchRole.Direction) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
       return this.launchDirection(['create', '--name', newSessionName(newSession), ...options]);
@@ -957,7 +962,7 @@ export class LocalNode {
         throw new Failure(409, 'Update Workbench on this machine before creating an Executor with a launch profile.');
       }
       return this.launchDirection(['add-executor', '--session', session, '--direction', live.direction,
-        '--name', 'Executor', ...(requestId ? ['--request-id', requestId] : []), ...options], session);
+        '--name', 'Executor', ...(requestId ? ['--request-id', requestId] : []), ...(scene ? ['--scene', scene] : []), ...options], session);
     }
     return this.launchFrom(live, options);
   }
@@ -978,7 +983,37 @@ export class LocalNode {
     return pane ? { pane, ...receipt } : { pane: null, paneId: result.pane, ...receipt };
   }
 
-  async addSubdirection({ session, direction, name, message, profile, hostOwner, requestId }) {
+  async executorSelection({ direction, role, tier, scene, settings }) {
+    if (!hasThread(direction) || !['executor', 'subdirection'].includes(role)
+        || !['luna', 'terra', 'sol'].includes(tier) || (scene !== undefined && !validDispatchScene(scene))
+        || !settings || Buffer.byteLength(JSON.stringify(settings)) > 25_000) {
+      throw new Failure(400, 'Invalid Executor selection.');
+    }
+    try {
+      return JSON.parse(await this.coreCommand(['direction', 'web-executor-selection',
+        '--direction', direction, '--role', role, '--tier', tier, '--defaults=' + JSON.stringify(settings),
+        ...(scene ? ['--scene', scene] : [])]));
+    } catch (error) {
+      throw new Failure(409, error.stderr?.trim().replace(/^tmux-agent-workbench: /, '')
+        || 'Could not resolve the Executor settings on this node.');
+    }
+  }
+
+  async directionExecutorDefaults({ direction, thread, update }) {
+    if (!hasThread(direction) || !hasThread(thread)) throw new Failure(400, 'Choose a verified direction Owner.');
+    const data = JSON.stringify(update);
+    if (!data || Buffer.byteLength(data) > 25_000) throw new Failure(400, 'Invalid direction Executor defaults.');
+    try {
+      return JSON.parse(await this.coreCommand(['direction', 'web-executor-defaults',
+        '--direction', direction, '--owner', thread, '--update=' + data]));
+    } catch (error) {
+      if (unknownCoreCommand(error)) throw new Failure(409, 'Update Workbench on the Owner’s machine.');
+      throw new Failure(409, error.stderr?.trim().replace(/^tmux-agent-workbench: /, '')
+        || 'Could not save the direction Executor defaults.');
+    }
+  }
+
+  async addSubdirection({ session, direction, name, message, profile, hostOwner, requestId, dispatchTier, executorDefaults, scene }) {
     const hosted = hostOwner !== undefined;
     if (!hasThread(direction) || (hosted ? !hasThread(requestId) : !/^\$\d+$/.test(session || ''))
         || (requestId !== undefined && !hasThread(requestId))) {
@@ -1007,6 +1042,20 @@ export class LocalNode {
       const destination = hosted ? ['add-hosted-subdirection', '--owner-node', hostOwner, '--request-id', requestId]
         : ['add-subdirection', '--session', session];
       const args = ['direction', ...destination, '--direction', direction, '--name', name, ...options];
+      if (scene !== undefined) {
+        if (!validDispatchScene(scene)) throw new Failure(400, 'Choose a valid Executor scene.');
+        args.push('--scene', scene);
+      }
+      if (dispatchTier !== undefined) {
+        if (!['luna', 'terra', 'sol'].includes(dispatchTier)) throw new Failure(400, 'Choose an Executor tier.');
+        args.push('--dispatch-tier', dispatchTier);
+      }
+      if (hosted) {
+        if (!executorDefaults || Buffer.byteLength(JSON.stringify(executorDefaults)) > 25_000) {
+          throw new Failure(409, 'The Owner machine did not verify the direction Executor defaults.');
+        }
+        args.push('--executor-defaults=' + JSON.stringify(executorDefaults));
+      }
       if (!hosted && requestId) args.push('--request-id', requestId);
       if (message?.trim()) args.push('--message=' + message.trim());
       let result;
@@ -3304,6 +3353,8 @@ export class LocalNode {
       case 'rename-agent': return this.renameAgent(args);
       case 'sidebar-sort': return this.setSort(args.sort);
       case 'launch-options': return this.launchOptions(args);
+      case 'direction-executor-defaults': return this.directionExecutorDefaults(args);
+      case 'executor-selection': return this.executorSelection(args);
       case 'kanban-call': return this.kanbanCall(args);
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);

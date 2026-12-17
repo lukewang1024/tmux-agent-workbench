@@ -33,11 +33,11 @@ const traePlaceholders = new Set([
 export function traeFooter(box) {
   if (!box || !/^❯(?:\s|$)/u.test(box.lines[0])) return;
   const [status, permissions] = box.footer.trimStart().split('\n');
-  const current = /^(\S.*?) +· +(?:(Context \d+% left\b)|(?=[/~]|[A-Za-z]:[\\/]))(.*)$/u.exec(status);
+  const current = /^(\S.*?) +· +(?:(Context \d+% (?:left|unused)\b)|(?=[/~]|[A-Za-z]:[\\/]))(.*)$/u.exec(status);
   const nativeMode = /^\s*(?:▧ (Workspace Edit)|⛉ (Auto) Mode|☢ (Full Access))(?:\s|$)/iu.exec(permissions || '');
   // With no context usage (e.g. before the first turn), the permission row
   // distinguishes Trae's workspace status from unrelated composer output.
-  const nativeContext = / · Context (?:\d+% left|pending|—|[\d%a-z ]*…)$/u.test(status);
+  const nativeContext = / · Context (?:\d+% (?:left|unused)|pending|—|[\d%a-z ]*…)$/u.test(status);
   if (current && (nativeMode || current[2] || nativeContext)) return { current, nativeMode };
 }
 
