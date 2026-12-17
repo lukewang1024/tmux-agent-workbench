@@ -8,6 +8,9 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
   const note = dialog.querySelector('#usage-note');
   const providers = dialog.querySelector('#usage-providers');
   const percentage = new Intl.NumberFormat(language, { style: 'percent' });
+  const count = new Intl.NumberFormat(language);
+  const shortDate = new Intl.DateTimeFormat(language, { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const fullDate = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'long' });
   let latest;
   let timer;
   let request;
@@ -25,6 +28,48 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
     const key = failed || result.refresh_failed ? 'usageRefreshFailed' : result.reset_expired ? 'usageResetExpired' : result.stale ? 'usageStaleAt' : 'usageUpdatedAt';
     note.textContent = t(key, { date });
     if (failed || result.refresh_failed) note.textContent += failureText(result.failure_reason);
+  }
+
+  function compactName(name) {
+    return name.split(' · ').map((part) => {
+      if (/^Gemini Models$/i.test(part)) return 'Gemini';
+      if (/^Claude and GPT models$/i.test(part)) return 'Claude + GPT';
+      if (/^Weekly Limit Remaining$/i.test(part)) return t('usageDaysShort', { count: count.format(7) });
+      if (/^Five Hour Limit Remaining$/i.test(part)) return t('usageHoursShort', { count: count.format(5) });
+      return part;
+    }).join(' · ');
+  }
+
+  function quotaRow(name, shortName, remaining, resetsAt) {
+    const timestamp = Number.isFinite(resetsAt) && resetsAt > 0 ? new Date(resetsAt * 1000) : null;
+    const hasReset = timestamp && Number.isFinite(timestamp.getTime());
+    const expandable = hasReset || shortName !== name;
+    const row = make(expandable ? 'details' : 'div', 'quota-row');
+    const line = make(expandable ? 'summary' : 'div', 'quota-line');
+    const label = make('span', 'quota-label', shortName);
+    if (shortName !== name) {
+      label.setAttribute('aria-hidden', 'true');
+      line.append(label, make('span', 'sr-only', name));
+    } else line.append(label);
+    const meter = make('meter'); meter.max = 100; meter.value = remaining;
+    meter.setAttribute('aria-label', t('quotaMeter', { window: name }));
+    const text = percentage.format(remaining / 100);
+    meter.setAttribute('aria-valuetext', t('quotaRemaining', { percent: text }));
+    const value = make('strong', 'quota-value', text);
+    value.setAttribute('aria-label', t('quotaRemaining', { percent: text }));
+    const reset = make(hasReset ? 'time' : 'span', 'quota-reset', hasReset ? shortDate.format(timestamp) : '—');
+    if (hasReset) {
+      reset.dateTime = timestamp.toISOString();
+      reset.setAttribute('aria-label', t('quotaReset', { date: fullDate.format(timestamp) }));
+    } else reset.setAttribute('aria-label', t('usageResetUnknown'));
+    line.append(meter, value, reset); row.append(line);
+    if (expandable) {
+      const expanded = make('div', 'quota-detail');
+      if (shortName !== name) expanded.append(make('span', '', name));
+      expanded.append(make('span', '', hasReset ? t('quotaReset', { date: fullDate.format(timestamp) }) : t('usageResetUnknown')));
+      row.append(expanded);
+    }
+    return row;
   }
 
   function paint(result) {
@@ -51,19 +96,10 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
       const minutes = window.window_minutes;
       const title = minutes === 10080 ? t('weeklyWindow')
         : minutes % 60 === 0 ? t('hourWindow', { count: minutes / 60 }) : t('minuteWindow', { count: minutes });
-      const row = make('div', 'metric');
-      const head = make('div', 'metric-head');
-      head.append(make('span', '', title), make('strong', '', t('quotaRemaining', { percent: percentage.format(remaining / 100) })));
-      const meter = make('meter');
-      meter.max = 100;
-      meter.value = remaining;
-      meter.setAttribute('aria-label', t('quotaMeter', { window: title }));
-      row.append(head, meter);
-      if (window.resets_at) {
-        const date = new Date(window.resets_at * 1000).toLocaleString(language);
-        row.append(make('p', 'reset', t('quotaReset', { date })));
-      }
-      return row;
+      const shortName = minutes % 1440 === 0 ? t('usageDaysShort', { count: count.format(minutes / 1440) })
+        : minutes % 60 === 0 ? t('usageHoursShort', { count: count.format(minutes / 60) })
+          : t('usageMinutesShort', { count: count.format(minutes) });
+      return quotaRow(title, shortName, remaining, window.resets_at);
     }));
     status(result);
   }
@@ -91,18 +127,13 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
       body.append(make('p', 'quota-note', t(reasons[result?.reason] || 'usageProviderFailed')));
       return;
     }
+    const grid = make('div', 'quota-grid');
     for (const item of result.windows) {
       if (!Number.isFinite(item.remaining)) continue;
-      const row = make('div', 'metric');
       const name = typeof item.label === 'string' ? item.label : provider;
-      const head = make('div', 'metric-head');
-      head.append(make('span', '', name), make('strong', '', t('quotaRemaining', { percent: percentage.format(item.remaining / 100) })));
-      const meter = make('meter'); meter.max = 100; meter.value = item.remaining;
-      meter.setAttribute('aria-label', t('quotaMeter', { window: name }));
-      row.append(head, meter);
-      if (item.resets_at) row.append(make('p', 'reset', t('quotaReset', { date: new Date(item.resets_at * 1000).toLocaleString(language) })));
-      body.append(row);
+      grid.append(quotaRow(name, compactName(name), item.remaining, item.resets_at));
     }
+    body.append(grid);
     body.append(make('p', 'quota-note', t(result.stale ? 'usageResetExpired' : 'usageUpdatedAt', { date: new Date(result.updated_at * 1000).toLocaleString(language) })));
     if (result.stale) body.append(make('p', 'quota-note', t('usageResetExpiredHelp')));
   }

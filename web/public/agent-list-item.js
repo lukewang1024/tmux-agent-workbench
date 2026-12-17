@@ -41,7 +41,7 @@ export function agentListItem(item, options) {
     nested = item.worker?.direction && !pinnedSection } = options;
   const role = agentRole(item);
   const name = titleOverride ?? (item.worker?.direction ? item.worker.title : item.worker?.name || item.title);
-  const title = agentRoleTitle(t, name, role);
+  const title = item.manualTitle || agentRoleTitle(t, name, role);
   const context = [
     metadata ?? subtitle(item, role, options), options.showHost && item.host,
   ].filter(Boolean).join(' · ');

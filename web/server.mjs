@@ -60,7 +60,7 @@ const shellStartupPolicy = " '" + integrity(shellStartup) + "'";
 const loopbackHosts = ['localhost', '127.0.0.1'];
 const catalogMutations = new Set([
   'acknowledge-done', 'add-subdirection', 'answer-chat-question', 'close-target', 'create', 'create-session', 'exit-terminal-mode', 'interrupt', 'kanban-call', 'launch', 'move-agent-with-handoff',
-  'pin', 'prompt', 'prompt-with-images', 'queue-prompt', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
+  'pin', 'prompt', 'prompt-with-images', 'queue-prompt', 'rename-agent', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
 ]);
 const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
 
@@ -1679,6 +1679,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/close' && method === 'POST') {
       return json(res, await closeWorkspaceTarget(req, session, await body(req)));
+    }
+    if (path === '/api/agents/rename' && method === 'POST') {
+      const { node: id, ...rename } = await body(req);
+      try {
+        return json(res, await requestNode(req, session, id, 'rename-agent', rename, true));
+      } catch (error) {
+        if (isUnsupportedNodeOperation(error)) {
+          throw new Failure(503, 'Update Workbench on this Agent’s node to rename it.', 'rename_unsupported');
+        }
+        throw error;
+      }
     }
     if (path === '/api/subdirections' && method === 'POST') {
       return json(res, await addWorkspaceSubdirection(req, session, await body(req)), 201);

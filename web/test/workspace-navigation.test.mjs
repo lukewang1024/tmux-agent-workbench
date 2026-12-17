@@ -72,6 +72,115 @@ async function openAgentTerminal(page) {
   await page.locator('#overlay').getByRole('button', { name: /^(Open terminal|打开终端)$/ }).click();
 }
 
+test('Owner and Executor menus rename by keyboard and touch without dropping conversation input', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const direction = randomUUID();
+  const agent = (slot, title, expert = false) => ({
+    id: 'agent-' + String(slot).repeat(24), title, direction, expert, kind: 'codex',
+    state: expert ? 'idle' : 'working', chat: true, structured: true, canRename: true, thread: randomUUID(),
+    pane: { pane: '%' + slot, key: '1.2.' + slot + '.' + (slot + 20), session: '$2', window: '@' + slot,
+      windowName: expert ? 'Owner' : title, direction, directionExpert: expert },
+  });
+  const owner = agent(1, 'Fixture direction', true);
+  const executor = agent(2, 'Fixture Executor');
+  const older = { ...agent(3, 'Older Owner', true), canRename: undefined };
+  let supported = true;
+  let rejectEdit = true;
+  const revisions = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return {
+      agents: supported ? [owner, executor] : [older], agentRename: supported, snapshotAvailable: true,
+      sessions: [{ id: '$2', title: 'Fixture direction', pane: owner.pane, windows: [] }],
+    };
+    if (method === 'history') return { messages: [{ id: 1, role: 'assistant', text: 'Original conversation history' }] };
+    if (method !== 'rename-agent') return {};
+    revisions.push(args);
+    const item = args.agent === owner.id ? owner : executor;
+    assert.equal(args.pane, item.pane.pane);
+    assert.equal(args.key, item.pane.key);
+    assert.equal(args.windowName, item.pane.windowName);
+    assert.equal(args.direction, direction);
+    if (rejectEdit) {
+      rejectEdit = false;
+      throw new Failure(409, 'The Agent or its name changed.', 'rename_conflict');
+    }
+    item.title = item.manualTitle = item.pane.windowName = args.title;
+    item.pane.renameRevision = randomUUID();
+    return { title: args.title };
+  });
+
+  const desktop = await browser.newPage({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+  try {
+    await desktop.goto(origin);
+    await desktop.locator('#groups .record-open').filter({ hasText: owner.title }).click();
+    await desktop.getByText('Original conversation history', { exact: true }).waitFor();
+    await desktop.locator('#chat-input').fill('Unsent conversation text');
+    const menu = desktop.locator('#chat-menu');
+    const open = async () => {
+      await menu.focus();
+      await desktop.keyboard.press('Enter');
+      const rename = desktop.getByRole('button', { name: 'Rename', exact: true });
+      await rename.waitFor();
+      await desktop.keyboard.press('Home');
+      assert.equal(await rename.evaluate((element) => element === document.activeElement), true);
+      await desktop.keyboard.press('Enter');
+      return desktop.getByRole('textbox', { name: 'Agent name' });
+    };
+    let name = await open();
+    assert.equal(await name.inputValue(), owner.title);
+    for (const invalid of [' ', 'x'.repeat(65), '#{window_name}']) {
+      await name.fill(invalid);
+      await desktop.keyboard.press('Enter');
+      await desktop.getByText(/Enter 1–64 characters/).waitFor();
+      assert.equal(await name.getAttribute('aria-invalid'), 'true');
+    }
+    assert.equal(revisions.length, 0);
+    await name.fill('Kept in the editor');
+    await desktop.keyboard.press('Enter');
+    await desktop.getByText('The Agent or its name changed. Refresh and reopen Rename.').waitFor();
+    assert.equal(await name.inputValue(), 'Kept in the editor');
+    await desktop.keyboard.press('Escape');
+    await name.waitFor({ state: 'hidden' });
+    name = await open();
+    await desktop.keyboard.press('Enter');
+    await name.waitFor({ state: 'hidden' });
+    assert.equal(revisions.length, 1, 'saving the same name issues no mutation');
+    name = await open();
+    await name.fill('Renamed Owner’s 文档');
+    await desktop.keyboard.press('Enter');
+    await desktop.locator('#detail-name').getByText('Renamed Owner’s 文档', { exact: true }).waitFor();
+    assert.equal(await desktop.locator('#chat-input').inputValue(), 'Unsent conversation text');
+    await desktop.reload();
+    await desktop.locator('#groups').getByText('Renamed Owner’s 文档', { exact: true }).waitFor();
+  } finally { await desktop.close(); }
+
+  const mobile = await browser.newPage({ viewport: { width: 393, height: 852 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  try {
+    const row = mobile.locator('#groups .record-row').filter({ hasText: executor.title });
+    await mobile.goto(origin);
+    await row.locator('.item-menu').tap();
+    await mobile.getByRole('button', { name: 'Rename', exact: true }).tap();
+    const input = mobile.getByRole('textbox', { name: 'Agent name' });
+    assert.equal(await input.inputValue(), executor.title);
+    await input.fill('Touch cancel');
+    await mobile.getByRole('button', { name: 'Cancel', exact: true }).tap();
+    await input.waitFor({ state: 'hidden' });
+    await row.locator('.item-menu').tap();
+    await mobile.getByRole('button', { name: 'Rename', exact: true }).tap();
+    await input.fill('Renamed working Executor');
+    await mobile.getByRole('button', { name: 'Save name', exact: true }).tap();
+    await mobile.locator('#groups').getByText('Renamed working Executor', { exact: true }).waitFor();
+    assert.equal(revisions.length, 3);
+    supported = false;
+    await mobile.reload();
+    await mobile.locator('#groups .record-row').filter({ hasText: older.title }).locator('.item-menu').tap();
+    const oldRename = mobile.getByRole('button', { name: /Rename.*Update Workbench/ });
+    await oldRename.waitFor();
+    assert.equal(await oldRename.isDisabled(), true);
+  } finally { await mobile.close(); }
+});
+
 async function setToolbarSafeArea(page) {
   const devtools = await page.context().newCDPSession(page);
   await devtools.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 26, left: 10, right: 14, bottom: 15 } });

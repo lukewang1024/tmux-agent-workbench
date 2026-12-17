@@ -13,8 +13,10 @@ import { Auth } from '../auth.mjs';
 import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexInputScreen, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
 import { codexDispatchRelease } from '../codex-control.mjs';
 import { enrollNode, runConnector } from '../connector.mjs';
+import { DirectionRoster } from '../direction-roster.mjs';
 import { History, sameProcess, sameProcessFingerprint, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
+import { unsupportedNodeOperation } from '../node-compat.mjs';
 import { AgentRole, DirectionMemberKind, agentRole, agentRoleTitle, directionWindowTitle } from '../public/agent-roles.js';
 import { historyQuote, quotedImage, quotedPrompt } from '../public/chat-quote.js';
 import { ChatState, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from '../public/chat-state.js';
@@ -3233,6 +3235,96 @@ test('gateway protects data and accepts an outbound node handshake only after en
     await connector;
     await gateway.close();
   }
+});
+
+test('rename is authorized and routed to the exact node, with a legacy-node upgrade error', { timeout: 20_000 }, async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'https://workbench.example';
+  const peers = ['executor-node', 'older-node'];
+  const credentials = new Map(peers.map((id) => [id, store.enroll(store.issue('node', id))]));
+  store.writeKeys([
+    { id: 'owner' }, { id: 'operator', grant: { role: 'operator', nodes: ['executor-node'] } },
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['executor-node'] } },
+  ]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = new Map(['owner', 'operator', 'viewer'].map((id) => [id, auth.issueSession(id).split(';')[0]]));
+  const direction = '11aa0000-1111-7777-aaaa-555555555555';
+  const thread = '22bb0000-1111-7777-aaaa-555555555555';
+  const record = { id: 'agent-' + '1'.repeat(24), title: 'Original', direction, thread, kind: 'codex',
+    pane: { pane: '%3', key: '1.2.3.4', session: '$2', window: '@3', windowName: 'Original' } };
+  const records = new Map(['local', ...peers].map((id) => [id, { ...record }]));
+  const mutations = [];
+  const node = (id) => ({ cleanup() {}, close() {}, request(method, args) {
+    if (method === 'catalog') return { snapshotAvailable: true, agentRename: id !== 'older-node', agents: [records.get(id)] };
+    if (method !== 'rename-agent') return {};
+    if (id === 'older-node') throw unsupportedNodeOperation();
+    mutations.push({ id, args });
+    records.set(id, { ...records.get(id), title: args.title, manualTitle: args.title });
+    return { title: args.title };
+  } });
+  const gateway = await startServer({ store, local: node('local'), localName: 'Local', origin, listen: '127.0.0.1:0' });
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const connectors = [];
+  const connect = (id) => {
+    const controller = new AbortController();
+    const task = runConnector({ ...credentials.get(id), gateway: address }, node(id), controller.signal);
+    connectors.push({ controller, task });
+    return connectors.at(-1);
+  };
+  const executor = connect('executor-node');
+  connect('older-node');
+  t.after(async () => {
+    for (const { controller } of connectors) controller.abort();
+    await Promise.all([...connectors.map(({ task }) => task), gateway.close()]);
+  });
+
+  const workspace = () => fetch(address + '/api/workspace', { headers: { Cookie: cookies.get('owner') } }).then((res) => res.json());
+  async function observed(id, state, title) {
+    const deadline = Date.now() + 7000;
+    while (Date.now() < deadline) {
+      const node = (await workspace()).nodes.find((item) => item.id === id);
+      if (node?.state === state && (!title || (node.snapshotAvailable && node.agents[0]?.title === title))) return node;
+      await delay(50);
+    }
+    assert.fail(`${id} did not report ${state} ${title || ''}`);
+  }
+  const input = { ...record.pane, agent: record.id, direction, title: 'New Executor name' };
+  const rename = (node, credential, requestOrigin = origin) => fetch(address + '/api/agents/rename', {
+    method: 'POST', headers: { Origin: requestOrigin, Cookie: cookies.get(credential), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ node, ...input }),
+  });
+  await observed('executor-node', 'online', record.title);
+  await observed('older-node', 'online', record.title);
+  assert.equal((await rename('executor-node', 'viewer')).status, 403);
+  assert.equal((await rename('local', 'operator')).status, 403);
+  assert.equal((await rename('executor-node', 'owner', 'https://other.example')).status, 403);
+  assert.deepEqual(mutations, []);
+  const renamed = await rename('executor-node', 'operator');
+  assert.equal(renamed.status, 200);
+  assert.deepEqual(await renamed.json(), { title: input.title });
+  assert.deepEqual(mutations, [{ id: 'executor-node', args: input }]);
+  const before = await observed('executor-node', 'online', input.title);
+  assert.equal(before.agents[0].thread, record.thread);
+  assert.equal((await observed('local', 'online', record.title)).agents[0].id, record.id);
+  const old = await rename('older-node', 'owner');
+  assert.equal(old.status, 503);
+  assert.equal((await old.json()).code, 'rename_unsupported');
+
+  executor.controller.abort();
+  await executor.task;
+  await observed('executor-node', 'offline');
+  assert.equal((await rename('executor-node', 'operator')).status, 503);
+  connect('executor-node');
+  const after = await observed('executor-node', 'online', input.title);
+  assert.deepEqual(after.agents, before.agents);
+
+  const roster = new DirectionRoster(store.directory);
+  roster.apply([{ ...after, catalogObservedAt: 1 }]);
+  const restored = new DirectionRoster(store.directory);
+  restored.apply([{ ...after, agents: [], catalogObservedAt: 2 }]);
+  const [ended] = restored.apply([{ ...after, agents: [], catalogObservedAt: 2100 }]);
+  assert.equal(ended.terminatedAgents[0].title, input.title);
+  assert.equal(ended.terminatedAgents[0].thread, thread);
 });
 
 test('a gateway restart drains HTTP and restores both paired nodes without reconnecting them manually', { timeout: 25_000 }, async (t) => {

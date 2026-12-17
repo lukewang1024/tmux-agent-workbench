@@ -1159,7 +1159,7 @@ function terminalAgentColor(node, pane) {
 }
 
 function withMachine(item, machine) {
-  const title = item.sessionRecord ? item.title : agentRoleTitle(t, item.title, agentRole(item));
+  const title = item.manualTitle || (item.sessionRecord ? item.title : agentRoleTitle(t, item.title, agentRole(item)));
   return { ...item, title, node: machine.id, host: machine.name };
 }
 
@@ -1873,9 +1873,62 @@ function openTerminatedHistory(item, trigger) {
   }
 }
 
+function showAgentRename(item, machine, title, trigger) {
+  const { pane, key, session, window, windowName, renameRevision: revision } = item.pane;
+  const target = { node: machine.id, agent: item.id, direction: item.direction, pane, key, session, window, windowName, revision };
+  const form = make('form', 'workspace-form');
+  const name = make('input');
+  name.type = 'text';
+  name.value = title;
+  name.autocomplete = 'off';
+  name.autofocus = true;
+  name.setAttribute('aria-describedby', 'agent-rename-status');
+  const label = make('label', '', t('agentRenameName'));
+  label.append(name);
+  const notice = make('p', 'sheet-note');
+  notice.id = 'agent-rename-status';
+  notice.setAttribute('role', 'status');
+  const save = make('button', 'primary', t('agentRenameSave'));
+  save.type = 'submit';
+  form.append(label, notice, sheetActions(button(t('cancel'), 'secondary', mainSheet.close), save));
+  name.addEventListener('input', () => {
+    name.removeAttribute('aria-invalid');
+    notice.textContent = '';
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    const value = name.value.trim();
+    if (!value || [...value].length > 64 || value.startsWith('-') || /[\u0000-\u001f\u007f-\u009f;]|#(?:\{|\[|\()/.test(name.value)) {
+      name.setAttribute('aria-invalid', 'true');
+      notice.textContent = t('agentRenameInvalid');
+      return name.focus();
+    }
+    if (value === title) return mainSheet.close();
+    save.disabled = name.readOnly = true;
+    notice.textContent = '';
+    try {
+      await api('/api/agents/rename', 'POST', { ...target, title: value });
+      if (form.isConnected && mainSheet.isOpen) mainSheet.close();
+      toast(t('agentRenamed'));
+      await refresh(true);
+    } catch (error) {
+      const labels = {
+        rename_invalid: 'agentRenameInvalid', rename_conflict: 'agentRenameConflict',
+        rename_unsupported: 'agentRenameUnsupported', rename_failed: 'agentRenameFailed',
+      };
+      notice.textContent = labels[error.code] ? t(labels[error.code]) : error.message;
+    } finally {
+      save.disabled = name.readOnly = false;
+    }
+  });
+  showSheet(t('renameAgent'), [form], { trigger, adaptive: true });
+  name.select();
+}
+
 function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTerminal = true, includeFilter = false } = {}) {
   const session = item.sessionRecord;
-  const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
+  const title = item.manualTitle || (item.worker?.direction ? item.worker.title : item.worker?.name || item.title);
   const actions = [];
   let dismissRecords;
   if (canWrite() && sharedDirections && !session && item.direction && isDirectionOwner(item)) {
@@ -1912,6 +1965,15 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
       { direction: Boolean(owner), role: directionOnly ? AgentRole.Owner : undefined }));
   }
   if (!session && item.pane && !item.exited) {
+    if (canWrite() && item.direction && agentRole(item)) {
+      const unavailable = disconnected || machine.state !== 'online' ? 'agentRenameOffline'
+        : machine.agentRename !== true ? 'agentRenameUnsupported'
+        : item.canRename !== true || item.stale || machine.catalogStale ? 'agentRenameChecking' : '';
+      const rename = choice(t('renameAgent'), unavailable && t(unavailable), () => showAgentRename(item, machine, title, trigger));
+      rename.prepend(glyph('edit'));
+      rename.disabled = Boolean(unavailable);
+      actions.push(rename);
+    }
     const direction = canWrite() && !item.stale && item.direction && isDirectionOwner(item)
       && subdirectionLocation({ node: machine.id, session: item.pane.session, direction: item.direction },
         { agent: item.id, pane: item.pane.key });
@@ -4070,7 +4132,7 @@ function paintBlockedExecutors(activity, members, target) {
   if (activity.blockedFingerprint === fingerprint) return;
   activity.blockedFingerprint = fingerprint;
   blockedList.replaceChildren(...members.map(({ title, pane, role, agent, repeatedTitle }) => {
-    const label = [agentRoleTitle(t, title, role), repeatedTitle && pane.pane].filter(Boolean).join(' · ');
+    const label = [agent?.manualTitle || agentRoleTitle(t, title, role), repeatedTitle && pane.pane].filter(Boolean).join(' · ');
     const row = choice(label, directionStateName(agent.state, agent.blockedReason), () => {
       const { blocked } = chatActivityContext();
       const latest = blocked.find((member) => member.pane.key === pane.key);

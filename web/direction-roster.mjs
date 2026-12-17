@@ -226,6 +226,7 @@ export class DirectionRoster {
               ? { node: agent.pane.directionHostOwner, direction: agent.direction } : undefined;
           const member = {
             node: node.id, id: agent.id, thread: thread || agent.thread, title: agent.title,
+            ...(agent.manualTitle && { manualTitle: agent.manualTitle }),
             kind: agent.kind, direction: agent.direction, expert: Boolean(agent.expert),
             ...(taskThread && { taskThread }),
             paneId: agent.pane?.pane, parentPane: agent.pane?.directionParent,

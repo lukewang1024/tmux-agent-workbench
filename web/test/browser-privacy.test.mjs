@@ -61,7 +61,7 @@ const article = '<article><h1>Reader article</h1><p>' + 'Reader content and acco
   '</p><p><picture><source srcset="' + tracker + '/source.png"><img alt="Reader image" src="' + tracker +
   '/reader.png" srcset="' + tracker + '/srcset.png"></picture><iframe src="' + tracker + '/reader-frame"></iframe></p></article>';
 
-async function fixture(t) {
+async function fixture(t, locale = 'en-US') {
   const directory = await mkdtemp(join(tmpdir(), 'wb-browser-privacy-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   // Start the gateway at its own localhost origin to exercise the loopback exemption.
@@ -80,7 +80,7 @@ async function fixture(t) {
     return { agents: [agent], imagePrompts: true };
   } };
   const previousLocale = process.env.LOCALE;
-  process.env.LOCALE = 'en-US';
+  process.env.LOCALE = locale;
   let gateway;
   try {
     gateway = await startServer({ local, localName: 'Fixture', store, origin, listen: '127.0.0.1:' + port });
@@ -383,6 +383,59 @@ for (const mobile of [false, true]) test(`Usage providers display availability a
   await agy.locator('meter[value="35"]').waitFor();
   await agy.getByText('Sampled', { exact: false }).waitFor();
   assert.deepEqual(errors, []);
+});
+
+for (const scenario of [
+  { name: 'desktop', width: 1440, height: 900, locale: 'en-US', columns: 2, dark: false },
+  { name: 'tablet', width: 768, height: 1024, locale: 'zh-CN', columns: 2, dark: false },
+  { name: 'phone', width: 390, height: 844, locale: 'en-US', columns: 1, dark: true },
+  { name: 'narrow phone', width: 320, height: 740, locale: 'zh-CN', columns: 1, dark: true },
+]) test(`compact Usage preserves quota information on ${scenario.name}`, { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { browser, origin } = await fixture(t, scenario.locale);
+  const harness = await browserFixture(browser, origin, { locale: scenario.locale,
+    viewport: { width: scenario.width, height: scenario.height }, isMobile: scenario.width < 500,
+    hasTouch: scenario.width < 500, colorScheme: scenario.dark ? 'dark' : 'light' });
+  const { page, errors } = await harness.page();
+  const now = 1_800_000_000, reset = now + 5000;
+  const longName = 'Model-with-a-deliberately-long-name-' + 'X'.repeat(45);
+  await page.route('**/api/usage*', (route) => {
+    const provider = new URL(route.request().url()).searchParams.get('provider');
+    if (!provider) { const result = quota(now, 40); result.payload.rate_limits.primary.resets_at = reset; return route.fulfill({ json: result }); }
+    return route.fulfill({ json: { status: 'ok', updated_at: now, windows: [
+      { label: provider === 'agy' ? 'Gemini Models · Weekly Limit Remaining' : longName, remaining: 23, resets_at: reset },
+      { label: provider === 'agy' ? 'Gemini Models · Five Hour Limit Remaining' : 'Second model', remaining: 76, resets_at: provider === 'agy' ? null : reset },
+    ] } });
+  });
+  await page.clock.install({ time: new Date(now * 1000) });
+  await page.goto(origin); await page.locator('#modules').click(); await page.locator('#settings-trigger').click();
+  const grid = page.locator('[data-provider="traex"] .quota-grid');
+  await grid.locator('meter[value="23"]').waitFor();
+  const layout = await grid.evaluate((el) => {
+    const [a, b] = [...el.querySelectorAll('.quota-row')];
+    const rows = [...el.querySelectorAll('.quota-line')];
+    return { columns: getComputedStyle(el).gridTemplateColumns.split(' ').length,
+      sameRow: Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top) < 2,
+      clipped: rows.some((row) => row.scrollWidth > row.clientWidth + 1 || [...row.querySelectorAll('.quota-label')].some((label) => label.scrollWidth > label.clientWidth + 1)),
+      width: document.querySelector('.settings-content').scrollWidth - document.querySelector('.settings-content').clientWidth };
+  });
+  assert.equal(layout.columns, scenario.columns); assert.equal(layout.sameRow, scenario.columns === 2);
+  assert.equal(layout.clipped, false); assert.ok(layout.width <= 1, JSON.stringify(layout));
+  const summary = grid.locator('summary').first();
+  assert.equal(await summary.locator('.quota-label').textContent(), longName);
+  assert.ok((await summary.locator('meter').getAttribute('aria-label')).includes(longName));
+  assert.ok((await summary.locator('meter').getAttribute('aria-valuetext')).includes('23'));
+  assert.ok((await summary.locator('time').getAttribute('aria-label')).includes('20'));
+  await summary.focus(); await page.keyboard.press('Enter');
+  assert.equal(await summary.locator('..').getAttribute('open'), '');
+  await summary.locator('..').locator('.quota-detail').waitFor();
+  const shortWithoutReset = page.locator('[data-provider="agy"] .quota-row').nth(1);
+  assert.equal(await shortWithoutReset.locator('.quota-label').textContent(), scenario.locale === 'zh-CN' ? 'Gemini · 5小时' : 'Gemini · 5h');
+  await shortWithoutReset.locator('summary').click();
+  assert.ok((await shortWithoutReset.locator('.quota-detail').textContent()).includes('Gemini Models · Five Hour Limit Remaining'));
+  if (process.env.WORKBENCH_USAGE_SCREENSHOTS) {
+    await page.locator('.settings-section.usage').screenshot({ path: join(process.env.WORKBENCH_USAGE_SCREENSHOTS, scenario.name.replaceAll(' ', '-') + '.png') });
+  }
+  assert.deepEqual(errors, []); await harness.context.close();
 });
 
 test('Usage viewers and denied refreshes fall back to read-only polling', { skip: !playwright, timeout: 25_000 }, async (t) => {

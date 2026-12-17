@@ -51,7 +51,8 @@ const paneFormat = [
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
   '@workbench_direction_subowner', '@workbench_direction_complete',
   '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for',
-  '@workbench_direction_host_owner', 'pane_mode', '@workbench_direction_launch_state', '@workbench_sidebar_shell_for', 'window_name',
+  '@workbench_direction_host_owner', 'pane_mode', '@workbench_direction_launch_state',
+  '@workbench_sidebar_shell_for', '@workbench_direction_rename_revision', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Ordinary clients can determine the size of any window in their session.
 // Workbench's control-mode observers opt out with ignore-size.
@@ -180,7 +181,7 @@ const traeComposerCanStop = (composer) => composer === 'empty' || composer === '
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
-    directionHostOwner, paneMode, launchState, sidebarShellFor, ...windowName] = line.split('|');
+    directionHostOwner, paneMode, launchState, sidebarShellFor, renameRevision, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || (!includeDead && dead === '1')) return null;
   const sidebar = role === 'sidebar';
@@ -200,6 +201,7 @@ function paneFrom(line, includeDead = false) {
     ...(dead === '1' && { dead: true }),
     ...((team || teamRole) && { teamPane: true }),
     ...(linked === '1' && { linked: true }),
+    ...(hasThread(renameRevision) && { renameRevision }),
     ...(hasThread(direction) && {
       direction,
       directionExpert: expert === direction,
@@ -469,7 +471,7 @@ export class LocalNode {
   }
 
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose, executorHandoff, hostedSubdirections] = await Promise.allSettled([
+    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose, executorHandoff, hostedSubdirections, renameAgent] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(true),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
@@ -479,6 +481,7 @@ export class LocalNode {
       this.supportsGroupClose(),
       this.supportsExecutorHandoff(),
       this.coreCapabilities.supports(['direction', 'add-hosted-subdirection']),
+      this.coreCapabilities.supports(['web-rename-agent'], { useTmux: false }),
     ]);
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
     const inventory = panes.status === 'fulfilled' ? panes.value : [];
@@ -545,7 +548,8 @@ export class LocalNode {
       if (terminalChat && adapter.session?.discover) sessionCandidates.push([agent, adapter.session]);
       const direction = location?.direction;
       const expert = direction ? location.directionExpert : experts.has(agent.instance_id);
-      const title = expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind;
+      const manualTitle = direction && agent.direction_manual_title;
+      const title = manualTitle || (expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind);
       const worker = direction && !expert && !agent.exited && !agent.stale
         && (workers.get(agent.instance_id) || (directionSessions.has(location.session)
           && { direction: true, title: agent.thread_name?.trim() || title }));
@@ -557,7 +561,10 @@ export class LocalNode {
         ...(taskThread && { taskThread }),
         ...(direction && { direction }),
         ...(expert && { expert: true }),
-        ...(worker && { worker }),
+        ...(manualTitle && { manualTitle }),
+        ...(worker && { worker: manualTitle ? { ...worker, title: manualTitle } : worker }),
+        ...(direction && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus && !location.launchPending
+          && { canRename: true }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         ...(!agent.exited && !agent.stale && needsHookReview(agent) ? { blockedReason: 'hook_review' }
           : !agent.exited && !agent.stale && needsTraeSignIn(agent) ? { blockedReason: 'authentication' }
@@ -700,6 +707,7 @@ export class LocalNode {
         structured: agent?.structured, chat: agent?.chat, conversation: agent?.conversation, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,
         expert: agent?.expert, canMove: agent?.canMove,
+        canRename: agent?.canRename, manualTitle: agent?.manualTitle,
         confirmationThread: agent?.confirmationThread, confirmationCount: agent?.confirmationCount,
         ...(agent?.taskThread && { taskThread: agent.taskThread }),
         direction: agent?.direction,
@@ -714,6 +722,7 @@ export class LocalNode {
       pinnedAgents: prependFixedPins(fixedPins, pinnedAgents, (agent) => agent.pane?.window || agent.id),
       ...(typeof sidebar?.sharedPinOrder === 'boolean' && { sharedPinOrder: sidebar.sharedPinOrder }),
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
+      agentRename: renameAgent.status === 'fulfilled' && renameAgent.value,
       imagePrompts: true, agentSessionCreation: true, terminalSessionCreation: true, chatSpeed: true, chatQueue: true,
       chatInputReadiness: true,
       ...(executorHandoff.status === 'fulfilled' && executorHandoff.value && { executorHandoff: 1 }),
@@ -785,6 +794,34 @@ export class LocalNode {
       this.recentSnapshot = null;
     }
     return {};
+  }
+
+  async renameAgent(input) {
+    const { pane, key, agent, session, window, direction, windowName, revision, title } = input;
+    if (!/^%\d+$/.test(pane) || typeof key !== 'string' || !/^\d+(?:\.\d+){3}$/.test(key)
+        || !/^agent-[0-9a-f]{24}$/.test(agent) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
+        || !hasThread(direction) || (revision != null && !hasThread(revision))
+        || typeof windowName !== 'string' || windowName.length > 4096 || typeof title !== 'string' || title.length > 4096) {
+      throw new Failure(400, 'Invalid Agent rename request.', 'rename_invalid');
+    }
+    const args = ['web-rename-agent'];
+    const unsupported = () => new Failure(503, 'Update Workbench on this Agent’s node to rename it.', 'rename_unsupported');
+    if (!await this.coreCapabilities.supports(args, { useTmux: false })) throw unsupported();
+    try {
+      const request = { pane, key, agent, session, window, direction, windowName, revision, title };
+      return JSON.parse(await this.coreCommand(args, { input: JSON.stringify(request) }));
+    } catch (error) {
+      if (unknownCoreCommand(error)) throw unsupported();
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      if (reason === 'The Agent or its name changed. Refresh and reopen Rename.'
+          || reason === 'task title is being checked; retry shortly') throw new Failure(409, reason, 'rename_conflict');
+      if (reason === 'Enter a name of 1–64 characters without controls or tmux formats.') {
+        throw new Failure(400, reason, 'rename_invalid');
+      }
+      throw new Failure(502, 'Could not verify the rename. Check the current name before retrying.', 'rename_failed');
+    } finally {
+      this.recentSnapshot = null;
+    }
   }
 
   async acknowledgeDone({ pane, agent, event }) {
@@ -3214,6 +3251,7 @@ export class LocalNode {
       case 'pin': return this.pin(args);
       case 'acknowledge-done': return this.acknowledgeDone(args);
       case 'close-target': return this.closeTarget(args);
+      case 'rename-agent': return this.renameAgent(args);
       case 'sidebar-sort': return this.setSort(args.sort);
       case 'launch-options': return this.launchOptions(args);
       case 'kanban-call': return this.kanbanCall(args);

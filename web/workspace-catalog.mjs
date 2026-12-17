@@ -12,8 +12,8 @@ export function withAssistantTitles(catalog, title) {
   if (!assistants.size) return catalog;
   return {
     ...catalog,
-    agents: catalog.agents?.map((agent) => assistants.has(agent.id) ? { ...agent, title } : agent),
-    pinnedAgents: pinned.map((card) => card.assistant ? { ...card, title } : card),
+    agents: catalog.agents?.map((agent) => assistants.has(agent.id) && !agent.manualTitle ? { ...agent, title } : agent),
+    pinnedAgents: pinned.map((card) => card.assistant && !card.manualTitle ? { ...card, title } : card),
   };
 }
 
