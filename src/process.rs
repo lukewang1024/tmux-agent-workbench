@@ -461,6 +461,29 @@ impl ProcessTree {
             })
         })
     }
+
+    pub(crate) fn pane_has_no_other_jobs(&self, root: u32, agent: u32) -> bool {
+        let root = Pid::from_u32(root);
+        let mut parents = HashSet::new();
+        let mut pid = Pid::from_u32(agent);
+        loop {
+            if !parents.insert(pid) {
+                return false;
+            }
+            if pid == root {
+                break;
+            }
+            let Some(parent) = self.system.process(pid).and_then(Process::parent) else {
+                return false;
+            };
+            pid = parent;
+        }
+        let roots = HashSet::from([root]);
+        self.system
+            .processes()
+            .keys()
+            .all(|&pid| parents.contains(&pid) || nearest_root(&self.system, pid, &roots).is_none())
+    }
 }
 
 impl Default for ProcessTree {

@@ -265,6 +265,7 @@ const expandedSessionWindows = new Map();
 const pendingPinOrder = new Map();
 const chatState = new ChatState(() => localStorage, refreshUnsentAgents);
 const chatSession = new ChatSession();
+const executorViews = new Map();
 const chatActivityTrigger = byId('chat-activity');
 const chatHeaderTerminal = byId('chat-header-terminal');
 const chatMenu = byId('chat-menu');
@@ -550,7 +551,8 @@ async function api(path, method = 'GET', payload = null, signal) {
   if (signal) signals.push(signal);
   const response = await fetch(path, {
     method,
-    headers: method === 'GET' ? undefined : { 'content-type': 'application/json' },
+    headers: method === 'GET' ? (path.startsWith('/api/workspace') ? { 'x-workbench-executor-views': '1' } : undefined)
+      : { 'content-type': 'application/json' },
     body: method === 'GET' ? undefined : JSON.stringify(payload || {}),
     cache: 'no-store',
     signal: AbortSignal.any(signals),
@@ -2767,11 +2769,70 @@ function showSubdirectionForm(selection, trigger, preferred = selection.target.n
   anchoredSheet(trigger, t('addSubdirection'), form);
 }
 
+// A view is registered before enabling its editor. Keep its registration
+// when navigating away with a draft, a paste in progress, or an unconfirmed
+// send. Reloads and disconnected browsers cannot attest to having no draft.
+function executorViewReady(view = chatSession.view) {
+  return !view?.executorView || view.executorView.ready;
+}
+
+function releaseExecutorView(view, leavingPage = false) {
+  const registration = view?.executorView;
+  if (!registration || (chatInput.dataset.thread === view.key && (composingPrompt || chatInput.value))
+      || chatState.draftVersion(view.key)
+      || chatState.deliveries(view.key).length || composerImages.pending(view.key)) return;
+  if (leavingPage && !registration.ready) return;
+  executorViews.delete(registration.key);
+  const input = { ...registration.input, hold: false };
+  if (leavingPage) {
+    registration.ready = false;
+    chatInput.readOnly = true;
+    void fetch('/api/executor-view', { method: 'POST', keepalive: true,
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) }).catch(() => {});
+    return;
+  }
+  void Promise.resolve(registration.job).then(() => api('/api/executor-view', 'POST', input))
+    .catch(() => {});
+}
+
+function guardExecutorView(view) {
+  if (!view || !active?.executorViewGuard || active.node !== 'local') return;
+  const key = JSON.stringify([view.target.agent, view.target.pane]);
+  let registration = executorViews.get(key);
+  if (!registration) {
+    const input = { ...view.target, view: crypto.randomUUID(), hold: true };
+    registration = { input, key, ready: false, retryAt: 0 };
+    executorViews.set(key, registration);
+  }
+  view.executorView = registration;
+  if (!registration.ready && !registration.job && Date.now() >= registration.retryAt) {
+    const { input } = registration;
+    registration.job = api('/api/executor-view', 'POST', input).then(() => {
+      registration.ready = true;
+      if (chatSession.view?.executorView === registration) paintComposer();
+    }).catch((error) => {
+      registration.retryAt = Date.now() + 3000;
+      if (chatSession.view?.executorView === registration) {
+        if (registration.error !== error.message) toast(error.message);
+        registration.error = error.message;
+        paintComposer();
+      }
+    }).finally(() => { registration.job = null; });
+  }
+}
+
 function syncChatView() {
   const previous = chatSession.view;
   const visible = route === 'agents' && supportsChat() && active?.pane?.key && (opened || !mobile.matches);
   const view = chatSession.select(conversationKey(), visible ? chatTarget() : null);
-  if (previous === view) return false;
+  if (previous === view) {
+    guardExecutorView(view);
+    return false;
+  }
+  if (previous?.target.pane !== view?.target.pane || previous?.target.agent !== view?.target.agent) {
+    releaseExecutorView(previous);
+  }
+  guardExecutorView(view);
   composingPrompt = false;
   if (!view) paintChatIssues();
   byId('command-result').hidden = true;
@@ -2786,6 +2847,14 @@ function syncChatView() {
   }
   return Boolean(view);
 }
+
+window.addEventListener('pagehide', () => releaseExecutorView(chatSession.view, true));
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted && chatSession.view) {
+    guardExecutorView(chatSession.view);
+    paintComposer();
+  }
+});
 
 function paintInteractiveTerminals() {
   const owner = route === 'agents' && (opened || !mobile.matches) && !active?.stale && !active?.exited ? active?.pane : null;
@@ -2970,7 +3039,7 @@ function paintSessionPanes(empty) {
 }
 
 function imageContext() {
-  return route === 'agents' && activeFeatures().images ? conversationKey() : '';
+  return route === 'agents' && executorViewReady() && activeFeatures().images ? conversationKey() : '';
 }
 
 function activeChatStatus() {
@@ -3001,6 +3070,7 @@ function paintComposer() {
   const view = chatSession.view;
   if (!view) return;
   const { key } = view;
+  chatInput.readOnly = !executorViewReady(view);
   const submitting = chatSession.busy;
   if (chatInput.dataset.thread !== key) {
     if (document.activeElement === chatInput) invalidateComposerFocus();
@@ -3040,7 +3110,7 @@ function paintComposer() {
   sendButton.setAttribute('aria-label', sendLabel);
   sendButton.dataset.tooltip = sendLabel;
   sendButton.disabled = !ready || pendingStop || (request && !request.delivered)
-    || submitting || changingSpeed || disconnected || composerImages.pending(key);
+    || submitting || changingSpeed || disconnected || chatInput.readOnly || composerImages.pending(key);
   composerImages.paint(imageContext());
   paintChatIssues();
   const label = pendingStop ? t('stoppingTurn') : stateNames[state] || stateNames.unknown;
@@ -3525,7 +3595,7 @@ async function answerChatQuestion(question, answers) {
 }
 
 function suggestionToken() {
-  if (composingPrompt || disconnected || !chatSession.view || !active?.chat
+  if (composingPrompt || disconnected || !chatSession.view || !active?.chat || !executorViewReady()
       || chatState.draftQuote(chatSession.view.key)
       || chatInput.selectionStart !== chatInput.selectionEnd) return null;
   const end = chatInput.selectionStart;
@@ -4929,7 +4999,7 @@ function paintDraftQuote(key) {
 }
 
 function setDraftQuote(quote) {
-  if (route !== 'agents' || !active?.thread || !supportsChat()) return;
+  if (route !== 'agents' || !active?.thread || !supportsChat() || !executorViewReady()) return;
   chatState.saveDraft(conversationKey(), chatInput.value, undefined, undefined, quote);
   hideSuggestions();
   paintComposer();
@@ -6009,7 +6079,9 @@ function signedOut() {
   overview = '';
   active = null;
   activeKey = '';
+  releaseExecutorView(chatSession.view);
   chatSession.reset();
+  executorViews.clear();
   refreshing++;
   syncing = false;
   agentDrag = highlightedDirection = undefined;
@@ -6576,7 +6648,7 @@ byId('command-open-pane').addEventListener('click', openActiveTerminal);
 const composerUsesNativeLineBreak = bindTextareaEnter(chatInput, submitComposer);
 chatInput.addEventListener('input', (event) => {
   const view = chatSession.view;
-  if (!view) return;
+  if (!view || !executorViewReady(view)) return;
   if (event.isTrusted) acknowledgeChatActivity(view);
   const pinBottom = composerUsesNativeLineBreak() && event.inputType === 'insertLineBreak'
     && chatInput.selectionEnd === chatInput.value.length;

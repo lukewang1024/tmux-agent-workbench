@@ -566,6 +566,8 @@ export class LocalNode {
       const confirmationThread = taskThread || thread;
       const record = {
         id: agent.instance_id, title,
+        ...(direction && observedProcess && !agent.exited && !agent.stale
+          && { instanceStartedAt: agent.process.started_at_ticks * 1000 }),
         ...(taskThread && { taskThread }),
         ...(direction && { direction }),
         ...(expert && { expert: true }),
@@ -802,6 +804,35 @@ export class LocalNode {
       this.recentSnapshot = null;
     }
     return {};
+  }
+
+  async executorCloseCandidates(since) {
+    return JSON.parse(await this.coreCommand(['web-executor-close-candidates', '--since', String(since)]));
+  }
+
+  async recoverExecutorClose() {
+    await this.coreCommand(['web-executor-auto-close', '--recover']);
+  }
+
+  async autoCloseExecutor({ pane, ...request }) {
+    if (this.terminalControls.has(request.key) || [...this.watches.values()].some((watch) => watch.pane.key === request.key)) {
+      throw new Failure(409, 'The Executor terminal is being viewed or has input control.');
+    }
+    this.terminalControls.add(request.key);
+    try {
+      return JSON.parse(await this.coreCommand(['web-executor-auto-close'], {
+        input: JSON.stringify({ ...request, pane }), timeout: 14_000,
+      }));
+    } catch (error) {
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench(?:-core)?: /, '');
+      if (!error.killed && typeof error.code === 'number' && reason) {
+        throw new Failure(409, reason.split('\n')[0].slice(0, 220));
+      }
+      throw new Failure(503, 'The close reply was lost. Workbench will verify the original pane before updating history.', 'executor_close_uncertain');
+    } finally {
+      this.terminalControls.delete(request.key);
+      this.recentSnapshot = null;
+    }
   }
 
   async renameAgent(input) {

@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{agent_message, direction, paths::Paths, server::ServerIdentity, state_file};
 
+pub mod auto_close;
 pub(crate) mod classification;
 mod continuation;
 mod popup;
@@ -747,12 +748,46 @@ fn edit(
 }
 
 pub(crate) fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
-    state_file::lock(
-        &paths
-            .state_dir
-            .join("kanban")
-            .join(format!("task-{id}.lock")),
-    )
+    state_file::lock(&task_lock_path(paths, id))
+}
+
+fn task_lock_path(paths: &Paths, id: u64) -> PathBuf {
+    paths
+        .state_dir
+        .join("kanban")
+        .join(format!("task-{id}.lock"))
+}
+
+pub(crate) fn try_lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
+    state_file::try_lock(&task_lock_path(paths, id))
+        .map_err(|_| "A change to the accepted task is in progress.".into())
+}
+
+fn lock_live_executor(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    executor: Option<&Executor>,
+) -> Result<Option<std::fs::File>, String> {
+    let Some(executor) = executor.filter(|entry| entry.node.is_none()) else {
+        return Ok(None);
+    };
+    let guard = direction::auto_close::lock_executor(paths, executor.thread)?;
+    if server.map_or_else(
+        || direction::auto_close::has_close_receipt(paths, executor.thread).unwrap_or(true),
+        |server| {
+            !direction::kanban_executor_available(
+                paths,
+                server,
+                executor.direction,
+                executor.thread,
+            )
+        },
+    ) {
+        return Err(
+            "The Executor changed while dispatching. Refresh and choose its current pane.".into(),
+        );
+    }
+    Ok(Some(guard))
 }
 
 pub(crate) fn on_task_connector(paths: &Paths) -> Result<bool, String> {
@@ -1854,6 +1889,7 @@ fn run_as(
                     .then(|| task.executor.clone())
                     .flatten(),
             };
+            let activity = lock_live_executor(paths, server, Some(&executor))?;
             let task = edit(&path, id, revision, Some(&executor), |task| {
                 if action != routing::Action::Resume {
                     task.executor = Some(executor.clone());
@@ -1866,6 +1902,7 @@ fn run_as(
                     .dispatch = Some(receipt);
                 Ok(true)
             })?;
+            drop(activity);
             if action == routing::Action::Resume {
                 return as_json(task);
             }
@@ -2020,7 +2057,15 @@ fn run_as(
                 }
                 _ => return Err("only Inbox or a direction Owner can create task cards".into()),
             };
+            let activity = lock_live_executor(
+                paths,
+                server,
+                assignment
+                    .as_ref()
+                    .and_then(|(_, executor)| executor.as_ref()),
+            )?;
             let task = create_task(&path, &actor, &title, &description, source, assignment)?;
+            drop(activity);
             if task
                 .delivery
                 .as_ref()
@@ -2142,6 +2187,7 @@ fn run_as(
                     return Err("check the old Executor's paired node for pending confirmations before continuing".into());
                 }
             }
+            let activity = lock_live_executor(paths, server, Some(&executor))?;
             let task = edit(&path, id, revision, Some(&executor), |task| {
                 if task.state == Status::Done {
                     return Err("this task is complete".into());
@@ -2168,6 +2214,7 @@ fn run_as(
                 task.notify(Destination::WindowSubagent, &actor, kind);
                 Ok(true)
             })?;
+            drop(activity);
             as_json(dispatch(&path, paths, server, task)?)
         }
         Command::Update {

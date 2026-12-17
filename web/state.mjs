@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { normalizeGrant, ownerGrant, storedGrant } from './access-policy.mjs';
@@ -30,11 +30,15 @@ export function readJson(path, fallback = null) {
   }
 }
 
-export function writeJson(path, contents) {
+export function writeJson(path, contents, { durable = false } = {}) {
   const temporary = path + '.' + secret();
-  writeFileSync(temporary, JSON.stringify(contents, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  writeFileSync(temporary, JSON.stringify(contents, null, 2) + '\n', { flag: 'wx', mode: 0o600, flush: durable });
   try {
     renameSync(temporary, path);
+    if (durable) {
+      const directory = openSync(join(path, '..'), 'r');
+      try { fsyncSync(directory); } finally { closeSync(directory); }
+    }
   } finally {
     remove(temporary);
   }

@@ -142,6 +142,26 @@ export class DirectionRoster {
       entry.node === target.node && entry.id === target.id && entry.instance === target.instance && entry.at === target.at)));
   }
 
+  #executorInstance(node, agent) {
+    return this.#members.find((member) => member.node === node && member.id === agent.id
+      && member.thread === agent.thread && member.direction === agent.direction);
+  }
+
+  prepareExecutorExit(node, agent) {
+    if (!this.#executorInstance(node, agent)) throw new Error('The original Executor history was not recorded.');
+    writeJson(this.path, this.#members, { durable: true });
+  }
+
+  recordExecutorExit(node, agent, terminatedAt) {
+    const record = this.#executorInstance(node, agent);
+    if (!record || record.terminatedAt) return false;
+    const members = this.#members.map((member) => member === record ? { ...record, terminatedAt } : member);
+    writeJson(this.path, members, { durable: true });
+    this.#members = members;
+    this.#missing.delete(node + '/' + identity(record));
+    return true;
+  }
+
   #saveDismissals(additions) {
     if (!additions.length) return;
     const updated = [...this.#dismissals, ...additions];

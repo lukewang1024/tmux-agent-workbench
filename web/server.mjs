@@ -9,8 +9,9 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
+import { ExecutorAutoClose } from './executor-auto-close.mjs';
 import { readTaskCards, unfinishedAgentTasks } from './agent-tasks.mjs';
-import { AgentRole, LaunchRole, agentRole, isDirectionOwner } from './public/agent-roles.js';
+import { LaunchRole, isDirectionOwner } from './public/agent-roles.js';
 import { hasTransferredExecutor } from './public/direction-forest.js';
 import { agentCloseReview, agentsClosedBy, directionClosePlan, directionCloseRoot, executorDispositions } from './direction-close.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
@@ -246,7 +247,7 @@ function acceptsLoopback(req, origin, hosts, requireOrigin = false) {
 
 export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme,
   appName, appId = '/', iconColor, appProfile,
-  pushRequest, loopbackAuth = true, trustedProxy = false, sharedTasks = false }) {
+  pushRequest, loopbackAuth = true, trustedProxy = false, sharedTasks = false, executorAutoClose = true }) {
   const url = parseOrigin(origin);
   const isLoopbackOrigin = loopbackHosts.includes(url.hostname);
   if (trustedProxy && (isLoopbackOrigin || url.protocol !== 'https:')) {
@@ -436,6 +437,26 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return new Failure(409, 'A terminal has input control. Release it in that terminal, then retry.', 'terminal_input_busy');
   }
   const browserSockets = new Set();
+  const executorClose = directionRoster && local.executorCloseCandidates && new ExecutorAutoClose(store.directory, {
+    local, roster: directionRoster, enabled: executorAutoClose === true,
+    reserve(pane) {
+      const key = 'local/' + pane;
+      if (closingTargets.has(key) || movingAgents.has(key)) {
+        throw new Failure(409, 'Another operation owns this Executor pane.');
+      }
+      closingTargets.add(key);
+      return () => closingTargets.delete(key);
+    },
+    viewed(pane) {
+      const key = 'local:' + pane;
+      return leases.has(key) || [...browserSockets].some(({ viewedPane }) => viewedPane === key);
+    },
+    changed(target) {
+      catalogs.confirmClose('local', target);
+      catalogs.invalidate('local');
+    },
+    nodeOnline: (id) => Boolean(catalogNode(id)),
+  });
   function terminalControl(lease) {
     const holder = leases.get(lease);
     if (!holder) return null;
@@ -696,43 +717,6 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return { tasks: unfinishedAgentTasks(cards, id, record) };
   }
 
-  function inactiveExecutor(catalog, target) {
-    const agents = agentsClosedBy(catalog, target);
-    const [agent] = agents;
-    if (catalog.snapshotAvailable !== true || catalog.catalogStale || agents.length !== 1 || agent.canClose !== true
-        || !agent.direction || agentRole(agent) !== AgentRole.Executor || !hasThread(agent.thread)
-        || (agent.state !== 'done' && !(agent.state === 'idle' && agent.pane.directionComplete))) {
-      throw new Failure(409, 'The Executor changed or is not complete.');
-    }
-    return agent;
-  }
-
-  async function closeInactiveExecutor(req, session, target, catalog) {
-    if (!directionRoster) throw new Failure(503, 'Executor history is unavailable.');
-    const original = inactiveExecutor(catalog, target);
-    const lease = target.node + ':' + target.pane;
-    if (leases.has(lease)) throw inputConflict(leases.get(lease));
-    const [cards, assignments] = await Promise.all([
-      closeReviewTasks(target, original),
-      local.directionAssignments?.() ?? [],
-    ]);
-    if (!cards) throw new Failure(503, 'Could not read the task board.');
-    const fresh = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
-    const agent = inactiveExecutor(fresh, target);
-    if (agent.thread !== original.thread || agent.direction !== original.direction
-        || agent.pane.directionHostOwner !== original.pane.directionHostOwner
-        || agent.pane.directionParent !== original.pane.directionParent
-        || unfinishedAgentTasks(cards, target.node, agent).length) {
-      throw new Failure(409, 'The Executor changed or still has unfinished tasks.');
-    }
-    const plan = await planDirectionClose(req, session, target, fresh, agent, assignments);
-    if (plan.executors.length) throw new Failure(409, 'The Executor still has running subordinates.');
-    if (leases.has(lease)) throw inputConflict(leases.get(lease));
-    // The roster observed the live Executor above. Its next verified exit is
-    // archived in place through the same path as a natural exit.
-    return requestNode(req, session, target.node, 'close-target', target, true);
-  }
-
   async function closeWorkspaceTarget(req, session, input) {
     const { previewDirection, directionConfirmation, inactiveOnly, previewAgent, agentConfirmation, executorDisposition, ...target } = input;
     grantNode(session, target.node, true);
@@ -757,6 +741,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
           || !/^[0-9a-f]{64}$/.test(directionConfirmation)))) {
       throw new Failure(400, 'Invalid close request.');
     }
+    if (inactiveOnly) {
+      requireOwner(session);
+      if (!executorClose) throw new Failure(503, 'Protected Executor close is unavailable on this gateway.');
+      const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
+      requireOwner(session);
+      return executorClose.manual(target, catalog);
+    }
     const key = target.node + '/' + target.pane;
     if (closingTargets.has(key)) throw new Failure(409, 'This target is already closing.');
     const reserved = [];
@@ -772,7 +763,6 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (!readOnly) reserveClose(target.node, target.pane);
     try {
       const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
-      if (inactiveOnly) return await closeInactiveExecutor(req, session, target, catalog);
       const agents = agentsClosedBy(catalog, target);
       const owner = directionCloseRoot(agents, target.scope);
       if (owner?.expert && startingHostedExecutors.has(target.node + '/' + owner.direction)) {
@@ -1271,7 +1261,20 @@ export async function startServer({ local, localName, store, listen, origin, cer
           if (counts.has(machine.id)) machine.endedDirectionCounts = Object.fromEntries(counts.get(machine.id));
         }
       }
+      executorClose?.workspace(result, req.headers['x-workbench-executor-views'] === '1',
+        (pane) => closingTargets.has('local/' + pane));
       return json(res, result);
+    }
+    if (path === '/api/executor-auto-close' && method === 'GET') {
+      requireOwner(session);
+      if (!executorClose) throw new Failure(503, 'Protected Executor close is unavailable on this gateway.');
+      return json(res, executorClose.status());
+    }
+    if (path === '/api/executor-view' && method === 'POST' && executorClose) {
+      const input = await body(req);
+      grantNode(session, input.node);
+      if (input.node !== 'local') throw new Failure(400, 'Choose a local Executor view.');
+      return json(res, executorClose.view(input, actor(session), closingTargets.has('local/' + input.pane)));
     }
     if (path === '/api/direction-roster/dismiss' && method === 'POST' && directionRoster) {
       const { node: id, agent, terminatedAt, cascade } = await body(req);
@@ -1813,6 +1816,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const exclusiveRequested = request.searchParams.get('exclusive') === '1';
     let exclusiveView = false;
     const lease = machineId + ':' + pane;
+    client.viewedPane = lease;
     let watch;
     let panelResizeSupported = false;
     let closeWatch;
@@ -1973,6 +1977,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     Promise.resolve().then(async () => {
       if (!valid()) throw new Failure(401, 'Session expired.');
       if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)) throw new Failure(400, 'Invalid Pane.');
+      if (closingTargets.has(machineId + '/' + pane)) throw new Failure(409, 'This target is already closing.');
       const target = node(machineId);
       const opened = await target.request('open', { pane, ...(sidePanel && { sidePanel: true }), ...(exclusiveRequested && { exclusive: true }) });
       closeWatch = () => Promise.resolve(target.request('close', { watch: opened.watch })).catch(() => {});
@@ -2060,6 +2065,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     limits.cleanup();
     traffic.flush();
     local.cleanup();
+    executorClose?.tick();
     for (const peer of remote.values()) {
       if (!peer.authorized() || !peer.heartbeat) peer.socket.terminate();
       else { peer.heartbeat = false; peer.socket.ping(); }
@@ -2080,6 +2086,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       taskHandoffs.stop();
       push.close();
       clearInterval(tick);
+      await executorClose?.stop();
       traffic.flush(true);
       for (const connection of peers.clients) connection.terminate();
       for (const connection of browser.clients) connection.terminate();
@@ -2105,6 +2112,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
   }
   if (tasks || taskHandoffs.handoffStateExists) taskHandoffs.start();
+  executorClose?.tick();
   push.start(completionCatalogs, () => {
     const recipients = new Map();
     if (directHosts.size) recipients.set(loopbackPushOwner, localAccess);

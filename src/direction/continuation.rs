@@ -155,6 +155,28 @@ pub(super) fn remember(
     }
 }
 
+pub(super) fn verify_saved(
+    paths: &Paths,
+    server: &ServerIdentity,
+    role: &PaneRole,
+    session: &Session<'_>,
+) -> Result<(), String> {
+    let direction = Uuid::parse_str(&role.direction).map_err(|error| error.to_string())?;
+    let saved: Option<SavedExecutor> =
+        crate::state_file::read(&archive(paths, direction, session.thread))?;
+    if saved.is_none_or(|saved| {
+        saved.direction != direction
+            || saved.server != server.key
+            || saved.pane != role.pane
+            || saved.kind != session.agent.kind
+            || saved.native_id != session.native_id
+            || !saved.cwd.is_dir()
+    }) {
+        return Err("The original Executor's resume record could not be saved.".into());
+    }
+    Ok(())
+}
+
 struct Member {
     pane: String,
     dead: bool,

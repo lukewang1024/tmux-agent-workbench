@@ -468,6 +468,16 @@ enum Command {
         command: WebConfirmationCommand,
     },
     #[command(hide = true)]
+    WebExecutorCloseCandidates {
+        #[arg(long)]
+        since: u64,
+    },
+    #[command(hide = true)]
+    WebExecutorAutoClose {
+        #[arg(long)]
+        recover: bool,
+    },
+    #[command(hide = true)]
     CloseTarget {
         #[arg(long)]
         pane: String,
@@ -2843,6 +2853,22 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             println!("{value}");
+        }
+        Command::WebExecutorCloseCandidates { since } => {
+            let candidates = tmux_agent_workbench::kanban::auto_close::candidates(&paths, since)?;
+            println!("{}", serde_json::to_string(&candidates)?);
+        }
+        Command::WebExecutorAutoClose { recover } => {
+            let server = ServerIdentity::discover()?;
+            if recover {
+                tmux_agent_workbench::direction::auto_close::recover(&paths, &server)?;
+            } else {
+                let input: tmux_agent_workbench::direction::auto_close::Request =
+                    serde_json::from_reader(std::io::stdin().lock())?;
+                let result =
+                    tmux_agent_workbench::direction::auto_close::run(&paths, &server, input)?;
+                println!("{result}");
+            }
         }
         Command::CloseTarget {
             pane,

@@ -94,8 +94,10 @@ to send feedback. To resume a blocked task or request changes on submitted work,
 add `--state in-progress` with the next action. Executors report blockers and
 add the result as a note on the same card. The Owner moves the card to
 `review` with a note when reviewing that result, then records acceptance in
-`done` with verification. To also ask the Executor to record lessons and
-end its session, close the card with `--state done --note 'Verification' --reflect`.
+`done` with verification. Workbench automatically closes eligible Executors
+after verification and keeps the transcript under the direction. Use
+`--state done --note 'Verification' --reflect` when you need a separate
+Executor reflection.
 Respond to an Executor's task update when you have new guidance, a decision,
 or a request for changes. Skip acknowledgement-only replies and task updates.
 

@@ -23,6 +23,7 @@ use crate::server::ServerIdentity;
 use crate::status_menu::{LaunchSettings, shell_quote};
 use crate::tmux::Tmux;
 
+pub mod auto_close;
 mod continuation;
 pub mod executor_defaults;
 mod reports;
@@ -5060,6 +5061,18 @@ pub(crate) fn kanban_executor_available(
     let Some(session) = Session::by_thread(paths, &snapshot, thread) else {
         return false;
     };
+    if auto_close::require_receiving(paths, &session).is_err() {
+        return false;
+    }
+    if !session.agent.process.as_ref().is_some_and(|fingerprint| {
+        process::is_live_agent(&AgentProcess {
+            kind: session.agent.kind,
+            fingerprint: fingerprint.clone(),
+            resume_session_id: None,
+        })
+    }) {
+        return false;
+    }
     verified_kanban_executor(paths, server, direction, &session.agent.target.pane_id)
         .is_ok_and(|executor| executor.thread == thread)
 }
@@ -5305,6 +5318,7 @@ pub(crate) fn queue_verified(
     body: &str,
     delivery: Option<&str>,
 ) -> Result<(), String> {
+    let _activity = auto_close::lock_executor(paths, thread)?;
     let snapshot = snapshot(paths, server)?;
     let session = Session::by_thread(paths, &snapshot, thread)
         .ok_or("Workbench could not verify one live Agent for this session")?;
@@ -5320,6 +5334,7 @@ pub(crate) fn queue_follow_up(
     expected_pane: Option<&str>,
     envelope: &MessageEnvelope,
 ) -> Result<(), String> {
+    let _activity = auto_close::lock_executor(paths, thread)?;
     let key = Uuid::parse_str(&envelope.header.id).map_err(|error| error.to_string())?;
     let body = envelope.queue_text(thread)?;
     let path = paths
@@ -5468,6 +5483,7 @@ impl Maintenance {
         roles: &[PaneRole],
         closed: &HashSet<String>,
     ) {
+        auto_close::recover_if_needed(paths, server);
         if let Err(error) = self.reports.update(paths, server, snapshot, roles, closed) {
             eprintln!("tmux-agent-workbench: direction report delivery: {error}");
         }

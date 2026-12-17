@@ -182,6 +182,7 @@ impl<'a> Session<'a> {
         before_send: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         self.require_delivery()?;
+        super::auto_close::require_receiving(paths, self)?;
         let moved = "the recipient Agent moved or is unavailable; retry after Workbench refreshes";
         let live_target = crate::task_placement::target(server, &self.agent.target.pane_id)?;
         if live_target.session_id != self.agent.target.session_id

@@ -517,6 +517,15 @@ fn pending_path(paths: &Paths, server: &ServerIdentity) -> std::path::PathBuf {
         .join(format!("continuations-{}.json", server.key))
 }
 
+pub(super) fn pending_for(
+    paths: &Paths,
+    server: &ServerIdentity,
+    thread: Uuid,
+) -> Result<bool, String> {
+    let jobs: BTreeMap<u64, Pending> = state_file::read(&pending_path(paths, server))?;
+    Ok(jobs.values().any(|job| job.executor.thread == thread))
+}
+
 fn remember_pane(
     paths: &Paths,
     server: Option<&ServerIdentity>,
@@ -1028,6 +1037,7 @@ pub(super) fn run(
         _ => return make_plan(),
     };
     executor.title = text(&executor.title, 240, "an Executor title")?;
+    let activity = super::lock_live_executor(paths, server, Some(&executor))?;
     if let Some(previous) = task.executor.as_ref() {
         // Once this request records a receipt, the local daemon can retry its
         // durable notice if the immediate transport attempt is interrupted.
@@ -1074,6 +1084,7 @@ pub(super) fn run(
         .last()
         .expect("recorded follow-up")
         .clone();
+    drop(activity);
     let task = dispatch_notice(&path, paths, server, task, Some(receipt.notice))?;
     Ok(response(&task, &receipt, false))
 }

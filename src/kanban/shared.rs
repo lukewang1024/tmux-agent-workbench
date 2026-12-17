@@ -444,6 +444,18 @@ fn pending_handoffs<'a>(
     local.chain(cross)
 }
 
+pub(super) fn executor_close_placement(
+    paths: &Paths,
+    board: &State,
+    thread: Uuid,
+) -> Result<bool, String> {
+    let transfers = read_executor_transfers(paths)?;
+    Ok(
+        executor_placements(board, &transfers).contains_key(&("local", thread))
+            || pending_handoffs(board, &transfers).any(|notice| notice.thread == Some(thread)),
+    )
+}
+
 pub(super) fn has_pending_executor_handoff(
     paths: &Paths,
     board: &State,

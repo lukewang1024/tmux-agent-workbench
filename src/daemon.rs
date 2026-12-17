@@ -47,6 +47,7 @@ pub struct Status {
     pub runtime_revision: u32,
     /// Actual implementation revision, used by updated clients for upgrades.
     pub implementation_runtime_revision: u32,
+    pub executor_close_protocol: u32,
     pub protocol_version: u32,
     pub server: String,
     pub pid: u32,
@@ -1294,6 +1295,7 @@ fn handle(
                     crate::DAEMON_RUNTIME_REVISION
                 },
                 implementation_runtime_revision: crate::DAEMON_RUNTIME_REVISION,
+                executor_close_protocol: crate::direction::auto_close::PROTOCOL,
                 protocol_version: crate::IPC_PROTOCOL_VERSION,
                 server: server.socket_path.display().to_string(),
                 pid: std::process::id(),

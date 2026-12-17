@@ -502,3 +502,33 @@ verifies the original session and uses its recorded profile when reopening it.
 Existing directions with no scene or custom configuration use the prior Workbench
 tier settings until an Agent Team global policy replaces them. Update the gateway,
 Owner and execution node for hosted defaults and verified scene dispatch.
+
+## Automatic Executor close
+
+The shared Tasks gateway automatically closes an eligible Executor after its
+local direction Owner accepts a task from Review. Set
+`--executor-auto-close off` on `web serve` or `web start` to pause automatic
+closes. The Owner can read the current results and hold reasons at
+`GET /api/executor-auto-close`.
+
+Automatic close currently supports a verified Codex process in a dedicated
+pane on the Linux task-board machine. Workbench checks the original launch,
+task revision, pending notices and follow-ups, direction ownership, living
+subordinates, native queue and turn, terminal input, and archived transcript.
+An attached tmux session, an open browser view, or an unresolved input lease
+keeps the Executor open. A browser releases its view when it leaves without
+a draft or unconfirmed send. The view remains protected after a disconnect
+or restart if the browser cannot confirm this.
+
+The protection applies prospectively to new Executor processes with the
+shared Tasks gateway as their browser entry point. Older browser clients,
+earlier Executor processes, reopened threads, paired nodes, and CLIs without
+queue and draft proof stay open with the reason recorded when considered.
+For independent Web instances serving the same task-board socket, keep
+automatic close disabled on the shared Tasks gateway.
+
+When a close succeeds, the Executor appears in its Owner’s ended history
+and the original transcript remains readable. A restarted gateway checks the
+original process and completes its history record. A durable native receipt
+limits the close signal to one attempt per process. A pending continuation
+can use the existing original-session recovery flow after the process exits.

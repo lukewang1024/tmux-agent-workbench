@@ -48,7 +48,7 @@ async function fixture(t, request = () => ({}), options = {}) {
     kanbanBridgeInfo: () => ({ socket: join(directory, 'tasks.sock'), marker: join(directory, 'tasks.json') }),
     kanbanCall: () => ({ deliveries: [] }),
     directionAssignments: options.directionAssignments,
-  }) };
+  }), ...options.localOverrides };
   const previousLocale = process.env.LOCALE;
   const store = new Store(directory);
   process.env.LOCALE = options.locale || 'en-US';
@@ -66,6 +66,49 @@ async function fixture(t, request = () => ({}), options = {}) {
 
 const previewActions = (page) => page.locator('#link-tab-actions .terminal-actions');
 const sessionActions = (page) => page.locator('#detail-terminal-actions .terminal-actions');
+
+test('a browser draft keeps the accepted Executor guarded across navigation and reload', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const direction = randomUUID();
+  const owner = { id: 'agent-' + '1'.repeat(24), title: 'Fixture Owner', kind: 'codex', direction, expert: true,
+    state: 'idle', thread: randomUUID(), chat: true,
+    pane: { key: '1.2.3.4', pane: '%3', session: '$5', window: '@2', direction, directionExpert: true } };
+  const executor = { ...owner, id: 'agent-' + '2'.repeat(24), title: 'Draft Executor', thread: randomUUID(),
+    expert: false, state: 'done', canClose: true, structured: true,
+    pane: { key: '1.2.4.5', pane: '%4', session: '$5', window: '@3', direction } };
+  const candidate = { task: 1, revision: 3, owner: { direction }, executor: { direction, thread: executor.thread } };
+  const { origin, browser, store } = await fixture(t, (method) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: [owner, executor] };
+    if (method === 'history') return { messages: [{ role: 'assistant', id: 2, text: 'Archived answer' }] };
+    return {};
+  }, {
+    sharedTasks: true, executorAutoClose: false, directionAssignments: async () => [],
+    localOverrides: { executorCloseCandidates: async () => [candidate], recoverExecutorClose() {} },
+  });
+  const closeState = JSON.parse(await readFile(join(store.directory, 'executor-auto-close.json'), 'utf8'));
+  executor.instanceStartedAt = closeState.since + 1000;
+  candidate.acceptedAt = closeState.since + 3000;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups .direction-toggle').click();
+    const record = (name) => page.locator('#groups .record-open').filter({ hasText: name });
+    await record(executor.title).click();
+    const input = page.locator('#chat-input');
+    await input.fill('Unsubmitted fixture draft');
+    await record(owner.title).click();
+    await page.reload();
+    const protectedClose = await page.request.post(origin + '/api/close', { headers: { origin }, data: {
+      node: 'local', scope: 'agent', agent: executor.id, pane: executor.pane.key, inactiveOnly: true,
+    } });
+    assert.equal(protectedClose.status(), 409);
+    assert.match((await protectedClose.json()).error, /browser.*draft/);
+    await record(executor.title).click();
+    assert.equal(await input.inputValue(), 'Unsubmitted fixture draft');
+  } finally { await page.close(); }
+});
 
 async function openAgentTerminal(page) {
   await page.locator('#chat-menu').click();
