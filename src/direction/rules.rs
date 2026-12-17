@@ -902,11 +902,26 @@ pub fn observe_nodes(
     let caller = caller_context(paths, server)?;
     let own = Uuid::parse_str(&caller.identity.direction).map_err(|error| error.to_string())?;
     let approved = audience(paths, &pack, own, true)?;
+    let catalog = gateway_catalog(gateway_port)?;
+    let observed_at = at();
+    let path = release_dir(paths, server, &pack).join(format!("gateway-{gateway_port}.json"));
+    crate::state_file::update(&path, |previous: &mut NodeInventory| {
+        if previous.observed_at <= observed_at {
+            *previous = node_inventory(catalog, &approved, previous);
+            previous.observed_at = observed_at;
+        }
+        Ok(json!({ "version": pack.version, "gateway_port": gateway_port, "inventory": previous }))
+    })
+}
+
+fn gateway_catalog(gateway_port: u16) -> Result<GatewayCatalog, String> {
     // This endpoint already filters its catalog by the gateway's node ACL.
     // Query the local instance without redirects, node secrets, or connector writes.
     let url = format!("http://127.0.0.1:{gateway_port}/api/workspace");
-    let output = crate::manager_session::command_output(
-        crate::command::new("curl").args([
+    // Drain stdout while curl runs. A workspace catalog can exceed a pipe's
+    // capacity. Curl bounds the transfer time and response size.
+    let output = crate::command::new("curl")
+        .args([
             "-q",
             "--noproxy",
             "*",
@@ -919,10 +934,9 @@ pub fn observe_nodes(
             "--max-filesize",
             "8388608",
             &url,
-        ]),
-        Duration::from_secs(9),
-    )
-    .map_err(|error| error.to_string())?;
+        ])
+        .output()
+        .map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err("the local Workbench gateway did not authorize or return a catalog".into());
     }
@@ -931,15 +945,7 @@ pub fn observe_nodes(
     if !catalog.nodes.iter().any(|node| node.id == "local") {
         return Err("the gateway catalog does not include this local node".into());
     }
-    let observed_at = at();
-    let path = release_dir(paths, server, &pack).join(format!("gateway-{gateway_port}.json"));
-    crate::state_file::update(&path, |previous: &mut NodeInventory| {
-        if previous.observed_at <= observed_at {
-            *previous = node_inventory(catalog, &approved, previous);
-            previous.observed_at = observed_at;
-        }
-        Ok(json!({ "version": pack.version, "gateway_port": gateway_port, "inventory": previous }))
-    })
+    Ok(catalog)
 }
 
 fn node_inventory(
@@ -1171,5 +1177,41 @@ mod tests {
         assert_eq!(offline.nodes[0].state, Status::Offline);
         assert_eq!(offline.nodes[0].targets[0].id, "visible");
         assert_eq!(offline.nodes.len(), 1);
+    }
+
+    #[test]
+    fn gateway_catalog_can_exceed_a_pipe_buffer() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fixture = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(&connection);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /api/workspace "));
+            loop {
+                line.clear();
+                request.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = json!({"nodes": [
+                {"id": "local", "state": "online"},
+                {"id": "peer", "state": "offline"},
+            ], "large_unrelated_field": "x".repeat(256 * 1024)})
+            .to_string();
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let catalog = gateway_catalog(port).unwrap();
+        fixture.join().unwrap();
+        assert_eq!(catalog.nodes.len(), 2);
+        assert_eq!(catalog.nodes[1].id, "peer");
     }
 }
