@@ -118,7 +118,7 @@ async function fixture(t, mobile, initialAgents) {
     if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [
       { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: scenario.chatInputReadiness, agents: scenario.agents },
     ] } });
-    if (pathname === '/api/history') return route.fulfill({ json: { messages: [], stopped: [], before: null } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: scenario.messages || [], stopped: [], before: null } });
     if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles: permissions } });
     if (pathname === '/api/chat-commands') return route.fulfill({ json: { suggestions: [] } });
     if (pathname === model && request.method() === 'GET') {
@@ -380,4 +380,18 @@ browserTest('retry keeps the original settings payload and preserves a newer sel
   retry.resolve({ settingsApplied: true, submittedAt: Date.now() });
   await chat.page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Keep the original request').waitFor();
   assert.equal((await chat.pendingSettings('thread')).model, 'next');
+});
+
+
+browserTest('math survives submission and a live history refresh', { timeout: 30000 }, async (t) => {
+  const chat = await fixture(t, false, [agent('alpha', 'thread-a')]);
+  await chat.open('ALPHA');
+  const text = String.raw`Send \(x^2\) and \[\frac{1}{2}\]`;
+  const pending = chat.hold(prompt);
+  await chat.typeAndSend(text);
+  const request = await pending.started;
+  assert.equal(request.text, text);
+  pending.resolve();
+  chat.update({ messages: [{ id: 1, role: 'assistant', text: String.raw`Live \(x^2\)`, time: '2026-12-16T12:00:00Z' }] });
+  await chat.page.locator('#messages .katex').waitFor({ timeout: 12000 });
 });

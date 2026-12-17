@@ -59,6 +59,8 @@ export function recordListItem({
       handle.type = 'button';
       handle.setAttribute('aria-label', grip.label);
       handle.setAttribute('aria-description', grip.description);
+      handle.setAttribute('aria-haspopup', 'dialog');
+      handle.setAttribute('aria-expanded', 'false');
       handle.append(glyph('grip'));
       actions.append(handle);
       if (focusId) handle.dataset.listItemFocus = focusId + '/grip';

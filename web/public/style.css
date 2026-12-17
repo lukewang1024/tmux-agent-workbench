@@ -129,16 +129,24 @@ button:disabled { opacity: .51; cursor: default; }
   background: color-mix(in srgb, var(--accent) 16%, var(--paper));
   outline-style: solid;
 }
-.pin-grip { touch-action: none; cursor: grab; }
-[data-pin-dragging] { opacity: .65; }
-[data-pin-dragging] .pin-grip { cursor: grabbing; }
-.pane-tree[data-pin-drop] { position: relative; }
-[data-pin-drop]::after {
-  content: ""; position: absolute; inset-inline: 8px; block-size: 2px;
-  background: var(--accent); pointer-events: none; z-index: 1;
+.pin-grip { touch-action: manipulation; cursor: grab; -webkit-touch-callout: none; user-select: none; }
+.pin-grip[data-pin-pressing] { background: var(--active); }
+.pinned-records [data-pin-dragging] { background: var(--quiet); }
+.pinned-records [data-pin-dragging] > * { opacity: 0; }
+.pinned-records [data-pin-dragging][data-pin-key] { outline: 1px dashed var(--accent); outline-offset: -2px; }
+.pin-drag-preview {
+  position: fixed; inset: 0 auto auto 0; z-index: 6; pointer-events: none;
+  background: var(--paper); outline: 1px solid var(--accent); outline-offset: -1px;
+  box-shadow: 0 5px 16px var(--shadow);
 }
-[data-pin-drop="before"]::after { inset-block-start: -1px; }
-[data-pin-drop="after"]::after { inset-block-end: 0; }
+.pin-drag-preview .pin-grip { background: var(--active); }
+.pin-drop-line {
+  position: fixed; inset: 0 auto auto 0; z-index: 7; block-size: 3px; pointer-events: none;
+  border-radius: 2px; background: var(--accent); box-shadow: 0 0 0 1px var(--paper);
+}
+@media (forced-colors: active) {
+  .pin-drop-line { forced-color-adjust: none; background: Highlight; box-shadow: 0 0 0 1px Canvas; }
+}
 @media (pointer: coarse) { .record-actions .pin-grip { min-width: 36px; min-height: 44px; } }
 .expert-row .agent-meta { font-weight: 650; }
 .record-title-group { display: flex; align-items: center; flex: 1; min-inline-size: 0; }
@@ -208,7 +216,16 @@ button:disabled { opacity: .51; cursor: default; }
 .picker-button .glyph { width: 13px; height: 13px; color: var(--muted); }
 .picker-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subheading { margin: 5px 0 1px; padding: 0 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; font-weight: 700; }
-.pinned-records { max-block-size: 40dvh; overflow-y: auto; margin-block: 4px; padding-top: 1px; border-radius: 7px; background: var(--quiet); }
+.pinned-records {
+  --pinned-heading-height: 23px;
+  max-block-size: 40dvh; overflow-y: auto; scroll-padding-block-start: var(--pinned-heading-height);
+  margin-block: 4px; padding-top: 1px; border-radius: 7px; background: var(--quiet);
+}
+.pinned-records > .subheading {
+  position: sticky; inset-block-start: 0; z-index: 2;
+  min-block-size: var(--pinned-heading-height); margin: 0; padding-block-start: 5px;
+  background: var(--quiet);
+}
 .pinned-records > .record-row:last-child,
 .pinned-records > [role="list"] > .record-row:last-child,
 .pinned-records > .direction-rows:last-child > .record-row:last-child { border-bottom: 0; }
@@ -802,8 +819,9 @@ a.kanban-task-source { color: var(--accent); }
   width: 100%; height: 100%; padding-inline-end: var(--terminal-glyph-overhang);
   font-variant-ligatures: none; text-size-adjust: none; -webkit-text-size-adjust: none;
 }
+.terminal-screen[data-responsive] .xterm { padding-inline-end: var(--terminal-fit-gutter, 14px); }
 /* The DOM renderer clips each row at its cell grid. Keep room for fallback
-   glyphs and fractional text advances at the right edge. Fit reserves it as padding. */
+   glyphs and fractional text advances at the right edge. */
 .terminal-panel:not([data-controlling]) .xterm { user-select: text; -webkit-user-select: text; -webkit-touch-callout: default; }
 .terminal-screen .xterm-rows > div { box-sizing: content-box; padding-inline-end: var(--terminal-glyph-overhang); }
 .terminal-screen strong { color: var(--terminal-caret); font-weight: 600; }
@@ -1573,3 +1591,6 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .message-filter-option { grid-template-columns: minmax(0, 1fr) 16px; }
 .message-filter-option[aria-checked="false"] .glyph { visibility: hidden; }
 [data-message-filter-type][hidden] { display: none !important; }
+
+.chat-math-display { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
+.chat-math-display .katex-display { width: max-content; min-width: 100%; }

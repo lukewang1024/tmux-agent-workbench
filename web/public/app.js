@@ -1,3 +1,4 @@
+import { chatMath } from './chat-math.js?v=WORKBENCH_CACHE_VERSION';
 import { messageFilterLabels, messageFilterType, readMessageFilter, saveMessageFilter } from './message-filter.js?v=WORKBENCH_CACHE_VERSION';
 import { directionDescendants, directionForest, hasTransferredExecutor } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
 import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_VERSION';
@@ -112,7 +113,10 @@ const workspaceLayout = mountWorkspaceLayout(workspace);
 const markdownOptions = { html: false, breaks: true, linkify: true };
 const markdown = window.markdownit(markdownOptions);
 const fileMarkdown = window.markdownit(markdownOptions);
+const chatMarkdown = window.markdownit(markdownOptions).use(chatMath, window.katex);
+const selectionMarkdown = window.markdownit(markdownOptions).use(chatMath, null);
 fileMarkdown.validateLink = (href) => markdown.validateLink(href) || (/^file:/i.test(href) && Boolean(workspaceLink(href)));
+chatMarkdown.validateLink = fileMarkdown.validateLink;
 let linkMode = linkPreference();
 const kanbanEmptyLanesKey = 'workbench.kanban.show-empty-lanes';
 const unfoldedTurnsKey = 'workbench.chat.unfolded-turns';
@@ -466,6 +470,7 @@ const taskList = mountTaskList(byId('task-rows'), {
   includesTask,
   writePin: (id, pinned) => api('/api/tasks/' + id + '/pin', 'POST', { pinned }),
   movePin: (edit) => api('/api/tasks/pin-order', 'POST', edit),
+  openPinMenu: showPinMoveMenu,
   openTask: (task) => selectTask(String(task.id), task.title),
   mountMenu: (row, actions, task, togglePin) =>
     itemMenu(row, (anchor, trigger) => showTaskMenu(task, togglePin, anchor, trigger), actions),
@@ -939,6 +944,8 @@ function navigate(target, node = scope) {
     return;
   }
   closeSheet();
+  pinOrder.cancel();
+  taskList.cancelPinOrder();
   toolDetails.close();
   pendingWorkspaceView = null;
   route = target;
@@ -1385,10 +1392,19 @@ function itemMenu(container, open, actions = container) {
 
 function dismissRecordMenu(root) {
   const trigger = mainSheet.invoker;
-  if (!mainSheet.isMenu || !trigger?.matches('.item-menu') || !root.contains(trigger)) return;
+  if (!mainSheet.isMenu || !trigger?.matches('.item-menu, .pin-grip') || !root.contains(trigger)) return;
   pickerSheet.close();
   mainSheet.close();
   return trigger;
+}
+
+function showPinMoveMenu(trigger, moves) {
+  if (!moves.length) return;
+  const actions = moves.map(({ before, move }) => choice(t(before ? 'movePinUp' : 'movePinDown'), '', () => {
+    mainSheet.close();
+    move();
+  }));
+  actionSheet(trigger.getAttribute('aria-label'), actions, trigger, trigger);
 }
 
 function showTaskMenu(task, togglePin, anchor, trigger) {
@@ -1833,7 +1849,7 @@ function openTerminatedHistory(item, trigger) {
         const clock = messageClock(time);
         if (clock) heading.append(' · ', clock);
         const content = make('div', 'markdown');
-        renderMarkdownContent(content, markdown.render(text || ''), t);
+        renderMarkdownContent(content, chatMarkdown.render(text || ''), t);
         row.append(heading, content);
         for (let index = 0; Number.isSafeInteger(images) && index < Math.min(images, 32); index++) {
           const image = make('img', 'chat-image');
@@ -2038,15 +2054,17 @@ agentGroups.addEventListener('drop', (event) => {
 });
 
 const pinOrder = mountPinOrder(agentGroups, {
+  onMenu: showPinMoveMenu,
   onCancel() { if (isAgentWorkspace()) paintCollection(); },
   async onMove(row, neighbor, before) {
     const node = row.dataset.pinNode;
-    const key = row.closest('.pinned-records').dataset.pinnedFor;
-    if (key !== route + '/' + node) {
+    const rack = row.closest('.pinned-records').dataset.pinnedFor;
+    const key = route + '/' + node;
+    if (!isAgentWorkspace() || !canWrite() || (rack !== key && (route !== 'agents' || rack !== 'agents/all'))
+        || pendingPinOrder.has(key)) {
       if (isAgentWorkspace()) paintCollection();
       return;
     }
-    if (pendingPinOrder.has(key)) return;
     const scope = route === 'sessions' ? 'session' : 'agent';
     const edit = { node, source: row.dataset.pinKey, target: neighbor.dataset.pinKey, before };
     pendingPinOrder.set(key, edit);
@@ -2103,6 +2121,7 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
   if (reorderable) {
     row.dataset.pinKey = item.pinOrderKey;
     row.dataset.pinNode = machine.id;
+    pinOrder.bindGrip(row.querySelector('.pin-grip'));
   }
   if (!item.sessionRecord && !item.terminatedAt) {
     if (isDirectionOwner(item, item.pane)) {
@@ -2158,6 +2177,8 @@ function paintDirectionForest(groups, pinnedScroll, forest, rackId = 'agents/all
   function append(container, entry, depth, pinnedSection = false) {
     const { machine, agent, pin, children, ownedChildren = children } = entry;
     const key = machine.id + '/' + agent.id;
+    const reorderable = !entry.dismissed && !agent.terminatedAt && pinnedSection && canWrite() && machine.state === 'online'
+      && Boolean(agent.pinOrderKey) && pinCounts.get(machine.id) > 1;
     if (!entry.dismissed) {
       const item = withMachine({
         ...agent,
@@ -2168,12 +2189,11 @@ function paintDirectionForest(groups, pinnedScroll, forest, rackId = 'agents/all
           done: ownedChildren.filter(({ agent }) => !agent.terminatedAt && agent.state === 'done').length,
         } : undefined,
       }, machine);
-      const reorderable = !agent.terminatedAt && pinnedSection && canWrite() && machine.state === 'online'
-        && Boolean(item.pinOrderKey) && pinCounts.get(machine.id) > 1;
       container.append(recordRow(item, machine, pin !== undefined, { showHost: true, pinnedSection, reorderable }));
     }
     if (children.length && (entry.dismissed || expandedTeams.has(key))) {
       const branch = make('div', 'direction-branch');
+      if (reorderable) branch.dataset.pinMember = agent.pinOrderKey;
       for (const child of children) append(branch, child, depth + 1);
       container.append(branch);
     }
@@ -2203,6 +2223,7 @@ function paintCollection() {
     return;
   }
   if (pinOrder.active) return;
+  pinOrder.cancel();
   const groups = agentGroups;
   const restoreFocus = preserveRecordListFocus(groups, dismissRecordMenu, byId('list-heading'));
   const pinnedScroll = new Map();
@@ -2326,6 +2347,8 @@ function openRecord(item, { target = route, node = scope, confirmationContext, f
   const goesBack = !opened || changesWorkspace || Boolean(backAgent) || detailBack;
   if (changesWorkspace) {
     closeSheet();
+    pinOrder.cancel();
+    taskList.cancelPinOrder();
     writeHistoryView('replaceState', { ...currentHistoryView(), ...historyView(Boolean(currentHistoryView()?.up)) });
     route = target;
     scope = node;
@@ -3883,7 +3906,7 @@ function elapsedLabel(durationMs) {
 function showMessageText(text) {
   const content = make('article', 'message-content message-text-selection');
   const template = make('template');
-  template.innerHTML = fileMarkdown.render(text);
+  template.innerHTML = selectionMarkdown.render(text);
   // Keep the rendered text, including link labels, without loading attachments.
   for (const image of template.content.querySelectorAll('img')) image.replaceWith(image.alt);
   for (const link of template.content.querySelectorAll('a')) link.removeAttribute('href');
@@ -4832,7 +4855,7 @@ function messageImages(images) {
 
 function messageContent(text, human, images = [], preview, quote) {
   const body = make('div', human ? 'message-content bubble' : 'message-content');
-  renderMarkdownContent(body, fileMarkdown.render(text), t, () => !chatSession.transcript?.selected);
+  renderMarkdownContent(body, chatMarkdown.render(text), t, () => !chatSession.transcript?.selected);
   for (const block of body.querySelectorAll('pre, table')) block.classList.add('scrollable');
   if (preview) body.prepend(preview);
   else if (images.length) body.prepend(messageImages(images));
@@ -5802,6 +5825,7 @@ function signedOn(direct = false, restoreDrafts = false) {
 }
 
 function signedOut() {
+  pinOrder.cancel();
   nextAuthGeneration();
   clearSidebarExpansion(accessView);
   accessView = null;
@@ -6537,6 +6561,8 @@ window.addEventListener('popstate', (event) => {
     if (event.state?.workbench) stripHistoryReferences();
     return;
   }
+  pinOrder.cancel();
+  taskList.cancelPinOrder();
   viewRevision++;
   pendingWorkspaceView = null;
   workspaceSearch.close();

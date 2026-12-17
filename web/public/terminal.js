@@ -51,11 +51,9 @@ function cellDimensions(xterm, size) {
   if (width > 0 && height > 0) return { width, height: height / devicePixelRatio };
 }
 
-function gridCapacity({ surface, xterm }, size, cell = cellDimensions(xterm, size)) {
+function gridCapacity({ surface, xterm, gutter }, size, cell = cellDimensions(xterm, size)) {
   if (!cell) return;
-  // The scrollbar overlays the terminal. Reserve the greater of its width
-  // and the glyph overhang rather than clipping the pane against two gutters.
-  const width = surface.clientWidth - Math.max(scrollbarWidth, size * 3.5);
+  const width = surface.clientWidth - (gutter ?? Math.max(scrollbarWidth, size * 3.5));
   return { cols: Math.floor(width / cell.width), rows: Math.floor(surface.clientHeight / cell.height) };
 }
 
@@ -280,6 +278,7 @@ export class TerminalView {
     current.surface.className = 'terminal-surface';
     xterm.open(current.surface);
     current.grid = xterm.element.querySelector('.xterm-screen');
+    current.scrollbar = xterm.element.querySelector('.xterm-scrollable-element > .scrollbar.vertical');
     if (this.#links) mountTerminalLinks(xterm, this.#options.openLink, this.#options.translate('terminalLinkFollow'));
     current.viewport = new TerminalViewport(xterm, {
       lastVisibleRow: () => {
@@ -341,8 +340,15 @@ export class TerminalView {
     });
     const selection = mountTerminalSelection(this.#screen, viewing, current.events.signal,
       () => current.xterm.modes.mouseTrackingMode !== 'none');
-    this.#screen.addEventListener('keydown', (event) => {
-      if (!viewing() || !this.#selectedText || !(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'c') return;
+    document.addEventListener('keydown', (event) => {
+      if (this.#current !== current || !viewing() || !(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'c') return;
+      const selected = document.getSelection();
+      const rows = current.grid.querySelector('.xterm-rows');
+      const inRows = selected && !selected.isCollapsed && rows?.contains(selected.anchorNode) && rows.contains(selected.focusNode);
+      const focused = document.activeElement;
+      if (!this.#screen.contains(focused) && (!inRows || focused?.matches('input, textarea, select, [contenteditable="true"]'))) return;
+      if (inRows) this.#selectedText = selected.toString();
+      if (!this.#selectedText) return;
       event.preventDefault();
       event.stopPropagation();
       void this.#copySelection();
@@ -791,16 +797,21 @@ export class TerminalView {
     const padding = getComputedStyle(this.#screen);
     const available = { clientWidth: this.#screen.clientWidth - parseFloat(padding.paddingLeft) - parseFloat(padding.paddingRight),
       clientHeight: this.#screen.clientHeight - parseFloat(padding.paddingTop) - parseFloat(padding.paddingBottom) };
-    const minimum = mobile && canResize && gridCapacity({ surface: available, xterm }, minimumMobileFontSize);
-    const tooSmall = minimum && (minimum.cols < mobileColumns || minimum.rows < minimumRows);
+    // A reflowable pane only needs the overlay scrollbar's footprint. Row
+    // padding protects glyphs inside xterm's renderer without taking columns
+    // away from the tmux grid.
+    const gutter = current.exclusiveView ? current.scrollbar?.offsetWidth || scrollbarWidth : undefined;
+    const fitting = { surface: available, xterm, fit, gutter };
+    const minimum = canResize && gridCapacity(fitting, mobile ? minimumMobileFontSize : normalFontSize);
+    const tooSmall = minimum && (minimum.cols < (mobile ? mobileColumns : minimumColumns) || minimum.rows < minimumRows);
     if (tooSmall) canResize = false;
-    const proposedMobile = mobile && canResize && gridCapacity({ surface: available, xterm }, normalFontSize);
     // The surface may temporarily retain the old grid while tmux resizes.
     // Its width is therefore an output of layout, not a reliable input.
-    const proposedDesktop = !mobile && canResize && current.exclusiveView && gridCapacity({ surface: available, xterm }, normalFontSize);
-    const proposedGrid = proposedMobile || proposedDesktop;
-    const awaitingMobileResize = proposedGrid && (proposedGrid.cols < xterm.cols || proposedGrid.rows < xterm.rows);
-    const fixedMobile = current.ready && mobile && !canResize;
+    const proposedGrid = canResize && gridCapacity(fitting, normalFontSize);
+    const awaitingResize = proposedGrid && (proposedGrid.cols < xterm.cols || proposedGrid.rows < xterm.rows);
+    const readableGrid = gridCapacity({ surface: available, xterm }, normalFontSize) || fit.proposeDimensions();
+    const fixedGrid = current.ready && !canResize && (mobile || !cellDimensions(xterm, normalFontSize) || !readableGrid
+      || xterm.cols > readableGrid.cols || xterm.rows > readableGrid.rows);
     const hint = current.scrollNotice ? (current.canControl === false ? 'terminalScrollViewOnly' : 'terminalScrollInputRequired')
       : tooSmall ? 'terminalWidthTooSmall' : current.canControl === false ? 'terminalWidthViewOnly'
       : current.panelResizable === false ? 'terminalWidthShared'
@@ -809,54 +820,54 @@ export class TerminalView {
       : !current.exclusiveView && mobile ? 'terminalWidthUnavailable'
       : current.panelResizable === undefined && (mobile || this.#options.sidePanel || !current.resizable)
         ? 'terminalWidthUnavailable' : 'terminalWidthEnableInput';
-    this.#widthHint.hidden = !fixedMobile && !current.scrollNotice;
+    this.#widthHint.hidden = !fixedGrid && !current.scrollNotice;
     if (!this.#widthHint.hidden) this.#widthHint.textContent = this.#options.translate(hint);
+    if (gutter !== undefined && gutter !== current.fitGutter) {
+      current.fitGutter = gutter;
+      xterm.element.style.setProperty('--terminal-fit-gutter', gutter + 'px');
+    }
     this.#screen.toggleAttribute('data-responsive', Boolean(current.exclusiveView && canResize));
-    this.#screen.toggleAttribute('data-fixed-grid', fixedMobile);
-    this.#screen.toggleAttribute('data-resize-pending', Boolean(awaitingMobileResize));
-    if (!fixedMobile && !awaitingMobileResize) {
+    this.#screen.toggleAttribute('data-fixed-grid', fixedGrid);
+    this.#screen.toggleAttribute('data-resize-pending', Boolean(awaitingResize));
+    if (!fixedGrid && !awaitingResize) {
       surface.style.removeProperty('width');
       surface.style.removeProperty('height');
     }
     const key = [this.#screen.clientWidth, this.#screen.clientHeight, surface.clientWidth, surface.clientHeight,
-      xterm.cols, xterm.rows, devicePixelRatio, canResize, mobile].join('/');
+      xterm.cols, xterm.rows, devicePixelRatio, canResize, mobile, gutter].join('/');
     if (current.fitKey !== key) {
       current.fitKey = key;
       current.fitTarget = undefined;
       current.viewport.layoutChanging();
       let fontSize = normalFontSize;
-      if (fixedMobile && !canResize) {
+      if (fixedGrid) {
         fontSize = normalFontSize;
       } else if (!canResize) {
         if (!cellDimensions(xterm, 20)) xterm.options.lineHeight = 1;
-        fontSize = fitGridFont(current, xterm.cols, xterm.rows, 20);
+        fontSize = Math.max(normalFontSize, fitGridFont(current, xterm.cols, xterm.rows, 20));
       } else {
         const minCols = mobile ? mobileColumns : minimumColumns;
-        let proposed = mobile ? proposedMobile : current.exclusiveView ? proposedDesktop : gridCapacity(current, normalFontSize);
+        let proposed = proposedGrid;
         if (!proposed) {
           xterm.options.lineHeight = 1;
           setFontSize(xterm, normalFontSize);
           proposed = fit.proposeDimensions();
         }
         if (proposed && (proposed.cols < minCols || proposed.rows < minimumRows)) {
-          const fitting = mobile || current.exclusiveView ? { ...current, surface: available } : current;
-          fontSize = fitGridFont(fitting, minCols, minimumRows, normalFontSize);
-          proposed = gridCapacity(fitting, fontSize) || fit.proposeDimensions();
+          const target = mobile || current.exclusiveView ? fitting : current;
+          fontSize = Math.max(mobile ? minimumMobileFontSize : normalFontSize, fitGridFont(target, minCols, minimumRows, normalFontSize));
+          proposed = gridCapacity(target, fontSize) || fit.proposeDimensions();
         }
         if (proposed) {
           current.fitTarget = {
             cols: Math.max(minCols, Math.min(360, proposed.cols)),
             rows: Math.max(minimumRows, Math.min(160, proposed.rows)),
           };
-          // Fit the old grid until tmux acknowledges the requested size.
-          if (!mobile && !current.exclusiveView && (proposed.cols < xterm.cols || proposed.rows < xterm.rows)) {
-            fontSize = fitGridFont(current, xterm.cols, xterm.rows, fontSize);
-          }
         }
       }
       setFontSize(xterm, fontSize);
       let lineHeight = 1;
-      if (!canResize && !fixedMobile && xterm.rows >= 24) {
+      if (!canResize && !fixedGrid && xterm.rows >= 24) {
         let cell = cellDimensions(xterm, fontSize);
         if (!cell) {
           xterm.options.lineHeight = 1;
@@ -873,7 +884,7 @@ export class TerminalView {
       }
       xterm.options.lineHeight = lineHeight;
     }
-    if (fixedMobile || awaitingMobileResize) this.#sizeZoomSurface(current);
+    if (fixedGrid || awaitingResize) this.#sizeZoomSurface(current);
     const dimensions = canResize && current.fitTarget;
     if (!dimensions) {
       if (!canResize) this.#revealInitial(current);

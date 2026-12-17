@@ -656,8 +656,10 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   const completedBox = await completed.boundingBox();
   await page.mouse.move(reviewGripBox.x + reviewGripBox.width / 2, reviewGripBox.y + reviewGripBox.height / 2);
   await page.mouse.down();
+  await page.mouse.move(reviewGripBox.x + reviewGripBox.width / 2 + 3, reviewGripBox.y + reviewGripBox.height / 2);
+  assert.equal(await page.locator('.pin-drag-preview').count(), 0);
   await page.mouse.move(completedBox.x + completedBox.width / 2, completedBox.y + completedBox.height * .8, { steps: 5 });
-  assert.equal(await completed.getAttribute('data-pin-drop'), 'after');
+  await completed.and(list.locator('[data-pin-drop="after"]')).waitFor();
   await Promise.all([page.waitForResponse('**/api/tasks/pin-order'), page.mouse.up()]);
   await page.reload();
   await completed.waitFor();
@@ -1113,6 +1115,7 @@ test('pinned Sessions share pointer and keyboard sorting while expanded descenda
           type, touchPoints: point ? [{ x: point[0], y: point[1] }] : [],
         });
         await touch('touchStart', start);
+        await page.locator('.pin-drag-preview').waitFor();
         await touch('touchMove', end);
         release = () => touch('touchEnd');
       } else {
@@ -1121,7 +1124,7 @@ test('pinned Sessions share pointer and keyboard sorting while expanded descenda
         await page.mouse.move(...end, { steps: 5 });
         release = () => page.mouse.up();
       }
-      assert.equal(await tree.getAttribute('data-pin-drop'), 'after');
+      await pinned.locator('.pane-tree[data-pin-drop="after"]').waitFor();
       const saved = () => page.waitForResponse((res) => res.url().endsWith('/api/pinned-session-order') && res.ok());
       await Promise.all([saved(), release()]);
       assert.deepEqual(await titles(), ['Bravo', 'Alpha']);
@@ -1136,6 +1139,173 @@ test('pinned Sessions share pointer and keyboard sorting while expanded descenda
     } finally {
       await page.close();
     }
+  }
+});
+
+test('touch can scroll from a pin grip, then lift, move, or cancel a pinned Agent', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const pins = Array.from({ length: 14 }, (_, index) => ({
+    id: 'agent-' + index, title: 'Agent ' + index, session: 'Workbench', kind: 'codex', state: 'idle',
+    pane: { key: '1.2.3.' + index, pane: '%' + index, window: '@' + index, session: '$0' },
+  }));
+  pins[0] = { ...pins[0], title: 'Inbox', session: 'Inbox', expert: true, direction: 'inbox' };
+  let snapshotMissing = false;
+  const { origin, browser, store } = await fixture(t, (method, args) => method === 'catalog' ? {
+    snapshotAvailable: !(snapshotMissing && args.fresh), agents: pins, pinnedAgents: pins,
+  } : {});
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+    reducedMotion: 'reduce', serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (type, point) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [] });
+  const center = async (locator, fraction = .5) => {
+    const { x, y, width, height } = await locator.boundingBox();
+    return { x: Math.round(x + width / 2), y: Math.round(y + height * fraction) };
+  };
+  const pinned = page.locator('.pinned-records');
+  const heading = pinned.locator(':scope > .subheading');
+  const row = (title) => pinned.locator('.record-row').filter({ has: page.getByText(title, { exact: true }) });
+  const titles = () => pinned.locator('.record-copy b').allTextContents();
+  const first = row('Agent 1');
+  const second = row('Agent 2');
+  const grip = first.getByRole('button', { name: 'Reorder Agent 1' });
+  const preview = page.locator('.pin-drag-preview');
+  await page.goto(origin + '/agents');
+  await grip.waitFor();
+  assert.equal(await row('Inbox').locator('.pin-grip').count(), 0);
+  await first.locator('.record-open').tap();
+  await page.locator('#workspace[data-mobile-view="detail"]').waitFor();
+  await page.goBack();
+  await grip.waitFor();
+
+  const swipeStart = await center(row('Agent 4').locator('.pin-grip'));
+  await touch('touchStart', swipeStart);
+  for (const delta of [25, 50, 75, 110]) {
+    await touch('touchMove', { x: swipeStart.x, y: swipeStart.y - delta });
+  }
+  assert.equal(await pinned.locator('[data-pin-dragging]').count(), 0, 'a quick swipe must not lift a pin');
+  await touch('touchEnd');
+  await page.waitForFunction(() => document.querySelector('.pinned-records').scrollTop > 30);
+  assert.ok(Math.abs((await heading.boundingBox()).y - (await pinned.boundingBox()).y) <= 1);
+  assert.deepEqual(store.pinnedOrders('agent'), {});
+
+  // Reload also stops native scroll momentum before testing a second gesture.
+  await page.reload();
+  await grip.waitFor();
+  let start = await center(grip);
+  const initialBox = await first.boundingBox();
+  await touch('touchStart', start);
+  assert.equal(await preview.count(), 0);
+  await preview.waitFor();
+  assert.equal(await preview.locator('.record-copy b').textContent(), 'Agent 1');
+  assert.equal(await preview.evaluate((element) => element.inert && getComputedStyle(element).transitionDuration === '0s'), true);
+  assert.deepEqual(await first.boundingBox(), initialBox);
+  assert.equal(await first.locator('.record-title-group').evaluate((element) => getComputedStyle(element).opacity), '0');
+  const initialPreview = await preview.boundingBox();
+  const edge = await center(pinned, .98);
+  await touch('touchMove', edge);
+  await page.waitForFunction(() => document.querySelector('.pinned-records').scrollTop > 40);
+  assert.ok(Math.abs((await preview.boundingBox()).y - initialPreview.y - (edge.y - start.y)) <= 1);
+  await touch('touchMove', await center(heading));
+  await page.waitForFunction(() => document.querySelector('.pinned-records').scrollTop === 0);
+  await page.locator('.pin-drop-line').waitFor({ state: 'hidden' });
+  // A catalog refresh may update the data, but must leave the drag's elements in place.
+  pins[3] = { ...pins[3], title: 'Updated Agent 3' };
+  await page.waitForResponse(async (res) => res.url().endsWith('/api/workspace') && res.ok()
+    && (await res.json()).nodes[0].pinnedAgents.some((pin) => pin.title === 'Updated Agent 3'));
+  assert.equal(await preview.locator('.record-copy b').textContent(), 'Agent 1');
+  assert.equal(await row('Updated Agent 3').count(), 0);
+  await touch('touchCancel');
+  await preview.waitFor({ state: 'detached' });
+  await row('Updated Agent 3').waitFor({ state: 'attached' });
+  assert.equal(await pinned.locator('[data-pin-dragging], [data-pin-drop]').count(), 0);
+  assert.deepEqual(store.pinnedOrders('agent'), {});
+
+  await pinned.evaluate((element) => { element.scrollTop = 0; });
+  start = await center(grip);
+  await touch('touchStart', start);
+  await preview.waitFor();
+  await touch('touchMove', await center(second, .8));
+  await second.and(pinned.locator('[data-pin-drop="after"]')).waitFor();
+  assert.equal(await page.locator('.pin-drop-line').isVisible(), true);
+  snapshotMissing = true;
+  await Promise.all([page.waitForResponse((res) => res.url().endsWith('/api/pinned-agent-order') && res.status() === 503),
+    touch('touchEnd')]);
+  await page.getByText('The node snapshot is unavailable.', { exact: true }).waitFor();
+  assert.deepEqual((await titles()).slice(0, 3), ['Inbox', 'Agent 1', 'Agent 2']);
+  assert.deepEqual(store.pinnedOrders('agent'), {});
+
+  snapshotMissing = false;
+  await touch('touchStart', await center(grip));
+  await preview.waitFor();
+  await touch('touchMove', await center(second, .8));
+  await second.and(pinned.locator('[data-pin-drop="after"]')).waitFor();
+  const saved = () => page.waitForResponse((res) => res.url().endsWith('/api/pinned-agent-order') && res.ok());
+  await Promise.all([saved(), touch('touchEnd')]);
+  await preview.waitFor({ state: 'detached' });
+  await page.reload();
+  await grip.waitFor();
+  assert.deepEqual((await titles()).slice(0, 3), ['Inbox', 'Agent 2', 'Agent 1']);
+  await grip.tap();
+  await Promise.all([saved(), page.locator('#sheet-body').getByRole('button', { name: 'Move up', exact: true }).tap()]);
+  assert.deepEqual((await titles()).slice(0, 3), ['Inbox', 'Agent 1', 'Agent 2']);
+});
+
+test('the Pinned heading stays within its own scrolling task section', {
+  skip: !playwright, timeout: 28_000,
+}, async (t) => {
+  const cards = Array.from({ length: 36 }, (_, index) => ({
+    id: index + 1, title: 'Test task ' + (index + 1), state: 'todo',
+  }));
+  let count = 0;
+  const { origin, browser } = await fixture(t, (method) => method === 'tasks' ? {
+    tasks: cards.map((card, index) => ({ ...card, pinned: index < count })),
+  } : {});
+  for (const mobile of [false, true]) {
+    count = 0;
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 780 }, hasTouch: mobile,
+      isMobile: mobile, colorScheme: mobile ? 'dark' : 'light', serviceWorkers: 'block' });
+    try {
+      page.setDefaultTimeout(6500);
+      if (mobile) await setToolbarSafeArea(page);
+      await page.goto(origin + '/tasks');
+      const rack = page.locator('.task-pinned');
+      const heading = rack.getByRole('heading', { name: 'Pinned' });
+      await page.locator('.task-row').first().waitFor();
+      assert.equal(await heading.count(), 0);
+      count = 1;
+      await heading.waitFor();
+      assert.equal(await rack.evaluate((element) => element.scrollHeight === element.clientHeight), true);
+
+      count = 14;
+      await rack.locator('.task-row').nth(13).waitFor({ state: 'attached' });
+      if (mobile) {
+        await rack.evaluate((element) => { element.scrollTop = 150; });
+      } else {
+        const box = await rack.boundingBox();
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        await page.mouse.wheel(0, 150);
+      }
+      await page.waitForFunction(() => document.querySelector('.task-pinned').scrollTop > 100);
+      assert.equal(await heading.evaluate((element) => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        const parent = element.parentElement;
+        return Math.abs(y - parent.getBoundingClientRect().top) <= 1
+          && document.elementFromPoint(x + width / 2, y + height / 2) === element
+          && getComputedStyle(element).backgroundColor === getComputedStyle(parent).backgroundColor
+          && getComputedStyle(element).backgroundColor !== 'rgba(0, 0, 0, 0)';
+      }), true);
+
+      const outerList = page.locator('#list .list-content');
+      await outerList.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+      const rackBox = await rack.boundingBox();
+      assert.ok(rackBox.y + rackBox.height < (await outerList.boundingBox()).y);
+      assert.equal(await outerList.evaluate((element) => {
+        const { x, y, width } = element.getBoundingClientRect();
+        return Boolean(document.elementFromPoint(x + width / 2, y + 12)?.closest('.task-row:not(.task-pinned *)'));
+      }), true);
+    } finally { await page.close(); }
   }
 });
 
@@ -4920,7 +5090,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       if (mobile) await fit.tap(); else await fit.click();
       await fit.waitFor({ state: 'hidden' });
       assert.equal(await screen.evaluate((element) => element.scrollLeft), 0);
-      if (!mobile) assert.equal(await screen.evaluate((element) => element.scrollTop), 0);
+      if (!mobile && await screen.getAttribute('data-fixed-grid') === null) assert.equal(await screen.evaluate((element) => element.scrollTop), 0);
       assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize), size.font);
 
       const alternate = Array.from({ length: pane.rows }, (_, i) => 'Alternate row ' + (i + 1));
@@ -5033,11 +5203,13 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   assert.equal(await tooltip.textContent(), 'Links');
   const tooltipBounds = await tooltip.boundingBox();
   assert.ok(tooltipBounds.width < 180 && tooltipBounds.x + tooltipBounds.width <= 1560);
+  await terminal.locator('.terminal-screen').evaluate((screen) => { screen.scrollLeft = screen.scrollWidth; });
   assert.equal(await terminal.locator('.xterm-rows > div').filter({ hasText: /WWW界$/ }).evaluate((row) => {
     const cell = row.lastElementChild.getBoundingClientRect();
     const right = Math.min(row.getBoundingClientRect().right, row.closest('.terminal-screen').getBoundingClientRect().right);
     return cell.right <= right + 0.5;
   }), true);
+  await terminal.locator('.terminal-screen').evaluate((screen) => { screen.scrollLeft = 0; });
   const nativeScreen = (await tmux('capture-pane', '-p', '-t', pane.pane)).trimEnd().split('\n');
   const webScreen = await page.evaluate(() => {
     const term = window.testTerminal;
@@ -5264,6 +5436,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await open();
   await checkScreen('First pane');
   await separator.press('Home');
+  await drag(-200);
   await page.waitForFunction(() => window.testTerminal.cols < 90);
   await enable();
   await waitForFit();
@@ -8801,7 +8974,10 @@ test('mobile Agent terminal preview reflows safely and keeps shared output reada
   assert.ok(Number(await tmux('display-message', '-p', '-t', id, '#{pane_width}')) < 80);
   await tmux('send-keys', '-t', id, "i=0; while [ \"$i\" -lt 150 ]; do i=$((i + 1)); printf 'preview-%03d\\n' \"$i\"; done", 'Enter');
   await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 70);
+  await screen.getByText('preview-150', { exact: true }).waitFor();
   await page.waitForFunction(() => window.testTerminal.buffer.active.viewportY === window.testTerminal.buffer.active.baseY);
+  await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
+  await settleTerminalLayout(page);
   const bottom = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
   const box = await screen.boundingBox();
   const touch = await page.context().newCDPSession(page);
@@ -8974,7 +9150,7 @@ test('mobile fitted Terminal swipes reach interactive applications and respect i
   await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).tap();
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   inputs.length = 0;
-  const unavailable = page.getByText('Enable input to scroll this interactive screen.', { exact: true });
+  const unavailable = page.getByText('Pan to view the screen. Enable input to scroll within the application.', { exact: true });
   for (let attempt = 0; attempt < 8 && !await unavailable.isVisible(); attempt++) {
     await swipe(3 + attempt);
     await settleTerminalLayout(page);
@@ -9025,7 +9201,7 @@ test('mobile touch scroll reaches an interactive program through real tmux', {
   await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y + 100 }] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-  await page.getByText('Enable input to scroll this interactive screen.', { exact: true }).waitFor();
+  await page.getByText('Pan to view the screen. Enable input to scroll within the application.', { exact: true }).waitFor();
   await assert.rejects(readFile(received), { code: 'ENOENT' });
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
   await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
@@ -9164,7 +9340,7 @@ test('exclusive mobile tmux view fits while read-only and restores on close', { 
   await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [copyPoint] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...copyPoint, y: copyPoint.y + 120 }] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-  await page.getByText('Enable input to scroll this interactive screen.', { exact: true }).waitFor();
+  await page.getByText('Pan to view the screen. Enable input to scroll within the application.', { exact: true }).waitFor();
   assert.equal(Number(await tmux('display-message', '-p', '-t', id, '#{scroll_position}')), copyBefore,
     'viewing a tmux copy-mode screen must not send scroll commands');
   await tmux('send-keys', '-t', id, '-X', 'cancel');
@@ -9396,6 +9572,157 @@ test('related task cards support desktop and touch navigation in the board and w
   }
 });
 
+test('a shared large alternate-screen grid stays readable and pans without input', { skip: !playwright, timeout: 60_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-readable-grid-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const id = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'fixture', '-x', '318', '-y', '75', '/bin/sh', '-i');
+  await tmux('split-window', '-h', '-p', '17', '-t', id, 'sleep 300');
+  await tmux('send-keys', '-t', id, "printf '\\033[?1049hREADABLE-ALTERNATE'; cat", 'Enter');
+  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{alternate_on}'), '1'));
+  const pane = (await local.panes()).find((item) => item.pane === id);
+  const session = { id: pane.session, title: 'Large shared grid', pane,
+    windows: [{ id: pane.window, index: pane.windowIndex, title: 'Shell', panes: (await local.panes()).filter((item) => item.window === pane.window) }] };
+  const calls = [];
+  const original = local.request.bind(local);
+  local.request = (method, args) => {
+    if (['input', 'scroll', 'resize'].includes(method)) calls.push(method);
+    return ['open', 'read', 'resize', 'close', 'input', 'scroll'].includes(method) ? original(method, args) : {};
+  };
+  const { origin, browser } = await fixture(t, undefined, { local });
+  const agent = { id: 'large-grid-agent', title: 'Large grid agent', kind: 'codex', state: 'idle', chat: true, conversation: 'terminal', pane };
+  for (const [mobile, preview] of [[false, false], [true, false], [false, true], [true, true]]) {
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(8000);
+    try {
+      await page.addInitScript(() => { Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+        Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+      } }); });
+      await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [agent] }] } }));
+      await page.goto(origin + (preview ? '/agents' : '/sessions'));
+      await page.evaluate(() => { window.gridFrames = []; const tick = () => { const x = window.testTerminal; if (x?.element) window.gridFrames.push({ font: x.options.fontSize, visibility: getComputedStyle(x.element).visibility }); requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
+      if (preview) {
+        await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+        if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').click();
+        else { await page.locator('#chat-menu').filter({ visible: true }).first().click(); await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click(); }
+      } else {
+        await page.locator('#groups').getByText(session.title, { exact: true }).click();
+        await page.locator('#groups .pane-row').first().click();
+      }
+      const screen = page.locator(preview ? '#link-panel .terminal-screen' : '#term-screen');
+      await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
+      await page.waitForFunction(() => window.gridFrames.some((frame) => frame.visibility === 'visible'));
+      assert.ok(await page.evaluate(() => window.testTerminal.options.fontSize >= 13), 'fixed large grid remains readable');
+      assert.ok(await page.evaluate(() => window.gridFrames.filter((frame) => frame.visibility === 'visible').every((frame) => frame.font >= 13)), 'no small visible first frame');
+      assert.equal(await screen.getAttribute('data-fixed-grid'), '');
+      assert.ok(await screen.evaluate((el) => el.scrollWidth > el.clientWidth && el.scrollHeight > el.clientHeight));
+      await screen.evaluate((el) => el.scrollTo(0, 0));
+      const box = await screen.boundingBox();
+      if (mobile) {
+        const touch = await page.context().newCDPSession(page);
+        const point = { x: box.x + 200, y: box.y + 200, id: 1 };
+        await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+        await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, x: point.x - 120, y: point.y - 120 }] });
+        await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      } else {
+        await page.mouse.move(box.x + 120, box.y + 120);
+        await page.mouse.wheel(120, 120);
+      }
+      await page.waitForFunction((selector) => { const el = document.querySelector(selector); return el.scrollLeft > 0 && el.scrollTop > 0; }, preview ? '#link-panel .terminal-screen' : '#term-screen');
+      await page.evaluate(() => { window.continuousFonts = []; window.recordFonts = true; const tick = () => { if (!window.recordFonts) return; window.continuousFonts.push(window.testTerminal.options.fontSize); requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
+      const actions = preview ? previewActions(page) : sessionActions(page);
+      await actions.getByRole('button', { name: 'Full screen', exact: true }).click();
+      await page.waitForTimeout(250);
+      if (mobile) { await page.setViewportSize({ width: 700, height: 390 }); await page.waitForTimeout(250); }
+      await actions.getByRole('button', { name: 'Exit full screen', exact: true }).click();
+      await page.waitForTimeout(350);
+      const fonts = await page.evaluate(() => { window.recordFonts = false; return window.continuousFonts; });
+      assert.ok(fonts.length > 5 && fonts.every((font) => font >= 13), 'fullscreen and rotation never flash a tiny font');
+      const sizes = await screen.evaluate((el) => new Promise((resolve) => {
+        const samples = []; const start = performance.now();
+        const tick = () => { samples.push([el.clientWidth, el.clientHeight, el.scrollWidth, el.scrollHeight].join('x'));
+          if (performance.now() - start < 350) requestAnimationFrame(tick); else resolve(samples); };
+        requestAnimationFrame(tick);
+      }));
+      assert.ok(sizes.length > 5 && new Set(sizes).size === 1, 'fixed grid and scrollbar dimensions settle without oscillation');
+      assert.deepEqual(calls, [], 'Viewing never sends input, mouse scroll or resize to a shared pane');
+      assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'), `${pane.cols}x${pane.rows}`);
+    } finally { await page.close(); }
+  }
+});
+
+test('Mermaid preview tabs use the shared flowchart icon in full and compact layouts', { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'diagram-fixture', title: 'Diagram fixture', kind: 'codex', state: 'idle', chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555', pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 850 }, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    await page.route('**/api/**', (route) => {
+      switch (new URL(route.request().url()).pathname) {
+        case '/api/session': return route.continue();
+        case '/api/workspace': return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent] }] } });
+        case '/api/history': return route.fulfill({ json: { messages: [{ id: 1, role: 'assistant', text: '```mermaid\nflowchart LR\n A --> B\n```' }], before: null } });
+        default: return route.fulfill({ json: {} });
+      }
+    });
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const open = page.getByRole('button', { name: 'Preview diagram', exact: true });
+      if (mobile) await open.tap(); else await open.click();
+      const tab = page.locator('#link-tabs').getByRole('tab', { name: 'Mermaid diagram' });
+      await tab.waitFor();
+      assert.equal(await tab.locator('use').getAttribute('href'), '#icon-grouped-sort');
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+        assert.equal(await tab.locator('svg').evaluate((icon) => getComputedStyle(icon).color), await tab.evaluate((el) => getComputedStyle(el).color));
+      }
+      const slot = page.locator('.link-tab-slot');
+      await slot.evaluate((el) => { el.style.flex = '0 0 90px'; el.style.maxWidth = '90px'; });
+      await page.locator('.link-tab-slot[data-compact]').waitFor();
+      const trigger = page.locator('#link-tab-trigger');
+      assert.equal(await trigger.locator('.link-tab-kind use').getAttribute('href'), '#icon-grouped-sort');
+      if (mobile) await trigger.tap(); else await trigger.click();
+      assert.equal(await page.locator('.link-tab-options').getByRole('button', { name: 'Mermaid diagram', exact: true }).locator('use').getAttribute('href'), '#icon-grouped-sort');
+    } finally { await page.close(); }
+  }
+});
+
+test('older remote terminal capabilities preserve a readable fixed grid', { skip: !playwright, timeout: 20_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1200, height: 700 }, serviceWorkers: 'block' });
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 264, rows: 74,
+    windowName: 'Shell', windowIndex: 0, index: 0, owned: true };
+  const session = { id: pane.session, title: 'Old remote grid', pane, agentCount: 0,
+    windows: [{ id: pane.window, index: 0, title: 'Shell', panes: [pane] }] };
+  const packets = [];
+  await page.addInitScript(() => { Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+    Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+  } }); });
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'old-remote', name: 'Old remote', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    socket.onMessage((message) => packets.push(JSON.parse(message)));
+    socket.send(JSON.stringify({ initial: Buffer.from('Old remote screen').toString('base64'), cols: 264, rows: 74, control: null, canControl: false }));
+  });
+  try {
+    await page.goto(origin + '/sessions');
+    await page.locator('#groups').getByText(session.title, { exact: true }).click();
+    if (!await page.locator('#groups .pane-row').count()) await page.locator('#groups .session-toggle').click();
+    await page.locator('#groups .pane-row').first().click();
+    const screen = page.locator('#term-screen');
+    await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
+    assert.equal(await screen.getAttribute('data-fixed-grid'), '');
+    assert.ok(await page.evaluate(() => window.testTerminal.options.fontSize >= 13));
+    assert.ok(await screen.evaluate((el) => el.scrollWidth > el.clientWidth && el.scrollHeight > el.clientHeight));
+    assert.ok(packets.every(({ type }) => !['resize', 'input', 'scroll'].includes(type)));
+  } finally { await page.close(); }
+});
+
 test('responsive tmux terminal keeps a stable grid and visible history scrollbar', { skip: !playwright, timeout: 80_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-stability-'));
   const socket = join(directory, 'tmux.sock');
@@ -9536,8 +9863,15 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
       await page.locator('#groups .pane-row').click();
       await sessionActions(page).getByRole('button', { name: 'Enable input' }).waitFor();
       await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 60);
+      await page.locator('#term-screen .terminal-initial').waitFor({ state: 'detached' });
+      await settleTerminalLayout(page);
       await page.waitForTimeout(500);
-      let grid = await page.locator('#term-screen .xterm-screen').boundingBox();
+      const visibleGrid = () => page.locator('#term-screen .xterm-screen').evaluate((element) => {
+        const grid = element.getBoundingClientRect();
+        const screen = element.closest('.terminal-screen').getBoundingClientRect();
+        return { x: Math.max(grid.x, screen.x), y: Math.max(grid.y, screen.y) };
+      });
+      let grid = await visibleGrid();
       const touch = mobile ? await page.context().newCDPSession(page) : null;
       async function selectText(id) {
         if (mobile) {
@@ -9566,6 +9900,21 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
           await page.mouse.move(grid.x + 80, grid.y + 150);
           await page.mouse.wheel(0, -250);
         }
+      }
+      if (!mobile) {
+        const immediate = await page.evaluate(() => {
+          document.activeElement.blur();
+          const rows = document.querySelector('#term-screen .xterm-rows');
+          const walker = document.createTreeWalker(rows, NodeFilter.SHOW_TEXT);
+          let node; while ((node = walker.nextNode()) && !node.textContent.trim()) {}
+          const range = document.createRange(); range.selectNodeContents(node);
+          const selected = getSelection(); selected.removeAllRanges(); selected.addRange(range);
+          const text = selected.toString();
+          document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true, cancelable: true }));
+          return text;
+        });
+        assert.ok(immediate, 'the immediate copy probe has a real selection');
+        assert.equal(await page.evaluate(() => window.copiedText), immediate, 'copy reads a fresh DOM selection even before selectionchange');
       }
       const selected = await selectText(1);
       if (!mobile) {
@@ -9613,7 +9962,7 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
       await page.waitForFunction(() => window.testTerminal.buffer.active.type === 'alternate');
       await page.waitForFunction(() => !document.querySelector('#term-screen').hasAttribute('data-history'));
       await scroll(5);
-      await page.getByText('Enable input to scroll this interactive screen.', { exact: true }).waitFor();
+      await page.getByText('Pan to view the screen. Enable input to scroll within the application.', { exact: true }).waitFor();
       assert.deepEqual(calls, []);
       await tmux('send-keys', '-l', '-t', id, "printf '\\033[?1049l'");
       await tmux('send-keys', '-t', id, 'Enter');
@@ -9623,7 +9972,7 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
         const columns = await page.evaluate(() => window.testTerminal.cols);
         await page.setViewportSize({ width: 700, height: 390 });
         await page.waitForFunction((before) => window.testTerminal.cols > before, columns);
-        grid = await page.locator('#term-screen .xterm-screen').boundingBox();
+        grid = await visibleGrid();
         await selectText(7);
         assert.deepEqual(calls, [], 'landscape selection stays local');
       }
@@ -9690,6 +10039,130 @@ test('Sessions and Agent previews reveal the first terminal frame at the real tm
       assert.ok(await screen.evaluate((element) => element.classList.contains('scrollable')));
     } finally { await page.close(); }
     await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}'), '0'), { timeout: 5000, interval: 50 });
+  }
+});
+
+test('mobile terminal entries use the available character grid at a readable size', { skip: !playwright, timeout: 60_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-mobile-terminal-width-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const program = `
+    stty -echo
+    draw() {
+      set -- $(stty size)
+      printf '\\033[?1049h\\033[2J\\033[H工作台基建 CJK\\r\\n'
+      printf '\\033[2;1H\\033[47m%*s\\033[0m' "$2" ''
+      printf '\\033[3;1H'
+      n=$(( $2 - 2 )); while [ "$n" -gt 1 ]; do printf '宽'; n=$(( n - 2 )); done
+      if [ "$n" -eq 1 ]; then printf 'W'; fi
+      printf '界\\033[4;1H终端状态 %s×%s\\033[5;1H' "$2" "$1"
+    }
+    trap draw WINCH
+    draw
+    while :; do IFS= read -r line; done
+  `;
+  const id = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'fixture', '-x', '38', '-y', '18', '/bin/sh', '-c', program);
+  const [pane] = await local.panes();
+  const title = 'Mobile width fixture';
+  const session = { id: pane.session, title, pane, windows: [{ id: pane.window, index: pane.windowIndex, title, panes: [pane] }] };
+  const agent = { id: 'fixture', title, kind: 'claude', state: 'idle', chat: true, conversation: 'terminal', pane };
+  const resizeRequests = [];
+  const original = local.request.bind(local);
+  local.request = (method, args) => {
+    if (method === 'resize') resizeRequests.push([args.cols, args.rows]);
+    return ['open', 'read', 'resize', 'close', 'input', 'scroll'].includes(method) ? original(method, args) : {};
+  };
+  const { origin, browser } = await fixture(t, undefined, { local });
+  const geometry = () => tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}');
+  const measured = [];
+  for (const side of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: 360, height: 780 }, isMobile: true, hasTouch: true,
+      deviceScaleFactor: side ? 3 : 2.75, serviceWorkers: 'block' });
+    try {
+      await page.addInitScript(() => {
+        Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+          Object.defineProperty(window, 'Terminal', { value: class extends Terminal {
+            constructor(options) { super(options); window.testTerminal = this; }
+          } });
+        } });
+        const visual = window.visualViewport;
+        const visualHeight = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height').get;
+        Object.defineProperty(visual, 'height', { get: () => visualHeight.call(visual) - (window.testImeInset || 0) });
+      });
+      await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online',
+        snapshotAvailable: true, sessions: [session], agents: [agent] }] } }));
+      await page.goto(origin + (side ? '/agents' : '/sessions'));
+      await page.locator('#groups').getByText(title, { exact: true }).click();
+      if (side && !await page.locator('#chat-header-terminal').isVisible()) {
+        await page.locator('#chat-menu').filter({ visible: true }).first().click();
+        await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+      } else if (side) await page.locator('#chat-header-terminal').click();
+      else await page.locator('#groups .pane-row').click();
+      const terminal = page.locator(side ? '#link-panel .side-terminal' : '#detail .terminal-panel');
+      const screen = terminal.locator('.terminal-screen');
+      const actions = side ? previewActions(page) : sessionActions(page);
+      await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
+      const snapshot = async (phase, changed = () => true) => {
+        let sizes;
+        await t.waitFor(async () => {
+          sizes = await screen.evaluate((element) => {
+            const xterm = window.testTerminal;
+            const grid = xterm.element.querySelector('.xterm-screen');
+            const row = [...grid.querySelectorAll('.xterm-rows > div')].find((line) => /界$/.test(line.textContent));
+            const rect = grid.getBoundingClientRect();
+            const fitRight = element.getBoundingClientRect().right - parseFloat(getComputedStyle(element).paddingRight);
+            const rowRange = document.createRange();
+            if (row?.lastChild) rowRange.selectNodeContents(row.lastChild);
+            return { cols: xterm.cols, rows: xterm.rows, font: xterm.options.fontSize, dpr: devicePixelRatio,
+              viewport: [visualViewport.width, visualViewport.height], inner: [innerWidth, innerHeight],
+              fontFamily: xterm.options.fontFamily, scrollbar: xterm.element.querySelector('.scrollbar.vertical')?.offsetWidth,
+              grid: [rect.width, rect.height], usableWidth: fitRight - rect.left, spare: fitRight - rect.right,
+              edge: row ? rowRange.getBoundingClientRect().right - fitRight : null,
+              text: xterm.buffer.active.getLine(xterm.buffer.active.baseY + 3)?.translateToString(true),
+              covered: getComputedStyle(xterm.element).visibility !== 'visible',
+              fixed: element.hasAttribute('data-fixed-grid') };
+          });
+          assert.equal(await geometry(), `${sizes.cols}x${sizes.rows}`);
+          assert.equal(sizes.text, `终端状态 ${sizes.cols}×${sizes.rows}`);
+          assert.notEqual(sizes.edge, null);
+          assert.ok(changed(sizes));
+        }, { timeout: 7000, interval: 60 });
+        t.diagnostic(JSON.stringify({ entry: side ? 'preview' : 'sessions', phase, ...sizes }));
+        measured.push(sizes);
+        return sizes;
+      };
+      const viewing = await snapshot('Viewing');
+      await actions.getByRole('button', { name: 'Enable input' }).click();
+      await actions.getByRole('button', { name: 'Release input' }).waitFor();
+      const controlling = await snapshot('Controlling', (size) => size.rows < viewing.rows);
+      assert.equal(controlling.cols, viewing.cols);
+      const input = terminal.locator('[data-terminal-form] input');
+      await input.focus();
+      await page.evaluate(() => { window.testImeInset = 260; visualViewport.dispatchEvent(new Event('resize')); });
+      const ime = await snapshot('keyboard viewport', (size) => size.rows < controlling.rows);
+      assert.equal(ime.cols, viewing.cols);
+      assert.ok(ime.rows < controlling.rows);
+      await page.evaluate(() => { window.testImeInset = 0; visualViewport.dispatchEvent(new Event('resize')); });
+      await actions.getByRole('button', { name: 'Full screen', exact: true }).click();
+      const fullscreen = await snapshot('full screen', (size) => size.rows > ime.rows && size.usableWidth > controlling.usableWidth);
+      await page.setViewportSize({ width: 780, height: 360 });
+      await snapshot('landscape', (size) => size.cols > fullscreen.cols && size.rows < fullscreen.rows);
+      await actions.getByRole('button', { name: 'Exit full screen', exact: true }).click();
+      await page.setViewportSize({ width: 360, height: 780 });
+      await snapshot('portrait restored', (size) => size.cols === controlling.cols && size.rows === controlling.rows);
+      await actions.getByRole('button', { name: 'Release input' }).click();
+      await actions.getByRole('button', { name: 'Enable input' }).waitFor();
+    } finally { await page.close(); }
+    await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}'), '0'));
+  }
+  assert.ok(resizeRequests.length > 0);
+  for (const size of measured) {
+    assert.ok(!size.covered && !size.fixed && size.font >= 13);
+    assert.ok(size.edge <= 1, 'the last CJK glyph fits inside the screen');
+    assert.ok(size.spare >= 0 && size.spare < size.scrollbar + 2 + size.grid[0] / size.cols, JSON.stringify(size));
   }
 });
 

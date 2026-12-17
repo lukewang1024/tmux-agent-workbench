@@ -1,7 +1,7 @@
 import { openCodeSessionId } from './opencode-session.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
 import { isIP } from 'node:net';
@@ -16,6 +16,7 @@ import { agentCloseReview, agentsClosedBy, directionClosePlan, directionCloseRoo
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
+import { publicationFor } from './agent-rules.mjs';
 import { hasThread, stripGoalContext, workbenchHistoryMessages } from './history.mjs';
 import { loadLocale, renderDocument } from './i18n.mjs';
 import { legacyLaunchFallback, nativeLaunchProfile, normalizeLaunchOptions } from './launch-options.mjs';
@@ -34,16 +35,17 @@ import { AccessAudit, IngressLimits, RequestTraffic, auditActor, auditRoute, bro
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
 import { makeInstanceIcon } from './instance-icon.mjs';
 import { profiles } from './instances.mjs';
-import { WorkspaceCatalog, orderedSessionPins, withAssistantTitles } from './workspace-catalog.mjs';
+import { WorkspaceCatalog, orderedAgentPins, orderedSessionPins, withAssistantTitles } from './workspace-catalog.mjs';
 import { Favorites } from './favorites.mjs';
 import { validAbsolutePreviewPath, validRelativePreviewPath } from './file-preview.mjs';
 
 const run = promisify(execFile);
-const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
+const browserModules = ['chat-math.js', 'access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-filter.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-links.js', 'terminal-viewport.js', 'terminal-selection.js', 'terminal-zoom.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
+const mathFonts = (await readdir(new URL('node_modules/katex/dist/fonts/', import.meta.url))).filter((name) => name.endsWith('.woff2')).sort();
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
@@ -90,6 +92,9 @@ const assets = new Map([
   ['/vendor/fit.js', ['node_modules/@xterm/addon-fit/lib/addon-fit.js', 'text/javascript; charset=utf-8']],
   ['/vendor/terminal-unicode.js',
     ['node_modules/@xterm/addon-unicode-graphemes/lib/addon-unicode-graphemes.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/katex.js', ['node_modules/katex/dist/katex.min.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/katex.css', ['node_modules/katex/dist/katex.min.css', 'text/css; charset=utf-8']],
+  ...mathFonts.map((name) => ['/vendor/fonts/' + name, ['node_modules/katex/dist/fonts/' + name, 'font/woff2']]),
   ['/vendor/markdown-it.js', ['node_modules/markdown-it/dist/browser/markdown-it.umd.min.js', 'text/javascript; charset=utf-8']],
   ['/vendor/readability.js', ['node_modules/@mozilla/readability/Readability.js', 'text/javascript; charset=utf-8']],
   ['/vendor/highlight.js', ['node_modules/@highlightjs/cdn-assets/highlight.min.js', 'text/javascript; charset=utf-8']],
@@ -176,6 +181,7 @@ async function cachedAssets(locale, palettes, app) {
   script.data = Buffer.from(script.data.toString().replace('WORKBENCH_LOCALE', () => JSON.stringify({ language, messages })));
   const worker = loaded.get('/sw.js');
   worker.data = Buffer.from(worker.data.toString()
+    .replace('WORKBENCH_MATH_FONTS', () => JSON.stringify(mathFonts.map((name) => '/vendor/fonts/' + name)))
     .replace('WORKBENCH_BROWSER_MODULES', () => JSON.stringify(browserModules.map((name) => '/' + name)))
     .replace('WORKBENCH_PROVIDER_ASSETS', () => JSON.stringify([...loaded.keys()].filter((path) => path.startsWith('/providers/'))))
     .replace("'WORKBENCH_WORKSPACE_PATH'", () => JSON.stringify(workspacePathPattern.source)));
@@ -967,6 +973,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
       limitAuth(client);
       return json(res, store.enroll((await body(req)).invite), 201);
     }
+    if (path === '/node/rules' && method === 'GET') {
+      const record = authenticateNode(req);
+      limits.consume('rules.node', record.id, 30);
+      const publication = publicationFor(store.directory, record);
+      res.setHeader('cache-control', 'no-store');
+      if (!publication) return res.writeHead(204).end();
+      return json(res, publication);
+    }
     if (path === '/node/tasks') {
       if (!tasks || method !== 'POST') throw new Failure(404, 'Page not found.');
       if (req.headersDistinct.origin) throw new Failure(403, 'Shared task requests require the connector.');
@@ -1277,17 +1291,25 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const machine = node(grantNode(session, id, true));
       const catalog = await machine.request('catalog', { hidden: [], fresh: true });
       grantNode(session, id, true);
+      if (catalog.snapshotAvailable === false || catalog.catalogStale) throw new Failure(503, 'The node snapshot is unavailable.');
+      const shared = pinScope === 'agent' && typeof catalog.sharedPinOrder === 'boolean';
+      // Gateway-owned orders must stay synchronous from this read through the write.
+      // Native orders are moved relative to the latest order under Core's file lock.
       const savedOrder = store.pinnedOrders(pinScope)[id];
-      const current = pinScope === 'session' ? orderedSessionPins(catalog, savedOrder) : await catalogs.agentPins(machine, catalog, savedOrder);
-      const ordered = placePin(current, { source, target, before });
-      if (ordered === current) throw new Failure(409, `Pinned ${scopeName}s changed. Refresh and try again.`);
+      const current = shared ? await catalogs.agentPins(machine, catalog, savedOrder)
+        : (pinScope === 'session' ? orderedSessionPins : orderedAgentPins)(catalog, savedOrder);
+      const active = current.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []);
+      if (!active.includes(source) || !active.includes(target)) {
+        throw new Failure(409, `Pinned ${scopeName}s changed. Refresh and try again.`);
+      }
       grantNode(session, id, true);
       if (catalogNode(id) !== machine) throw new Failure(503, 'The node is offline or has not been paired.');
-      if (pinScope === 'agent' && typeof catalog.sharedPinOrder === 'boolean') {
-        const active = current.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []);
+      if (shared) {
         await machine.request('move-pinned-agent', { active, source, target, before });
       } else {
-        store.writePinnedOrder(pinScope, id, ordered.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []));
+        const order = new Set(Array.isArray(savedOrder) ? savedOrder : []);
+        for (const key of active) order.add(key);
+        store.writePinnedOrder(pinScope, id, placePin([...order], { source, target, before }, (key) => key));
       }
       catalogs.invalidate(id);
       return json(res, {});
@@ -1914,7 +1936,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
           const peer = new RemoteNode(ws, () => {
             catalogs.forget(id, peer);
             if (remote.get(id) === peer) remote.delete(id);
-          }, current);
+          }, current, () => {
+            limits.consume('rules.node', id, 30);
+            return publicationFor(store.directory, record);
+          });
           remote.set(id, peer);
           peer.heartbeat = true;
           ws.on('pong', () => { peer.heartbeat = true; });

@@ -29,6 +29,10 @@ const agent = {
 };
 const conversation = [
   'Private response',
+  String.raw`公式 \(x^2\) 与 $y_1$`,
+  String.raw`\[
+\frac{1}{2} + \underbrace{a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a}_{long}
+\]`,
   '![Chat image](' + tracker + '/chat.png)',
   '[![Linked chat image](' + tracker + '/linked.png)](https://elsewhere.example/)',
   '![Inline attachment](data:image/png;base64,' + image + ')',
@@ -1111,3 +1115,39 @@ test('browser discards private content if its signed-in session changes in anoth
     await assertCleared(page);
     assert.deepEqual(errors, []);
   });
+
+
+test('chat formulas render in desktop and touch history with safe offline assets', { skip: !playwright, timeout: 30000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  for (const options of [{}, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: 'dark' }]) {
+    const client = await browserFixture(browser, origin, options);
+    await client.context.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.copiedMath = text; } } }));
+    const { page, errors } = await client.page();
+    await openChat(page, origin);
+    const content = page.locator('#messages');
+    assert.equal(await content.locator('.katex').count(), 3);
+    assert.equal(await content.locator('.chat-math-display .katex-display').count(), 1);
+    assert.equal(await content.locator('.chat-math-display').evaluate(e => e.scrollWidth > e.clientWidth), true);
+    assert.equal(await page.evaluate(() => document.fonts.check('16px KaTeX_Main')), true);
+    const paragraph = content.locator('[data-history-id="2"] .message-content > p').filter({ hasText: '公式' });
+    if (options.hasTouch) {
+      await paragraph.scrollIntoViewIfNeeded();
+      const box = await paragraph.boundingBox();
+      const cdp = await client.context.newCDPSession(page);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }] });
+      await page.locator('#overlay[data-drawer][open] > .sheet').waitFor();
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await cdp.detach();
+      await page.locator('#overlay').getByRole('button', { name: 'Select text', exact: true }).tap();
+      const source = await page.locator('.message-text-selection').innerText();
+      assert.ok(source.includes(String.raw`\(x^2\)`));
+    } else {
+      await paragraph.click({ button: 'right' });
+      await page.locator('#overlay').getByRole('button', { name: 'Copy Markdown' }).click();
+      await page.waitForFunction(() => window.copiedMath);
+      assert.ok((await page.evaluate(() => window.copiedMath)).includes(String.raw`\(x^2\)`));
+    }
+    assert.deepEqual(errors, []);
+    await client.context.close();
+  }
+});

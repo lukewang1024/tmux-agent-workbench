@@ -2,7 +2,7 @@ import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 function tabIcon(source) {
-  return ({ terminal: 'terminal', file: 'file', skill: 'select-text', diagram: 'preview-panel' })[source.kind] || 'link';
+  return ({ terminal: 'terminal', file: 'file', skill: 'select-text', diagram: 'grouped-sort' })[source.kind] || 'link';
 }
 
 function bindMiddleClose(element, close) {

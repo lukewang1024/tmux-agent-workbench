@@ -705,6 +705,23 @@ test('completion notifications only add observed working-to-done transitions', (
   assert.deepEqual(tracker.observe(completed), { added: [], removed: [] });
 });
 
+test('Codex history keeps math backslashes in submitted and received text', async (t) => {
+  const directory = await scratch(t);
+  const session = 'c5a27de3-936f-446e-9de1-797eaa1cfc01';
+  const target = join(directory, 'sessions', '2026', '01', '01');
+  await mkdir(target, { recursive: true });
+  const text = String.raw`inline \(x^2\)
+\[\frac{1}{2}\]`;
+  const message = (role) => ({ type: 'response_item', payload: { type: 'message', role,
+    content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] } });
+  await writeFile(join(target, 'rollout-date-' + session + '.jsonl'),
+    [{ type: 'session_meta', payload: { id: session } }, message('user'), message('assistant')]
+      .map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const page = await new History(directory).page(session);
+  assert.deepEqual(page.messages.map((row) => row.text), [text, text]);
+  assert.equal(normalizeHistoryMessage(page.messages[0]).text, text);
+});
+
 test('Codex history is tied to an exact rollout and only returns visible text', async (t) => {
   const directory = await scratch(t);
   const session = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
@@ -2377,6 +2394,42 @@ test('the gateway migrates legacy pin keys once and uses the native order on ref
   assert.deepEqual(await order(), ['Inbox', 'Alpha', 'Bravo']);
   assert.equal(migrations, 1);
   assert.deepEqual(store.pinnedOrders('agent'), { local: legacy });
+});
+
+test('simultaneous moves of legacy Agent pins compose against the saved order', async (t) => {
+  const directory = await scratch(t);
+  const store = new Store(directory);
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'first-browser' }, { id: 'second-browser' }]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = ['first-browser', 'second-browser'].map((id) => auth.issueSession(id).split(';')[0]);
+  const [alpha, bravo, charlie, delta, absent] = [4, 5, 6, 7, 8].map((id) => 'pane/1.2.3.' + id);
+  const pins = [alpha, bravo, charlie, delta].map((key) => ({ id: key, pane: { key: key.slice(5) } }));
+  store.writePinnedOrder('agent', 'local', [alpha, bravo, charlie, delta, absent]);
+  store.writePinnedOrder('agent', 'peer', [bravo, alpha]);
+  const bothReading = Promise.withResolvers();
+  let reads = 0;
+  const local = { cleanup() {}, close() {}, async request(method, args) {
+    assert.equal(method, 'catalog');
+    if (args.fresh) {
+      if (++reads === 2) bothReading.resolve();
+      await bothReading.promise;
+    }
+    return { snapshotAvailable: true, pinnedAgents: pins };
+  } };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const move = (source, target, cookie) => fetch(address + '/api/pinned-agent-order', {
+    method: 'POST', headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ node: 'local', source, target, before: true }),
+  });
+  const results = await Promise.all([move(delta, charlie, cookies[0]), move(bravo, alpha, cookies[1])]);
+  assert.deepEqual(results.map(({ status }) => status), [200, 200]);
+  assert.deepEqual(new Store(directory).pinnedOrders('agent'), { local: [bravo, alpha, delta, charlie, absent], peer: [bravo, alpha] });
+  pins.splice(3, 1);
+  assert.equal((await move(delta, alpha, cookies[0])).status, 409);
+  assert.deepEqual(store.pinnedOrders('agent').local, [bravo, alpha, delta, charlie, absent]);
 });
 
 test('Kanban notifications become task cards while quotations stay as user text', () => {

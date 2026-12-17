@@ -51,10 +51,10 @@ function withoutRetainedSessions(catalog) {
   };
 }
 
-function orderedAgentPins(pins, savedOrder, shared = false) {
+export function orderedAgentPins(catalog, savedOrder, shared = false) {
   const fixed = [];
   const other = [];
-  for (const { fixedPin, ...pin } of pins) {
+  for (const { fixedPin, ...pin } of catalog.pinnedAgents || []) {
     if (pin.session === 'Inbox' && (isDirectionOwner(pin) || fixedPin)) {
       fixed.push({ ...pin, fixedPin: true, pinOrderKey: undefined });
       continue;
@@ -81,7 +81,7 @@ export class WorkspaceCatalog {
 
   async agentPins(machine, catalog, savedOrder) {
     const pins = catalog.pinnedAgents || [];
-    if (typeof catalog.sharedPinOrder !== 'boolean') return orderedAgentPins(pins, savedOrder);
+    if (typeof catalog.sharedPinOrder !== 'boolean') return orderedAgentPins(catalog, savedOrder);
     if (catalog.sharedPinOrder) this.#migrations.delete(machine);
     if (!catalog.sharedPinOrder && catalog.snapshotAvailable !== false && Array.isArray(savedOrder) && savedOrder.length) {
       // A legacy Web build can know a thread alias that was absent in Core.
@@ -96,9 +96,9 @@ export class WorkspaceCatalog {
           if (this.#migrations.get(machine) === seeding) this.#migrations.delete(machine);
         });
       }
-      return orderedAgentPins(pins, await seeding, true);
+      return orderedAgentPins(catalog, await seeding, true);
     }
-    return orderedAgentPins(pins, undefined, true);
+    return orderedAgentPins(catalog, undefined, true);
   }
 
   confirmClose(id, target) {
