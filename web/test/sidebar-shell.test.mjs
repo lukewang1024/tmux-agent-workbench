@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { LocalNode } from '../tmux.mjs';
+import { workbenchState } from '../state.mjs';
 
 const run = promisify(execFile);
 
@@ -32,18 +35,116 @@ test('side shell is isolated from the Agent and reused by verified identity', as
   await assert.rejects(node.sidebarShell({ ...input, agent: 'wrong' }), /Agent changed/);
   const peer = new LocalNode({ socket });
   peer.catalog = node.catalog;
-  const original = node.openLockedSidebarShell.bind(node);
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  node.openLockedSidebarShell = async (entry) => { entered.resolve(); await release.promise; return original(entry); };
-  const first = node.sidebarShell(input);
-  await entered.promise;
-  try { await assert.rejects(peer.sidebarShell(input), /request is in progress/); }
-  finally { release.resolve(); }
-  assert.equal((await first).key, shell.key);
+  const socketId = createHash('sha256').update(socket).digest('hex').slice(0, 16);
+  const lock = join(workbenchState, 'sidebar-shell-' + socketId + '-' + agentPane.key + '.lock');
+  t.after(() => rm(lock, { force: true }));
+  const holder = spawn('python3', ['-u', '-c', 'import fcntl,sys; f=open(sys.argv[1],"a+"); fcntl.flock(f,fcntl.LOCK_EX); print("ready",flush=True); sys.stdin.read()', lock], { stdio: ['pipe', 'pipe', 'inherit'] });
+  await once(holder.stdout, 'data');
+  await assert.rejects(peer.sidebarShell(input), /request is in progress/);
+  holder.kill('SIGKILL');
+  await once(holder, 'exit');
   assert.equal((await peer.sidebarShell(input)).key, shell.key);
+  const legacy = lock.slice(0, -'.lock'.length);
+  await mkdir(legacy);
+  try {
+    await assert.rejects(peer.sidebarShell(input), /previous side terminal request/);
+    assert.ok((await stat(legacy)).isDirectory());
+  } finally { await rm(legacy, { recursive: true }); }
   await tmux('kill-pane', '-t', shell.pane);
   const replacement = await node.sidebarShell(input);
   assert.notEqual(replacement.key, shell.key);
   assert.equal(replacement.sidebarShellFor, agentPane.key);
+});
+
+test('killing the gateway during creation preserves one registered shell across restart', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'wb-side-shell-crash-'));
+  const socket = join(dir, 'tmux.sock');
+  const marker = join(dir, 'creating');
+  const tmux = (...args) => run('tmux', ['-S', socket, ...args]);
+  const tmuxPath = (await run('which', ['tmux'])).stdout.trim();
+  t.after(async () => { await tmux('kill-server').catch(() => {}); await rm(dir, { recursive: true, force: true }); });
+  await tmux('new-session', '-d', '-s', 'fixture', '-x', '120', '-y', '40', '-c', dir);
+  const node = new LocalNode({ socket });
+  const [agentPane] = await node.panes();
+  node.catalog = async () => ({ agents: [{ id: 'agent', pane: agentPane }] });
+  const input = { agent: 'agent', pane: agentPane.key, session: agentPane.session };
+  const socketId = createHash('sha256').update(socket).digest('hex').slice(0, 16);
+  const lock = join(workbenchState, 'sidebar-shell-' + socketId + '-' + agentPane.key + '.lock');
+  t.after(() => rm(lock, { force: true }));
+  const { writeFile, chmod } = await import('node:fs/promises');
+  const shim = join(dir, 'tmux');
+  await writeFile(shim, '#!/bin/sh\ncase " $* " in *" if-shell "*) printf ready > "$WB_TEST_MARKER"; sleep 2;; esac\nexec "$WB_TEST_TMUX" "$@"\n');
+  await chmod(shim, 0o700);
+  const moduleUrl = new URL('../tmux.mjs', import.meta.url).href;
+  const script = `import { LocalNode } from ${JSON.stringify(moduleUrl)}; const node = new LocalNode({socket: process.env.WB_TEST_SOCKET}); const pane = (await node.panes())[0]; node.catalog = async () => ({agents: [{id:'agent', pane}]}); await node.sidebarShell({agent:'agent', pane:pane.key, session:pane.session});`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, PATH: dir + ':' + process.env.PATH, WB_TEST_SOCKET: socket, WB_TEST_MARKER: marker, WB_TEST_TMUX: tmuxPath }, stdio: ['ignore', 'ignore', 'ignore'] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  await t.waitFor(async () => { const { access } = await import('node:fs/promises'); await access(marker); }, { timeout: 10000, interval: 50 });
+  child.kill('SIGKILL');
+  await once(child, 'exit');
+  await assert.rejects(node.sidebarShell(input), /request is in progress/);
+  await t.waitFor(async () => assert.equal((await node.panes()).filter((item) => item.sidebarShellFor === agentPane.key).length, 1), { timeout: 10000, interval: 100 });
+  const recovered = await node.sidebarShell(input);
+  assert.notEqual(recovered.pane, agentPane.pane);
+  assert.equal((await node.panes()).filter((item) => item.sidebarShellFor === agentPane.key).length, 1);
+});
+
+test('a killed lock helper cannot race its still-running tmux command', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'wb-side-helper-crash-'));
+  const socket = join(dir, 'tmux.sock');
+  const marker = join(dir, 'helper-pid');
+  const tmux = (...args) => run('tmux', ['-S', socket, ...args]);
+  const tmuxPath = (await run('which', ['tmux'])).stdout.trim();
+  t.after(async () => { await tmux('kill-server').catch(() => {}); await rm(dir, { recursive: true, force: true }); });
+  await tmux('new-session', '-d', '-s', 'fixture', '-x', '120', '-y', '40', '-c', dir);
+  const node = new LocalNode({ socket });
+  const [agentPane] = await node.panes();
+  node.catalog = async () => ({ agents: [{ id: 'agent', pane: agentPane }] });
+  const input = { agent: 'agent', pane: agentPane.key, session: agentPane.session };
+  const socketId = createHash('sha256').update(socket).digest('hex').slice(0, 16);
+  const lock = join(workbenchState, 'sidebar-shell-' + socketId + '-' + agentPane.key + '.lock');
+  t.after(() => rm(lock, { force: true }));
+  const { writeFile, chmod, readFile } = await import('node:fs/promises');
+  const shim = join(dir, 'tmux');
+  await writeFile(shim, '#!/bin/sh\ncase " $* " in *" if-shell "*) printf "%s" "$PPID" > "$WB_TEST_MARKER"; sleep 3;; esac\nexec "$WB_TEST_TMUX" "$@"\n');
+  await chmod(shim, 0o700);
+  const moduleUrl = new URL('../tmux.mjs', import.meta.url).href;
+  const script = `import { LocalNode } from ${JSON.stringify(moduleUrl)}; const node = new LocalNode({socket: process.env.WB_TEST_SOCKET}); const pane = (await node.panes())[0]; node.catalog = async () => ({agents: [{id:'agent', pane}]}); await node.sidebarShell({agent:'agent', pane:pane.key, session:pane.session});`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, PATH: dir + ':' + process.env.PATH, WB_TEST_SOCKET: socket, WB_TEST_MARKER: marker, WB_TEST_TMUX: tmuxPath }, stdio: ['ignore', 'ignore', 'ignore'] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  let helperPid;
+  await t.waitFor(async () => { helperPid = Number(await readFile(marker, 'utf8')); assert.ok(helperPid > 1); }, { timeout: 10000, interval: 50 });
+  process.kill(helperPid, 'SIGKILL');
+  await assert.rejects(node.sidebarShell(input), /request is in progress/);
+  await t.waitFor(async () => assert.equal((await node.panes()).filter((item) => item.sidebarShellFor === agentPane.key).length, 1), { timeout: 10000, interval: 100 });
+  const recovered = await node.sidebarShell(input);
+  assert.notEqual(recovered.pane, agentPane.pane);
+  assert.equal((await node.panes()).filter((item) => item.sidebarShellFor === agentPane.key).length, 1);
+});
+
+test('a changed pane order aborts creation without tagging another pane', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'wb-side-pane-order-'));
+  const socket = join(dir, 'tmux.sock');
+  const marker = join(dir, 'pending');
+  const tmux = (...args) => run('tmux', ['-S', socket, ...args]);
+  const tmuxPath = (await run('which', ['tmux'])).stdout.trim();
+  t.after(async () => { await tmux('kill-server').catch(() => {}); await rm(dir, { recursive: true, force: true }); });
+  const base = (await tmux('new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'fixture', '-x', '160', '-y', '50', '-c', dir)).stdout.trim();
+  const owner = (await tmux('split-window', '-d', '-P', '-F', '#{pane_id}', '-t', base)).stdout.trim();
+  const node = new LocalNode({ socket });
+  const agentPane = (await node.panes()).find((pane) => pane.pane === owner);
+  node.catalog = async () => ({ agents: [{ id: 'agent', pane: agentPane }] });
+  const socketId = createHash('sha256').update(socket).digest('hex').slice(0, 16);
+  const lock = join(workbenchState, 'sidebar-shell-' + socketId + '-' + agentPane.key + '.lock');
+  t.after(() => rm(lock, { force: true }));
+  const { writeFile, chmod, access } = await import('node:fs/promises');
+  const shim = join(dir, 'tmux');
+  await writeFile(shim, '#!/bin/sh\ncase " $* " in *" if-shell "*) printf ready > "$WB_TEST_MARKER"; sleep 2;; esac\nexec "$WB_TEST_TMUX" "$@"\n');
+  await chmod(shim, 0o700);
+  node.env = { ...node.env, PATH: dir + ':' + process.env.PATH, WB_TEST_MARKER: marker, WB_TEST_TMUX: tmuxPath };
+  const pending = node.sidebarShell({ agent: 'agent', pane: agentPane.key, session: agentPane.session });
+  await t.waitFor(() => access(marker), { timeout: 10000, interval: 50 });
+  await tmux('split-window', '-d', '-t', base);
+  await assert.rejects(pending, /Agent changed/);
+  assert.equal((await node.panes()).filter((pane) => pane.sidebarShellFor).length, 0);
 });

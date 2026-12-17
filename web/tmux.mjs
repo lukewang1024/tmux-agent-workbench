@@ -2591,40 +2591,34 @@ export class LocalNode {
     const socketId = createHash('sha256').update(serverSocket).digest('hex').slice(0, 16);
     const lock = join(workbenchState, 'sidebar-shell-' + socketId + '-' + entry.pane.key);
     mkdirSync(workbenchState, { recursive: true, mode: 0o700 });
-    try { mkdirSync(lock, { mode: 0o700 }); }
-    catch (error) {
-      if (error.code === 'EEXIST') throw new Failure(409, 'Another side terminal request is in progress. Try again; if this persists, ask an administrator to clear the interrupted request.');
-      throw error;
-    }
-    try { return await this.openLockedSidebarShell(entry); }
-    finally { await rmdir(lock); }
+    return this.openLockedSidebarShell(entry, serverSocket, lock);
   }
 
-  async openLockedSidebarShell(entry) {
+  async openLockedSidebarShell(entry, serverSocket, lock) {
     const location = (pane) => pane.session + ':' + pane.window + '.' + pane.pane;
     const owner = await this.verify(entry.pane, location(entry.pane));
     if (owner.session !== entry.pane.session || owner.window !== entry.pane.window) {
       throw new Failure(409, 'The Agent changed sessions. Refresh and try again.');
     }
-    const candidates = (await this.panes()).filter((item) => item.session === owner.session && item.window === owner.window
-      && item.owned && item.sidebarShellFor === owner.key);
-    if (candidates.length > 1) throw new Failure(409, 'More than one side terminal exists. Close the extra terminal and retry.');
-    if (candidates.length) {
-      const existing = await this.verify(candidates[0], location(candidates[0]));
-      return { ...existing, cwd: (await this.tmux(['display-message', '-p', '-t', existing.pane, '#{pane_current_path}'])).trimEnd() };
-    }
-    const created = await this.create(true, owner.session, owner.key);
+    let result;
     try {
-      await this.verify(owner, location(owner));
-      await this.tmux(['set-option', '-p', '-t', created.pane, '@pane_role', 'tool', ';',
-        'set-option', '-p', '-t', created.pane, '@workbench_web_tool_for', owner.key, ';',
-        'set-option', '-p', '-t', created.pane, '@workbench_sidebar_shell_for', owner.key]);
-      const verified = await this.verify(created, location(created));
-      return { ...verified, cwd: (await this.tmux(['display-message', '-p', '-t', verified.pane, '#{pane_current_path}'])).trimEnd() };
-    } catch (error) {
-      await this.verify(created).then(() => this.tmux(['kill-pane', '-t', created.pane])).catch(() => {});
-      throw error;
+      const helper = fileURLToPath(new URL('./sidebar-shell-create.py', import.meta.url));
+      const { stdout } = await run('python3', [helper, serverSocket, lock, owner.key, owner.session, owner.window, owner.pane],
+        { env: this.env, timeout: 30000, maxBuffer: 65536 });
+      result = JSON.parse(stdout);
+    } catch {
+      throw new Failure(503, 'The side terminal is unavailable. Check this machine and try again.');
     } finally { this.recentSnapshot = null; }
+    if (result.error === 'busy') throw new Failure(409, 'Another side terminal request is in progress. Try again.');
+    if (result.error === 'legacy_lock') throw new Failure(409, 'A previous side terminal request may still be active. Ask an administrator to check its lock.');
+    if (result.error === 'duplicates') throw new Failure(409, 'More than one side terminal exists. Close the extra terminal and retry.');
+    if (result.error === 'changed') throw new Failure(409, 'The Agent changed. Refresh and try again.');
+    if (!/^%\d+$/.test(result.pane || '')) throw new Failure(503, 'The side terminal is unavailable. Check this machine and try again.');
+    const created = (await this.panes()).find((pane) => pane.pane === result.pane && pane.session === owner.session
+      && pane.window === owner.window && pane.sidebarShellFor === owner.key && pane.owned);
+    if (!created) throw new Failure(409, 'The side terminal changed. Reopen it.');
+    const verified = await this.verify(created, location(created));
+    return { ...verified, cwd: (await this.tmux(['display-message', '-p', '-t', verified.pane, '#{pane_current_path}'])).trimEnd() };
   }
 
   async create(split, session, anchor, name) {
