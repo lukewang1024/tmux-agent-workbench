@@ -1,4 +1,7 @@
 //! Node-local publication and per-session reading receipts for Workbench rules.
+mod peer;
+
+pub use peer::{apply_publication, peer_status, peer_sync};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -10,7 +13,7 @@ const MAX_PACK: u64 = 16 * 1024;
 const PACK_FILE: &str = "agent-rules.json";
 const AUDIENCE_FILE: &str = "agent-rules-audience.json";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Publication {
     schema: u32,
@@ -21,13 +24,15 @@ struct Publication {
 struct Pack {
     version: String,
     text: String,
+    peer: Option<peer::Binding>,
 }
 
 impl Pack {
     fn load(paths: &Paths) -> Result<Option<Self>, String> {
-        private_config::<Publication>(&paths.config_dir.join(PACK_FILE))?
-            .map(Self::compile)
-            .transpose()
+        if let Some(source) = private_config::<Publication>(&paths.config_dir.join(PACK_FILE))? {
+            return Self::compile(source).map(Some);
+        }
+        peer::load(paths)
     }
 
     fn compile(source: Publication) -> Result<Self, String> {
@@ -52,7 +57,17 @@ impl Pack {
             "## Workbench Executor autonomy\n\n{executor}\n\n## Workbench Owner coordination\n\n{owner}\n"
         );
         let version = format!("{:x}", Sha256::digest(text.as_bytes()));
-        Ok(Self { version, text })
+        Ok(Self {
+            version,
+            text,
+            peer: None,
+        })
+    }
+
+    fn node(&self) -> &str {
+        self.peer
+            .as_ref()
+            .map_or("local", |peer| peer.node.as_str())
     }
 }
 
@@ -153,7 +168,7 @@ enum Status {
 
 #[derive(Deserialize, Serialize)]
 struct Receipt {
-    direction: Uuid,
+    direction: Option<Uuid>,
     recipient: Recipient,
     id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,9 +186,9 @@ struct Receipt {
 }
 
 impl Receipt {
-    fn new(direction: Uuid, recipient: &Recipient, id: Uuid) -> Self {
+    fn new(direction: impl Into<Option<Uuid>>, recipient: &Recipient, id: Uuid) -> Self {
         Self {
-            direction,
+            direction: direction.into(),
             recipient: recipient.clone(),
             id,
             attempted_at: None,
@@ -209,12 +224,11 @@ impl Receipt {
 type Receipts = Vec<Receipt>;
 
 fn release_dir(paths: &Paths, server: &ServerIdentity, pack: &Pack) -> PathBuf {
-    paths
-        .state_dir
-        .join("agent-rules")
-        .join("local")
-        .join(&server.key)
-        .join(&pack.version)
+    let directory = pack.peer.as_ref().map_or_else(
+        || paths.state_dir.join("agent-rules").join("local"),
+        |binding| binding.directory(paths),
+    );
+    directory.join(&server.key).join(&pack.version)
 }
 
 fn receipt_file(paths: &Paths, server: &ServerIdentity, pack: &Pack, thread: Uuid) -> PathBuf {
@@ -230,11 +244,16 @@ fn at() -> u64 {
         .as_millis() as u64
 }
 
-fn message(pack: &Pack, direction: Uuid, thread: Uuid, receipt: Uuid) -> Result<String, String> {
+fn message(
+    pack: &Pack,
+    direction: impl Into<Option<Uuid>>,
+    thread: Uuid,
+    receipt: Uuid,
+) -> Result<String, String> {
     MessageEnvelope::new(
         receipt,
         MessageSender::workbench(),
-        MessageAddress { node: Some("local".into()), direction: Some(direction), thread: Some(thread) },
+        MessageAddress { node: Some(pack.node().into()), direction: direction.into(), thread: Some(thread) },
         MessageContent::RulesVersion { digest: pack.version.clone() },
         pack.text.clone(),
         Some(format!(
@@ -255,10 +274,44 @@ fn managed(pane: &PaneRole, group: &[PaneRole], direction: Uuid) -> bool {
     pane.direction == direction.to_string() && (pane.is_expert() || pane.owner(group).is_some())
 }
 
+fn find_recipient_pane(
+    tmux: &Tmux,
+    pack: &Pack,
+    target: &crate::model::TmuxTarget,
+    direction: Option<Uuid>,
+) -> Result<Option<PaneRole>, String> {
+    let session = &target.session_id;
+    let (_, current) = session_info(tmux, session)?;
+    if Uuid::parse_str(&current).ok() != direction {
+        return Ok(None);
+    }
+    if pack.peer.is_none() {
+        let Some(direction) = direction else {
+            return Ok(None);
+        };
+        if !local_direction(tmux, session, direction)? {
+            return Ok(None);
+        }
+    } else if direction.is_some() && owner_close_marker(tmux, session)? == current {
+        return Ok(None);
+    }
+    let group = panes(tmux, session)?;
+    Ok(group
+        .iter()
+        .find(|pane| {
+            !pane.dead
+                && pane.pane == target.pane_id
+                && pane.window == target.window_id
+                && (pack.peer.is_some()
+                    || direction.is_some_and(|value| managed(pane, &group, value)))
+        })
+        .cloned())
+}
+
 fn hook_capable(kind: AgentKind) -> bool {
     matches!(
         kind,
-        AgentKind::Codex | AgentKind::Claude | AgentKind::Opencode
+        AgentKind::Codex | AgentKind::Claude | AgentKind::Opencode | AgentKind::Trae
     )
 }
 
@@ -321,22 +374,16 @@ pub(crate) fn hook_context(
     };
     let server = ServerIdentity::from_socket(snapshot.server.clone().into())
         .map_err(|err| err.to_string())?;
-    let tmux = Tmux::new(server.clone());
-    let Ok(direction) = Uuid::parse_str(&session_info(&tmux, &agent.target.session_id)?.1) else {
-        return Ok(None);
-    };
-    if !ApprovedAudience::load(paths, &pack)?.is_some_and(|scope| scope.includes(direction))
-        || !local_direction(&tmux, &agent.target.session_id, direction)?
-    {
+    if pack.peer.as_ref().is_some_and(|peer| !peer.owns(&server)) {
         return Ok(None);
     }
-    let group = panes(&tmux, &agent.target.session_id)?;
-    if !group.iter().any(|pane| {
-        pane.pane == agent.target.pane_id
-            && pane.window == agent.target.window_id
-            && !pane.dead
-            && managed(pane, &group, direction)
-    }) || Session::by_thread(paths, snapshot, session.thread).is_none()
+    let tmux = Tmux::new(server.clone());
+    let direction = Uuid::parse_str(&session_info(&tmux, &agent.target.session_id)?.1).ok();
+    if find_recipient_pane(&tmux, &pack, &agent.target, direction)?.is_none()
+        || (pack.peer.is_none()
+            && !ApprovedAudience::load(paths, &pack)?
+                .is_some_and(|scope| direction.is_some_and(|direction| scope.includes(direction))))
+        || Session::by_thread(paths, snapshot, session.thread).is_none()
     {
         return Ok(None);
     }
@@ -378,10 +425,11 @@ fn withholding_context(receipts: &Receipts, recipient: &Recipient) -> bool {
 fn observed_message(
     receipts: &Receipts,
     pack: &Pack,
-    direction: Uuid,
+    direction: impl Into<Option<Uuid>>,
     thread: Uuid,
     prompt: Option<&str>,
 ) -> Result<Option<Uuid>, String> {
+    let direction = direction.into();
     let Some(prompt) = prompt.filter(|text| text.starts_with("[Workbench message] ")) else {
         return Ok(None);
     };
@@ -396,7 +444,13 @@ fn observed_message(
     Ok(None)
 }
 
-fn record_observation(receipts: &mut Receipts, direction: Uuid, recipient: &Recipient, id: Uuid) {
+fn record_observation(
+    receipts: &mut Receipts,
+    direction: impl Into<Option<Uuid>>,
+    recipient: &Recipient,
+    id: Uuid,
+) {
+    let direction = direction.into();
     if let Some(entry) = receipts.iter_mut().find(|entry| {
         entry.direction == direction && entry.recipient == *recipient && entry.id == id
     }) {
@@ -453,7 +507,10 @@ fn self_receipt(
     paths: &Paths,
     server: &ServerIdentity,
     pack: &Pack,
-) -> Result<(Uuid, Uuid, Recipient, PathBuf), String> {
+) -> Result<(Option<Uuid>, Uuid, Recipient, PathBuf), String> {
+    if pack.peer.is_some() {
+        return peer::self_receipt(paths, server, pack);
+    }
     let caller = caller_context(paths, server)?;
     let direction =
         Uuid::parse_str(&caller.identity.direction).map_err(|error| error.to_string())?;
@@ -483,7 +540,7 @@ fn self_receipt(
         .ok_or("the calling Agent no longer owns this thread")?;
     let recipient = Recipient::of(session.agent).ok_or("Agent process unavailable")?;
     let file = receipt_file(paths, server, pack, thread);
-    Ok((direction, thread, recipient, file))
+    Ok((Some(direction), thread, recipient, file))
 }
 
 pub fn read(paths: &Paths, server: &ServerIdentity) -> Result<String, String> {
@@ -526,7 +583,7 @@ pub fn acknowledge(
             .ok_or("no matching receipt for the calling Agent process and thread")?;
         entry.delivered_at.get_or_insert_with(at);
         let read_at = *entry.read_at.get_or_insert_with(at);
-        Ok(json!({ "version": version, "node": "local", "thread": thread, "read_at": read_at }))
+        Ok(json!({ "version": version, "node": pack.node(), "thread": thread, "read_at": read_at }))
     })
 }
 
@@ -550,7 +607,7 @@ fn audience(
 
 #[derive(Serialize)]
 struct Row {
-    direction: Uuid,
+    direction: Option<Uuid>,
     pane: Option<String>,
     role: Option<&'static str>,
     thread: Option<Uuid>,
@@ -585,9 +642,10 @@ impl From<&Receipt> for Evidence {
 
 fn latest_receipt<'a>(
     receipts: &'a Receipts,
-    direction: Uuid,
+    direction: impl Into<Option<Uuid>>,
     recipient: &Recipient,
 ) -> Option<&'a Receipt> {
+    let direction = direction.into();
     receipts
         .iter()
         .filter(|entry| entry.direction == direction && entry.recipient == *recipient)
@@ -600,6 +658,71 @@ fn latest_receipt<'a>(
                 entry.attempted_at,
             )
         })
+}
+
+struct Scan<'a> {
+    paths: &'a Paths,
+    server: &'a ServerIdentity,
+    pack: &'a Pack,
+    current: &'a Snapshot,
+    capabilities: HashMap<String, bool>,
+    remaining: u16,
+}
+
+impl Scan<'_> {
+    fn inspect(&mut self, row: &mut Row, pane: &PaneRole) -> Result<(), String> {
+        let Some(session) = Session::by_pane(self.paths, self.current, pane).filter(|session| {
+            Session::by_thread(self.paths, self.current, session.thread).is_some()
+        }) else {
+            if row.kind.is_some_and(|kind| !hook_capable(kind)) {
+                row.state = Status::Unsupported;
+                row.reason = Some("no_supported_transport");
+            }
+            return Ok(());
+        };
+        let Some(recipient) = Recipient::of(session.agent) else {
+            return Ok(());
+        };
+        let direction = row.direction;
+        row.thread = Some(session.thread);
+        row.recipient = Some(recipient.clone());
+        let file = receipt_file(self.paths, self.server, self.pack, session.thread);
+        let receipts: Receipts = crate::state_file::read(&file)?;
+        (row.state, row.reason) =
+            if let Some(entry) = latest_receipt(&receipts, direction, &recipient) {
+                row.evidence = Some(entry.into());
+                entry.status()
+            } else if withholding_context(&receipts, &recipient) {
+                (Status::Pending, Some("prior_process_enqueue_unresolved"))
+            } else if let Some(reason) = queue_readiness(&session, &mut self.capabilities) {
+                let state = if matches!(
+                    reason,
+                    "no_verified_queue" | "no_supported_transport" | "foreign_codex_backend"
+                ) {
+                    Status::Unsupported
+                } else {
+                    Status::Pending
+                };
+                (state, Some(reason))
+            } else if self.remaining == 0 {
+                (Status::Pending, Some("eligible_for_queue"))
+            } else {
+                self.remaining -= 1;
+                let result = enqueue(
+                    self.paths,
+                    self.server,
+                    self.pack,
+                    direction,
+                    &session,
+                    &recipient,
+                    &file,
+                )?;
+                let receipts = crate::state_file::read::<Receipts>(&file)?;
+                row.evidence = latest_receipt(&receipts, direction, &recipient).map(Evidence::from);
+                result
+            };
+        Ok(())
+    }
 }
 
 pub fn synchronize(
@@ -615,8 +738,14 @@ pub fn synchronize(
     let audience = audience(paths, &pack, own, approved)?;
     bind_open_resumes(&mut caller.snapshot);
     let tmux = Tmux::new(server.clone());
-    let mut remaining = limit;
-    let mut capabilities = HashMap::new();
+    let mut scan = Scan {
+        paths,
+        server,
+        pack: &pack,
+        current: &caller.snapshot,
+        capabilities: HashMap::new(),
+        remaining: if dry_run { 0 } else { limit },
+    };
     let mut rows = Vec::new();
     let mut present = HashSet::new();
     let mut excluded_nonagent_panes = 0;
@@ -666,7 +795,7 @@ pub fn synchronize(
                 continue;
             }
             let mut row = Row {
-                direction,
+                direction: Some(direction),
                 pane: Some(pane.pane.clone()),
                 role: Some(if pane.role() == Role::Subagent {
                     "executor"
@@ -683,58 +812,8 @@ pub fn synchronize(
             if pane.dead || candidate.is_none_or(|agent| agent.exited) {
                 row.state = Status::Offline;
                 row.reason = Some("agent_exited");
-            } else if let Some(session) =
-                Session::by_pane(paths, &caller.snapshot, pane).filter(|session| {
-                    Session::by_thread(paths, &caller.snapshot, session.thread).is_some()
-                })
-                && let Some(recipient) = Recipient::of(session.agent)
-            {
-                row.thread = Some(session.thread);
-                row.recipient = Some(recipient.clone());
-                let file = receipt_file(paths, server, &pack, session.thread);
-                let receipts: Receipts = crate::state_file::read(&file)?;
-                (row.state, row.reason) = match latest_receipt(&receipts, direction, &recipient) {
-                    Some(entry) => {
-                        row.evidence = Some(entry.into());
-                        entry.status()
-                    }
-                    None if withholding_context(&receipts, &recipient) => {
-                        (Status::Pending, Some("prior_process_enqueue_unresolved"))
-                    }
-                    None => {
-                        let reason = queue_readiness(&session, &mut capabilities);
-                        if let Some(reason) = reason {
-                            let state = if matches!(
-                                reason,
-                                "no_verified_queue"
-                                    | "no_supported_transport"
-                                    | "foreign_codex_backend"
-                            ) {
-                                Status::Unsupported
-                            } else {
-                                Status::Pending
-                            };
-                            (state, Some(reason))
-                        } else if dry_run || remaining == 0 {
-                            (Status::Pending, Some("eligible_for_queue"))
-                        } else {
-                            remaining -= 1;
-                            let result = enqueue(
-                                paths, server, &pack, direction, pane, &session, &recipient, &file,
-                            )?;
-                            let receipts = crate::state_file::read::<Receipts>(&file)?;
-                            row.evidence = latest_receipt(&receipts, direction, &recipient)
-                                .map(Evidence::from);
-                            result
-                        }
-                    }
-                };
-            } else if row
-                .kind
-                .is_some_and(|kind| !hook_capable(kind) && kind != AgentKind::Trae)
-            {
-                row.state = Status::Unsupported;
-                row.reason = Some("no_supported_transport");
+            } else {
+                scan.inspect(&mut row, pane)?;
             }
             rows.push(row);
         }
@@ -749,7 +828,7 @@ pub fn synchronize(
                 *state = json!({
                     "node": "local", "server": server.key, "version": pack.version,
                     "direction": direction, "observed_at": at(), "offline": !present.contains(direction),
-                    "targets": rows.iter().filter(|row| row.direction == *direction).collect::<Vec<_>>(),
+                    "targets": rows.iter().filter(|row| row.direction == Some(*direction)).collect::<Vec<_>>(),
                 });
                 Ok(())
             })?;
@@ -758,7 +837,8 @@ pub fn synchronize(
     Ok(json!({
         "version": pack.version, "node": "local", "server": server.key,
         "audience": audience, "unobserved_directions": unobserved, "targets": rows,
-        "enqueue_attempts": limit - remaining, "excluded_nonagent_panes": excluded_nonagent_panes,
+        "enqueue_attempts": if dry_run { 0 } else { limit - scan.remaining },
+        "excluded_nonagent_panes": excluded_nonagent_panes,
     }))
 }
 
@@ -837,13 +917,11 @@ fn native_queue_supported(executable: &str) -> bool {
         })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn enqueue(
     paths: &Paths,
     server: &ServerIdentity,
     pack: &Pack,
-    direction: Uuid,
-    pane: &PaneRole,
+    direction: Option<Uuid>,
     session: &Session<'_>,
     recipient: &Recipient,
     file: &Path,
@@ -851,13 +929,8 @@ fn enqueue(
     let mut latest = snapshot(paths, server)?;
     bind_open_resumes(&mut latest);
     let tmux = Tmux::new(server.clone());
-    if !local_direction(&tmux, &pane.session, direction)? {
-        return Ok((Status::Pending, Some("direction_changed")));
-    }
-    let group = panes(&tmux, &pane.session)?;
-    let Some(current) = group
-        .iter()
-        .find(|row| row.pane == pane.pane && managed(row, &group, direction))
+    let Some(current) = find_recipient_pane(&tmux, pack, &session.agent.target, direction)?
+        .as_ref()
         .and_then(|row| Session::by_pane(paths, &latest, row))
         .filter(|current| {
             current.thread == session.thread
@@ -884,7 +957,10 @@ fn enqueue(
     let receipt = Uuid::new_v4();
     let body = message(pack, direction, current.thread, receipt)?;
     let started = crate::state_file::update(file, |receipts: &mut Receipts| {
-        if withholding_context(receipts, recipient) {
+        if !require_pack(paths)
+            .is_ok_and(|current| current.version == pack.version && current.peer == pack.peer)
+            || withholding_context(receipts, recipient)
+        {
             return Ok(false);
         }
         let mut entry = Receipt::new(direction, recipient, receipt);
@@ -957,6 +1033,21 @@ struct CatalogNode {
     catalog_stale: bool,
     #[serde(default)]
     agents: Vec<CatalogAgent>,
+    rules: Option<PeerReport>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerReport {
+    schema: u32,
+    node: String,
+    enrolled: u64,
+    state: String,
+    version: Option<String>,
+    revision: Option<u64>,
+    #[serde(default)]
+    counts: HashMap<String, usize>,
+    checked_at: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -995,6 +1086,8 @@ struct NodeObservation {
     #[serde(default)]
     inactive_agents: usize,
     targets: Vec<CatalogAgent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules: Option<PeerReport>,
 }
 
 pub fn observe_nodes(
@@ -1011,7 +1104,7 @@ pub fn observe_nodes(
     let path = release_dir(paths, server, &pack).join(format!("gateway-{gateway_port}.json"));
     crate::state_file::update(&path, |previous: &mut NodeInventory| {
         if previous.observed_at <= observed_at {
-            *previous = node_inventory(catalog, &approved, previous);
+            *previous = node_inventory(catalog, &approved, previous, &pack.version);
             previous.observed_at = observed_at;
         }
         Ok(json!({ "version": pack.version, "gateway_port": gateway_port, "inventory": previous }))
@@ -1056,6 +1149,7 @@ fn node_inventory(
     catalog: GatewayCatalog,
     approved: &HashSet<Uuid>,
     previous: &NodeInventory,
+    version: &str,
 ) -> NodeInventory {
     let in_scope = |agent: &CatalogAgent| {
         agent
@@ -1071,7 +1165,17 @@ fn node_inventory(
         .map(|node| {
             let last = previous.nodes.iter().find(|entry| entry.node == node.id);
             let fresh = node.snapshot_available && !node.catalog_stale;
+            let report = node.rules.filter(|report| {
+                report.schema == 1 && report.node == node.id && report.enrolled > 0
+            });
+            let installed = report.as_ref().is_some_and(|report| {
+                report.state == "installed" && report.version.as_deref() == Some(version)
+            });
             let (state, reason) = match (node.state.as_str(), fresh) {
+                ("online", true) if installed => (Status::Pending, "rules_version_installed"),
+                ("online", true) if report.is_some() => {
+                    (Status::Pending, "waiting_for_peer_rules_reconciliation")
+                }
                 ("online", true) => (Status::Unsupported, "no_rules_capability"),
                 ("online", false) => (Status::Pending, "no_verified_node_snapshot"),
                 _ => (Status::Offline, "waiting_for_paired_node"),
@@ -1084,7 +1188,7 @@ fn node_inventory(
                     inactive,
                     node.agents
                         .into_iter()
-                        .filter(|agent| agent.is_live() && in_scope(agent))
+                        .filter(|agent| agent.is_live() && (installed || in_scope(agent)))
                         .collect(),
                 )
             } else {
@@ -1095,7 +1199,12 @@ fn node_inventory(
                         entry
                             .targets
                             .iter()
-                            .filter(|agent| in_scope(agent))
+                            .filter(|agent| {
+                                entry.rules.as_ref().is_some_and(|report| {
+                                    report.version.as_deref() == Some(version)
+                                        && report.state == "installed"
+                                }) || in_scope(agent)
+                            })
                             .cloned()
                             .collect(),
                     )
@@ -1109,6 +1218,11 @@ fn node_inventory(
                 active_agents,
                 inactive_agents,
                 targets,
+                rules: report.or_else(|| {
+                    (!fresh || node.state != "online")
+                        .then(|| last.and_then(|entry| entry.rules.clone()))
+                        .flatten()
+                }),
             }
         })
         .collect();
@@ -1277,7 +1391,7 @@ mod tests {
                 {"id": "stale", "kind": "codex", "direction": allowed, "stale": true}
             ]},
             {"id": "old", "state": "online", "snapshotAvailable": false},
-        ]})).unwrap(), &HashSet::from([allowed]), &NodeInventory::default());
+        ]})).unwrap(), &HashSet::from([allowed]), &NodeInventory::default(), "fixture-version");
         assert_eq!(observed.nodes.len(), 2);
         assert_eq!(observed.nodes[0].state, Status::Unsupported);
         assert_eq!(observed.nodes[1].state, Status::Pending);
@@ -1291,6 +1405,7 @@ mod tests {
             .unwrap(),
             &HashSet::from([allowed]),
             &observed,
+            "fixture-version",
         );
         assert_eq!(offline.nodes[0].state, Status::Offline);
         assert_eq!(offline.nodes[0].targets[0].id, "visible");

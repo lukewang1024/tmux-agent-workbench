@@ -4,6 +4,7 @@ import { WebSocket } from 'ws';
 import { promptBodyLimit } from './prompt-images.mjs';
 import { requirePeerTaskCall, startTaskBridge, taskBridgeRequest } from './shared-tasks.mjs';
 import { Failure, parseOrigin } from './state.mjs';
+import { reconcileRules } from './agent-rules.mjs';
 
 export const nodeProtocol = '1';
 export const nodeReplyLimit = 2 * 1024 * 1024;
@@ -163,20 +164,37 @@ async function maintainConnection(gateway, config, local, signal, sharedTasks) {
       let online = false;
       let inFlight = 0;
       let lastPing = Date.now();
+      let rulesReport;
+      let nextRulesCheck = 0;
+      let checkingRules = false;
+      const connection = new AbortController();
+      const refreshRules = async () => {
+        if (!online || checkingRules || Date.now() < nextRulesCheck) return;
+        nextRulesCheck = Date.now() + 30_000;
+        checkingRules = true;
+        try {
+          rulesReport = await reconcileRules(gateway, config, headers(config.id, config.credential), local, connection.signal);
+        } finally {
+          checkingRules = false;
+        }
+      };
       const stop = () => socket.terminate();
       signal.addEventListener('abort', stop, { once: true });
       const timer = setInterval(() => {
         local.cleanup();
         if (Date.now() - lastPing > 35_000) socket.terminate();
+        else void refreshRules();
       }, 5000);
       socket.on('ping', () => { lastPing = Date.now(); });
       socket.on('open', () => {
         online = true;
         process.stderr.write('Workbench node connected: ' + config.id + '\n');
+        void refreshRules();
       });
       socket.on('error', () => {});
       socket.on('close', () => {
         clearInterval(timer);
+        connection.abort();
         signal.removeEventListener('abort', stop);
         local.close();
         resolve(online);
@@ -204,6 +222,9 @@ async function maintainConnection(gateway, config, local, signal, sharedTasks) {
             if (!sharedTasks && packet.method === 'catalog' && result?.executorHandoff) {
               const { executorHandoff, ...catalog } = result;
               result = catalog;
+            }
+            if (packet.method === 'catalog' && rulesReport?.node === config.id) {
+              result = { ...result, rules: rulesReport };
             }
           }
           if (packet.method === 'history') result = fitHistoryReply(packet.id, result);

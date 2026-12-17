@@ -64,6 +64,24 @@ enum RulesCommand {
         #[arg(long)]
         receipt: uuid::Uuid,
     },
+    /// Reconcile node-local rules through an approved Workbench pairing.
+    Peer {
+        #[command(subcommand)]
+        command: RulesPeerCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RulesPeerCommand {
+    /// Validate and persist an approved publication supplied on standard input.
+    Apply,
+    /// Inspect locally verified rule delivery on this paired node.
+    Status,
+    /// Reconcile delivery for the authenticated gateway's current version.
+    Sync {
+        #[arg(long)]
+        version: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2375,6 +2393,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 RulesCommand::Ack { version, receipt } => {
                     rules::acknowledge(&paths, &ServerIdentity::discover()?, &version, receipt)?
                 }
+                RulesCommand::Peer { command } => match command {
+                    RulesPeerCommand::Apply => {
+                        rules::apply_publication(&paths, std::io::stdin().lock())?
+                    }
+                    RulesPeerCommand::Status => {
+                        rules::peer_status(&paths, ServerIdentity::discover().ok().as_ref())?
+                    }
+                    RulesPeerCommand::Sync { version } => rules::peer_sync(
+                        &paths,
+                        ServerIdentity::discover().ok().as_ref(),
+                        &version,
+                    )?,
+                },
             };
             println!("{output}");
         }

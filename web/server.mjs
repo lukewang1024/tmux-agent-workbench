@@ -16,6 +16,7 @@ import { agentCloseReview, agentsClosedBy, directionClosePlan, directionCloseRoo
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
+import { publicationFor } from './agent-rules.mjs';
 import { hasThread, stripGoalContext, workbenchHistoryMessages } from './history.mjs';
 import { loadLocale, renderDocument } from './i18n.mjs';
 import { legacyLaunchFallback, nativeLaunchProfile, normalizeLaunchOptions } from './launch-options.mjs';
@@ -966,6 +967,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (req.headers.origin) throw new Failure(403, 'Node pairing requires the connector.');
       limitAuth(client);
       return json(res, store.enroll((await body(req)).invite), 201);
+    }
+    if (path === '/node/rules' && method === 'GET') {
+      const record = authenticateNode(req);
+      limits.consume('rules.node', record.id, 30);
+      const publication = publicationFor(store.directory, record);
+      res.setHeader('cache-control', 'no-store');
+      if (!publication) return res.writeHead(204).end();
+      return json(res, publication);
     }
     if (path === '/node/tasks') {
       if (!tasks || method !== 'POST') throw new Failure(404, 'Page not found.');
