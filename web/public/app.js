@@ -13,7 +13,7 @@ import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VER
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatSession, sameChatTarget } from './chat-session.js?v=WORKBENCH_CACHE_VERSION';
-import { ChatState, chatFeatures, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
+import { ChatState, chatFeatures, deliveryUncertain, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { mountFavorites } from './favorites.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
@@ -214,6 +214,7 @@ function applyAccess(session) {
     const activity = chatActivityContext();
     chatQueue.setTarget(activity.queue ? activity.target : null, activity.queue);
     paintChatActivity(activity);
+    paintChatIssues();
   }
 }
 
@@ -270,6 +271,7 @@ const chatMenu = byId('chat-menu');
 const hiddenMessageTypes = readMessageFilter(() => sessionStorage);
 const detailBar = chatHeaderTerminal.parentElement;
 const confirmationBoards = new Map();
+const chatReadIssues = new Map();
 const activityTaskReads = new Map();
 let openChatActivity;
 let updateConversationSwitcher;
@@ -597,6 +599,7 @@ function setDisconnected(value) {
     hideSuggestions();
   }
   connectionOverlay.hidden = !value;
+  notifications.pause(value);
   disconnectedSignOut.hidden = !signedIn || directSession;
   paintChatActivity();
   if (route === 'agents' && supportsChat()) paintComposer();
@@ -780,7 +783,7 @@ function promoteChats(nodes) {
       const target = chatTarget(item);
       const promote = (previous, thread) => {
         const remembered = previous !== key && chatState.hasUnsent(previous) && rememberedUnsentBadge(previous);
-        chatState.promote(previous, key);
+        chatState.promote(previous, key, target, { ...target, thread });
         if (remembered && chatState.hasUnsent(key)) rememberUnsentBadge(key);
         chatSession.promote(previous, key, target, thread);
       };
@@ -2770,7 +2773,7 @@ function syncChatView() {
   const view = chatSession.select(conversationKey(), visible ? chatTarget() : null);
   if (previous === view) return false;
   composingPrompt = false;
-  status('chat-error');
+  if (!view) paintChatIssues();
   byId('command-result').hidden = true;
   hideSuggestions();
   paintChatGoal();
@@ -3009,16 +3012,9 @@ function paintComposer() {
   const question = view.transcript.question;
   paintChatQuestion(question, { enabled: canWrite() && !disconnected && !submitting && !active.pane.inMode, connected: !disconnected });
   const { inputBlock, inputReady, interruptReady, interruptTurnId, queueReady, terminalDraft,
-    error: statusError, loading: statusLoading } = view.status || {};
+    error: statusError } = view.status || {};
   const trae = active.kind === 'trae';
   const agy = antigravityStopRequiresTurn(features, view.status);
-  const statusNotice = byId('chat-status-error');
-  const statusMessage = byId('chat-status-error-message');
-  const errorText = statusError ? t('chatStatusLoadFailed', { error: statusError }) : '';
-  statusNotice.hidden = !statusError;
-  if (statusMessage.textContent !== errorText) statusMessage.textContent = errorText;
-  byId('chat-status-retry').disabled = statusLoading || disconnected;
-  byId('chat-status-terminal').disabled = disconnected;
   const terminalInMode = active.pane.inMode;
   const terminalModeLabel = terminalInMode && terminalModeLabels.get(active.pane.terminalMode);
   const checksReadiness = checksComposerReadiness();
@@ -3046,7 +3042,7 @@ function paintComposer() {
   sendButton.disabled = !ready || pendingStop || (request && !request.delivered)
     || submitting || changingSpeed || disconnected || composerImages.pending(key);
   composerImages.paint(imageContext());
-  for (const retry of byId('outgoing-messages').querySelectorAll('.delivery-retry')) retry.disabled = sendButton.disabled;
+  paintChatIssues();
   const label = pendingStop ? t('stoppingTurn') : stateNames[state] || stateNames.unknown;
   const display = byId('chat-status');
   if (display.textContent !== label) display.textContent = label;
@@ -3075,7 +3071,6 @@ function paintComposer() {
     if (message.textContent !== text) message.textContent = text;
   }
   byId('chat-open-terminal').disabled = disconnected;
-  byId('chat-draft-terminal').disabled = disconnected;
   byId('chat-open-terminal').textContent = t('agentTerminal');
   const exitMode = byId('chat-exit-mode');
   exitMode.hidden = !canWrite() || !terminalModeLabel;
@@ -3238,7 +3233,11 @@ function refreshChatStatus(force = false) {
     .finally(() => {
       observed.loading = false;
       observed.until = Date.now() + (checkReadiness && observed.inputReady !== true ? 1_000 : 5_000);
-      if (current()) paintComposer();
+      if (current()) {
+        if (observed.error) chatReadIssues.set(key, { target, error: observed.error });
+        else chatReadIssues.delete(key);
+        paintComposer();
+      }
     });
 }
 
@@ -5022,7 +5021,77 @@ function discardFailedDelivery(entry, event) {
   if (result.draftCleared && chatInput.dataset.thread === key) chatInput.value = '';
   paintComposer();
   paintOutgoing();
-  if (event.detail === 0) focus('chat-input');
+  if (event?.detail === 0) focus('chat-input');
+}
+
+function findIssueAgent(key, expected) {
+  const node = key.split('/')[0];
+  const machine = machines.find(({ id }) => id === node);
+  if (!machine || (accessNodes && !accessNodes.has(node))) return {};
+  const matches = new Map();
+  for (const agent of [...(machine.agents || []), ...(machine.pinnedAgents || [])]) {
+    if (!agent.pane?.key || agent.stale || agent.exited || !supportsChat(agent)) continue;
+    const item = withMachine(agent, machine);
+    if (conversationKey(item) === key && (!expected || sameChatTarget(chatTarget(item), expected))) {
+      matches.set(recordKey(item), item);
+    }
+  }
+  return { machine, item: matches.size === 1 ? matches.values().next().value : undefined };
+}
+
+function openIssueConversation(key, expected) {
+  const { machine, item } = findIssueAgent(key, expected);
+  if (!item || disconnected) return;
+  openRecord(item, { target: 'agents', node: scope === 'all' ? scope : machine.id, focusComposer: false });
+}
+
+function paintChatIssues() {
+  if (!signedIn) return;
+  const view = chatSession.view;
+  const notices = [];
+  function add(key, expected, id, title, preview, currentActions) {
+    const { machine, item } = findIssueAgent(key, expected);
+    if (!machine) return;
+    const target = item && chatTarget(item);
+    const selected = Boolean(target && view?.key === key && sameChatTarget(view.target, target));
+    const actions = selected ? currentActions(target) : target
+      ? [{ label: t('openAgentNotice'), disabled: disconnected, run: () => openIssueConversation(key, target) }] : [];
+    const detail = [item?.title || t('chatIssueConversation', { ref: key.split('/').at(-1).slice(0, 8) }),
+      machine.name, preview].filter(Boolean).join(' · ');
+    notices.push({ key: id, title, detail, actions, selected });
+  }
+  function terminalAction(key, target, takeInput) {
+    return { label: t('agentTerminal'), disabled: disconnected, run(trigger) {
+      if (disconnected || chatSession.view?.key !== key || !sameChatTarget(chatSession.view.target, target)) return;
+      openPaneTerminal(target.node, active.pane, { trigger: trigger.getClientRects().length ? trigger : chatHeaderTerminal, takeInput });
+    } };
+  }
+  const failed = Array.from(chatState.failedDeliveries()).sort((a, b) => b.startedAt - a.startedAt);
+  for (const entry of failed) {
+    const uncertain = deliveryUncertain(entry);
+    const preview = entry.text.trim().replace(/\s+/g, ' ').slice(0, 70) || t('chatIssueAttachment');
+    const title = uncertain && entry.errorCode !== 'trae_queue_unconfirmed' ? t('sendUnconfirmed') : entry.error || t('messageSendFailed');
+    add(entry.key, entry.target, 'delivery/' + entry.id, title, preview, (target) => {
+      const actions = uncertain ? [{ label: t('chatCheckHistory'), disabled: disconnected, run() {
+        if (chatSession.view?.key === entry.key && sameChatTarget(chatSession.view.target, target)) void loadHistory();
+      } }] : [{ label: t('retrySend'), disabled: byId('send').disabled || !canWrite(), run() {
+        if (chatSession.view?.key === entry.key && sameChatTarget(chatSession.view.target, target)) void send(entry.text, entry);
+      } }];
+      if (uncertain || ['codex_terminal_draft', 'codex_composer_unavailable', 'agent_terminal_draft',
+        'agent_composer_unavailable', 'trae_queue_unavailable', ...chatInputBlockErrors].includes(entry.errorCode)) {
+        actions.push(terminalAction(entry.key, target, !uncertain));
+      }
+      return actions;
+    });
+  }
+  for (const [key, { target, error }] of chatReadIssues) {
+    add(key, target, 'chat-status/' + key, t('chatStatusLoadFailed', { error }), '', () => [
+      { label: t('retrySend'), disabled: disconnected || Boolean(view.status?.loading), run() {
+        if (chatSession.view?.key === key && sameChatTarget(chatSession.view.target, target)) refreshChatStatus(true);
+      } }, terminalAction(key, target, false),
+    ]);
+  }
+  notifications.setIssues(notices.sort((left, right) => Number(right.selected) - Number(left.selected)));
 }
 
 function paintDelivery(article, entry) {
@@ -5032,10 +5101,8 @@ function paintDelivery(article, entry) {
     article.dataset.deliveryState = state;
     slot.replaceChildren();
     if (entry.state === 'failed') {
-      const retry = button(t('retrySend'), 'plain delivery-retry', () => send(entry.text, entry));
-      retry.dataset.tooltip = entry.error || t('messageSendFailed');
       const discard = button(t('deleteFailedMessage'), 'plain delivery-delete', (event) => discardFailedDelivery(entry, event));
-      slot.append(retry, discard);
+      slot.append(discard);
     } else if (entry.state === 'sending') {
       const indicator = make('span', 'delivery-pending');
       indicator.setAttribute('role', 'img');
@@ -5046,8 +5113,6 @@ function paintDelivery(article, entry) {
       slot.append(make('span', 'delivery-queued', t('traeMessageQueued')));
     }
   }
-  const retry = slot.querySelector('.delivery-retry');
-  if (retry) retry.disabled = byId('send').disabled;
 }
 
 function paintOutgoing() {
@@ -5060,12 +5125,7 @@ function paintOutgoing() {
   });
   container.hidden = !entries.length;
   byId('messages').toggleAttribute('data-outgoing', Boolean(entries.length));
-  const failed = entries.findLast((entry) => entry.state === 'failed');
-  status('chat-error', failed?.error);
-  byId('chat-delivery-error').hidden = !failed;
-  byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable',
-    'agent_terminal_draft', 'agent_composer_unavailable', 'trae_queue_unavailable', 'trae_queue_unconfirmed',
-    ...chatInputBlockErrors].includes(failed?.errorCode);
+  paintChatIssues();
   const previous = new Map([...container.children].map((article) => [article.dataset.delivery, article]));
   let cursor = container.firstElementChild;
   for (const entry of entries) {
@@ -5248,6 +5308,11 @@ async function send(text = chatInput.value, retry = null) {
   const images = retry ? retry.images || [] : chatState.draftImages(key);
   const quote = retry ? retry.quote : chatState.draftQuote(key);
   if (!text.trim() && !images.length) return;
+  const previous = retry || chatState.failedDelivery(key, text, images, quote);
+  if (deliveryUncertain(previous) || (previous?.target && !sameChatTarget(previous.target, view.target))) {
+    notifications.revealIssue('delivery/' + previous.id);
+    return;
+  }
   if (images.length && !imageContext()) { toast(t('imageAttachmentUnavailable')); return; }
   acknowledgeChatActivity(view);
   const features = activeFeatures();
@@ -5261,7 +5326,6 @@ async function send(text = chatInput.value, retry = null) {
   hideSuggestions();
   let entry;
   try {
-    const previous = retry || chatState.failedDelivery(key, text, images, quote);
     if (previous && view.target.thread) {
       paintComposer();
       await loadHistory();
@@ -5270,7 +5334,8 @@ async function send(text = chatInput.value, retry = null) {
     const { pending } = chatState.settings(operation.key);
     const now = chatSession.transcript;
     const delivery = chatState.beginDelivery(operation.key, {
-      text, images, quote, previous, queueTurnId, settings: (features.model || features.permission) ? pending : undefined,
+      text, images, quote, previous, queueTurnId, target: operation.target,
+      settings: (features.model || features.permission) ? pending : undefined,
       after: operation.target.thread && now.loaded ? now.latest + 1 : null,
       replaceDraft: !retry && chatState.draftVersion(operation.key) === draftVersion && chatInput.value === text,
     });
@@ -5290,6 +5355,8 @@ async function send(text = chatInput.value, retry = null) {
       if (!chatSession.isCurrent(operation)) throw new Error(t('chatSendTargetChanged'));
       if (!released) throw new Error(t('chatTerminalReleaseUnconfirmed'));
     }
+    if (disconnected) throw new Error(connectionError);
+    chatState.markAttempted(entry);
     const receipt = await api(entry.queueTurnId ? '/api/queue-prompt' : '/api/prompt', 'POST', {
       ...operation.target, text: quotedPrompt(entry.text, entry.quote), requestId: entry.id, settings: requestedSettings,
       ...(entry.queueTurnId && { queueTurnId: entry.queueTurnId }),
@@ -5305,7 +5372,9 @@ async function send(text = chatInput.value, retry = null) {
       chatQueue.refresh(true);
     }
   } catch (error) {
-    if (!entry || !chatSession.owns(operation) || !chatState.failed(entry, error.message, error.code)) return;
+    const uncertain = entry?.attempted && (error.status === undefined || error.status < 400 || error.status >= 500)
+      && error.code !== 'trae_queue_unavailable';
+    if (!entry || !chatSession.owns(operation) || !chatState.failed(entry, error.message, error.code, uncertain)) return;
     if (chatSession.isCurrent(operation)) {
       if (chatInputBlockErrors.includes(error.code) || error.code?.startsWith('trae_queue_')) refreshChatStatus(true);
       chatInput.value = chatState.draft(entry.key);
@@ -5314,6 +5383,7 @@ async function send(text = chatInput.value, retry = null) {
     }
   } finally {
     finishChatOperation(operation);
+    paintChatIssues();
   }
 }
 
@@ -5733,6 +5803,7 @@ function paintWorkspaceCatalog() {
     paintPalette();
     if (route === 'kanban') paintHeader();
   }
+  paintChatIssues();
 }
 
 async function changeWorkspace(kind, payload, { confirmed } = {}) {
@@ -5891,7 +5962,10 @@ function registerSheet() {
 function signedOn(direct = false, restoreDrafts = false) {
   if (signedIn || logoutPending) return;
   const previousView = sessionMarker(sessionViewKey);
-  if (restoreDrafts && (previousView === accessView || (!previousView && direct))) chatState.restore(t('sendUnconfirmed'));
+  if (restoreDrafts && (previousView === accessView || (!previousView && direct))) {
+    chatState.restore(t('sendUnconfirmed'), t('sendInterruptedBeforeSubmission'),
+      [t('requestFailed'), t('sshTunnelUnavailable'), t('gatewayUnavailable')]);
+  }
   else {
     chatState.forget();
     clearWorkspaceViews();
@@ -5963,6 +6037,7 @@ function signedOut() {
   appSettings.close();
   rightPanel.reset();
   notifications.resetAccount();
+  chatReadIssues.clear();
   favorites.reset();
   pushSettings.reset();
   usageSettings.reset();
@@ -5994,7 +6069,7 @@ function signedOut() {
     'detail-name', 'detail-context', 'detail-empty', 'detail-session-pane',
     'chat-settings-label', 'chat-permission-label', 'command-result-text', 'chat-suggestions', 'sheet-title', 'sheet-body',
     'picker-title', 'picker-options', 'kanban-task-heading', 'kanban-task-body', 'task-view-title', 'task-view-body']) byId(id).replaceChildren();
-  for (const id of ['chat-error', 'login-error']) status(id);
+  status('login-error');
   for (const id of ['chat-settings', 'chat-permission', 'chat-speed']) {
     const control = byId(id);
     control.removeAttribute('data-tooltip');
@@ -6368,7 +6443,6 @@ chatForm.addEventListener('submit', (event) => { event.preventDefault(); send();
 byId('cancel-quote').addEventListener('click', () => setDraftQuote(null));
 byId('detail-direction').addEventListener('click', showConversationSwitcher);
 byId('stop-agent').addEventListener('click', stopAgent);
-byId('chat-status-retry').addEventListener('click', () => refreshChatStatus(true));
 byId('chat-settings').addEventListener('click', showChatSettings);
 byId('chat-permission').addEventListener('click', showPermissionSettings);
 byId('command-dismiss').addEventListener('click', () => { byId('command-result').hidden = true; });
@@ -6470,7 +6544,7 @@ function openActiveTerminal(event) {
   const viewingMode = id === 'chat-open-terminal' && terminalModeLabels.has(active?.pane.terminalMode);
   openPaneTerminal(active?.node, active?.pane, {
     takeInput: !viewingMode && (active?.pane.inMode || active?.state === 'blocked'
-      || Boolean(activeChatStatus()?.inputBlock) || ['chat-open-terminal', 'chat-draft-terminal'].includes(id)),
+      || Boolean(activeChatStatus()?.inputBlock) || id === 'chat-open-terminal'),
     trigger: mainSheet.isOpen ? mainSheet.invoker : event.currentTarget,
   });
 }
@@ -6498,8 +6572,6 @@ byId('chat-exit-mode').addEventListener('click', async () => {
   }
 });
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
-byId('chat-draft-terminal').addEventListener('click', openActiveTerminal);
-byId('chat-status-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
 const composerUsesNativeLineBreak = bindTextareaEnter(chatInput, submitComposer);
 chatInput.addEventListener('input', (event) => {
@@ -6758,6 +6830,17 @@ for (const type of ['pointerdown', 'click', 'contextmenu', 'submit', 'keydown'])
 }
 
 const viewport = window.visualViewport;
+const composerWrap = chatForm.closest('.composer-wrap');
+function positionChatToast() {
+  const viewportTop = viewport?.offsetTop ?? 0;
+  const viewportBottom = Math.min(window.innerHeight, viewportTop + (viewport?.height || window.innerHeight));
+  const composer = composerWrap.getBoundingClientRect();
+  const bottom = composer.height ? Math.min(composer.top, viewportBottom) : viewportBottom;
+  app.style.setProperty('--chat-toast-bottom', Math.max(0, window.innerHeight - bottom) + 'px');
+  app.style.setProperty('--chat-toast-room', Math.max(0, bottom - viewportTop - 16) + 'px');
+}
+new ResizeObserver(positionChatToast).observe(composerWrap);
+viewport?.addEventListener('scroll', positionChatToast);
 function fitViewport() {
   const height = viewport?.height || 0;
   // Focus can leave the editor before the keyboard restores the visual viewport.
@@ -6767,6 +6850,7 @@ function fitViewport() {
   if (reduced) app.style.setProperty('--ime-height', height + 'px');
   else app.style.removeProperty('--ime-height');
   resizeComposer();
+  positionChatToast();
   chatScroll.layoutChanged();
 }
 window.addEventListener('resize', fitViewport);

@@ -205,17 +205,6 @@
             <div class="composer-wrap">
               <div class="composer-inner">
                 <div id="chat-question" hidden></div>
-                <div id="chat-delivery-error" class="chat-delivery-error" hidden>
-                  <span id="chat-error" class="message-error" role="status"></span>
-                  <button id="chat-draft-terminal" type="button" class="chat-error-action" hidden>{{agentTerminal}}</button>
-                </div>
-                <div id="chat-status-error" class="notice chat-blocked chat-status-error" hidden>
-                  <span id="chat-status-error-message" role="status" class="message-error"></span>
-                  <div class="chat-blocked-actions">
-                    <button id="chat-status-terminal" type="button" class="secondary">{{agentTerminal}}</button>
-                    <button id="chat-status-retry" type="button" class="secondary">{{retrySend}}</button>
-                  </div>
-                </div>
                 <div id="chat-blocked" class="notice chat-blocked" hidden>
                   <span id="chat-blocked-message" role="status">{{agentBlocked}}</span>
                   <div class="chat-blocked-actions">
@@ -577,12 +566,18 @@
     </dialog>
     <div class="notification-toast" id="toast" hidden>
       <span class="notification-icon" id="notification-icon" aria-hidden="true"></span>
-      <span class="notification-title" id="notification-title" role="status"></span>
-      <button type="button" class="plain notification-action" id="notification-action" hidden></button>
+      <div class="notification-copy">
+        <span class="notification-context" id="notification-context" hidden></span>
+        <span class="notification-title" id="notification-title"></span>
+      </div>
+      <button type="button" class="plain notification-action" id="notification-action" aria-describedby="notification-context" hidden></button>
+      <button type="button" class="plain notification-action" id="notification-secondary" aria-describedby="notification-context" hidden></button>
+      <button type="button" class="plain notification-action" id="notification-issues" aria-controls="notification-center" aria-haspopup="dialog" hidden></button>
       <button type="button" class="row-action" id="notification-dismiss" aria-label="{{dismissNotification}}" data-tooltip="{{dismissNotification}}">
         <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
       </button>
     </div>
+    <div class="sr-only" id="notification-announcement" role="status" aria-atomic="true"></div>
   </main>
   <section class="connection-overlay" id="connection-overlay" hidden>
     <div class="connection-notice" role="alert">

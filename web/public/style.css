@@ -681,13 +681,6 @@ a.kanban-task-source { color: var(--accent); }
 .chat-question-choice input { margin: 3px 0 0; flex: none; }
 .chat-question-copy { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .chat-question-copy small, .chat-question-rule { color: var(--muted); }
-.chat-status-error .message-error { font: inherit; margin: 0; overflow-wrap: anywhere; }
-.chat-delivery-error { margin-block-end: 5px; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
-.chat-delivery-error .message-error { font: inherit; margin: 0; }
-.chat-error-action {
-  padding: 0; border: 0; background: none; color: var(--accent); font: inherit;
-  text-decoration: underline; text-underline-offset: .15em; white-space: nowrap;
-}
 .composer { display: flex; flex: none; flex-direction: column; padding: 4px 5px 4px 11px; border: 1px solid var(--composer-line); border-radius: 16px; background: var(--composer-fill); box-shadow: 0 1px 3px var(--composer-shadow); }
 .composer:focus-within { border-color: var(--composer-focus); box-shadow: 0 0 0 1px var(--composer-glow); }
 .composer-input-row { display: flex; align-items: flex-end; gap: 6px; min-width: 0; }
@@ -1003,6 +996,18 @@ button { touch-action: manipulation; }
 .notification-row .row-copy b { white-space: normal; overflow-wrap: anywhere; }
 .notification-row .glyph { flex: none; width: 14px; height: 14px; color: var(--muted); }
 .notification-toast { position: fixed; z-index: 7; inset-block-start: calc(var(--toolbar-height) + env(safe-area-inset-top) + 6px); inset-inline: 8px; display: flex; align-items: center; gap: 6px; width: fit-content; max-width: min(425px, calc(100% - 16px)); margin-inline: auto; padding: 3px 4px 3px 8px; border: 1px solid var(--outline); border-radius: 11px; background: var(--paper); box-shadow: 0 4px 18px var(--shadow); font-size: 13px; }
+.notification-toast[data-issue] {
+  inset-block-start: auto; inset-block-end: calc(var(--chat-toast-bottom, 0px) + max(8px, env(safe-area-inset-bottom)));
+  inset-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
+  flex-wrap: wrap; gap: 2px 4px; max-block-size: var(--chat-toast-room, 40dvh); overflow: auto;
+}
+.notification-copy { min-width: 0; }
+.notification-toast[data-issue]:not([data-compact]) .notification-copy { flex: 1 1 calc(100% - 30px); }
+.notification-toast[data-issue] .notification-title { display: block; }
+.notification-context { display: block; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.notification-issue { display: grid; gap: 3px; padding-block: 7px; border-block-end: 1px solid var(--line); font-size: 13px; overflow-wrap: anywhere; }
+.notification-issue strong { font-size: 12px; }
+.notification-issue .notification-actions { justify-content: start; flex-wrap: wrap; }
 .creation-progress:popover-open {
   position: fixed; inset: 0; margin: auto; display: flex; align-items: center; gap: 5px;
   width: max-content; max-width: min(340px, calc(100% - 24px)); height: fit-content;
@@ -1015,6 +1020,7 @@ button { touch-action: manipulation; }
 .notification-icon .glyph { width: 16px; height: 16px; }
 .notification-title { display: -webkit-box; min-width: 0; overflow: hidden; overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .notification-toast :is(.notification-action, .row-action) { flex: none; min-height: 31px; }
+.notification-toast[data-issue] :is(.notification-action, .row-action) { min-height: var(--action-button-height, 34px); }
 .notification-toast .notification-action { padding-inline: 6px; font-size: 12px; white-space: nowrap; }
 .app-body { display: grid; min-width: 0; min-height: 0; grid-row: 2; }
 .app:is([data-route="agents"], [data-route="sessions"], [data-route="kanban"], [data-route="favorites"]) .app-body { grid-row: 1 / -1; }

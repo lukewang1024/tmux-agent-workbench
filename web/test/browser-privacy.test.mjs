@@ -1042,6 +1042,7 @@ test('browser clears before logout reaches the server and aborts a pending retry
   const harness = await browserFixture(browser, origin);
   const { page, errors } = await harness.page();
   await openChat(page, origin);
+  harness.setPrompt((route) => route.fulfill({ status: 409, json: { error: 'Terminal input is busy', code: 'terminal_input_busy' } }));
   await seedDraft(page);
   const promptStarted = Promise.withResolvers();
   const logoutStarted = Promise.withResolvers();

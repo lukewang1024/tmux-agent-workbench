@@ -5993,7 +5993,7 @@ test('the composer explains file preview focus, including a focus change during 
       await input.fill(draft);
       if (mobile) {
         await send.click();
-        await page.locator('#chat-error').getByText(/file preview had focus/).waitFor();
+        await page.locator('#notification-title').getByText(/file preview had focus/).waitFor();
         await page.locator('#chat-status').getByText('Blocked', { exact: true }).waitFor();
         assert.equal(await page.locator('#chat-blocked').isHidden(), true);
       } else {
@@ -6002,7 +6002,7 @@ test('the composer explains file preview focus, including a focus change during 
       }
       assert.equal(await send.isDisabled(), true);
       assert.deepEqual(delivered, []);
-      await page.locator(mobile ? '#chat-draft-terminal' : '#chat-open-terminal').click();
+      await page.locator(mobile ? '#notification-secondary' : '#chat-open-terminal').click();
       await page.locator('#link-panel .side-terminal').waitFor();
       focused = false;
       await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
@@ -6146,6 +6146,7 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
   let interruptReady = false;
   let queueReady = true;
   let queueFailure = 'trae_queue_unconfirmed';
+  let queuedHistory = [];
   let stopFailure = true;
   let terminalDraft = false;
   const queues = [];
@@ -6182,7 +6183,7 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
       id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true,
       agents: [{ ...agent, state: turn.state === 'running' ? 'working' : 'done' }],
     }] } });
-    if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null, turn } });
+    if (path === '/api/history') return route.fulfill({ json: { messages: queuedHistory, before: null, turn } });
     if (path === '/api/chat-settings') return route.fulfill({ json: { inputReady: !terminalDraft, interruptReady, queueReady, terminalDraft } });
     return route.fulfill({ json: {} });
   });
@@ -6203,7 +6204,7 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
     assert.equal(await send.getAttribute('aria-label'), 'Queue for the next turn');
     assert.equal(await stop.isEnabled(), false);
     await click(send);
-    await page.getByText('Queue was not confirmed', { exact: true }).waitFor();
+    await page.locator('#notification-title').getByText('Queue was not confirmed', { exact: true }).waitFor();
     assert.equal(await input.inputValue(), 'Queue me once');
 
     turn = { ...turn, state: 'finished', offset: 11 };
@@ -6211,12 +6212,17 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
     await open();
     await page.locator('#send:enabled').waitFor();
     queueFailure = '';
-    await click(page.getByRole('button', { name: 'Retry', exact: true }));
-    await page.getByText('Queued in TraeX', { exact: true }).waitFor();
-    assert.equal(queues.length, 2);
-    assert.equal(queues[0].requestId, queues[1].requestId);
+    const toast = page.locator('#toast[data-issue]');
+    await toast.getByText('Queue was not confirmed', { exact: true }).waitFor();
+    assert.equal(await toast.getByRole('button', { name: 'Retry', exact: true }).count(), 0);
+    await click(send);
+    assert.equal(queues.length, 1);
+    assert.deepEqual(sends, []);
+    queuedHistory = [{ id: 11, role: 'user', text: 'Queue me once', time: new Date().toISOString() }];
+    await click(toast.getByRole('button', { name: 'Check history', exact: true }));
+    await toast.waitFor({ state: 'hidden' });
+    assert.equal(await input.inputValue(), '');
     assert.equal(queues[0].queueTurnId, turn.id);
-    assert.equal(queues[1].queueTurnId, turn.id);
     assert.equal(sends.length, 0);
 
     turn = { id: randomUUID(), state: 'running', offset: 18 };
@@ -6227,7 +6233,7 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
     assert.equal(await send.isDisabled(), true);
     await page.getByText('Wait for this TraeX turn to finish, or stop it to send your draft.').waitFor();
     await click(stop);
-    await page.getByText('Check the Agent terminal before stopping', { exact: true }).waitFor();
+    await page.locator('#notification-title').getByText('Check the Agent terminal before stopping', { exact: true }).waitFor();
     assert.equal(await input.inputValue(), 'Continue after Stop');
     assert.equal(await send.isDisabled(), true);
     stopFailure = false;
@@ -6317,7 +6323,7 @@ test('old send previews stay out of a chat whose latest page only has replies an
     await page.locator('#messages').getByText('Recent task report', { exact: true }).waitFor();
     assert.deepEqual(await sentTexts(), ['Recently delivered prompt']);
     assert.deepEqual(whileLoading, []);
-    assert.equal(await outgoing.getByRole('button', { name: 'Retry', exact: true }).count(), 1);
+    assert.equal(await page.locator('#toast').getByRole('button', { name: 'Retry', exact: true }).count(), 1);
 
     olderReady.resolve();
     await page.locator('#history').evaluate((node) => { node.scrollTop = 0; });
@@ -6446,7 +6452,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
   });
   const terminal = page.locator('#link-panel .side-terminal');
   const terminalDraft = terminal.locator('[data-terminal-form] input');
-  const error = page.locator('#chat-error');
+  const error = page.locator('#notification-title');
   const nextTurn = page.getByText('Next turn', { exact: true });
   const promptRequests = [];
   page.on('request', (request) => {
@@ -6907,19 +6913,15 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     await input.fill('Send from Workbench');
     assert.equal(await unsent.count(), 0);
     await page.locator('#send').click();
-    await page.locator('#chat-error').getByText(/Finish the draft/).waitFor();
+    await page.locator('#notification-title').getByText(/Finish the draft/).waitFor();
     assert.equal(await unsent.count(), 0);
-    assert.equal(await page.locator('#chat-draft-terminal').isVisible(), true);
-    const measured = await page.locator('#chat-draft-terminal').evaluate((action) => {
-      const label = document.getElementById('chat-error');
-      const size = (element) => getComputedStyle(element).fontSize;
-      return [size(action) === size(label), action.offsetHeight < 25,
-        Math.abs(action.getBoundingClientRect().top - label.getBoundingClientRect().top) < 4];
-    });
-    assert.deepEqual(measured, [true, true, true]);
+    assert.equal(await page.locator('#notification-secondary').isVisible(), true);
+    const floating = await page.locator('#toast').evaluate((notice) => getComputedStyle(notice).position === 'fixed'
+      && notice.getBoundingClientRect().bottom <= document.querySelector('.composer-wrap').getBoundingClientRect().top);
+    assert.equal(floating, true);
     assert.equal(await input.inputValue(), 'Send from Workbench');
     const failed = page.locator('#outgoing-messages [data-delivery-state="failed"]');
-    await failed.getByRole('button', { name: 'Retry', exact: true }).click();
+    await page.locator('#toast').getByRole('button', { name: 'Retry', exact: true }).click();
     await page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Send from Workbench').waitFor();
     await unsent.waitFor({ state: 'detached' });
     assert.equal(writes[0].requestId, writes[1].requestId);
@@ -6935,7 +6937,7 @@ test('terminal-backed conversations retry or delete failed prompts without reque
       if (edited) await input.fill('Keep this independent draft');
       await remove.click();
       await failed.waitFor({ state: 'detached' });
-      assert.equal(await page.locator('#chat-delivery-error').isVisible(), false);
+      assert.equal(await page.locator('#toast[data-issue]').isVisible(), false);
       assert.equal(await input.inputValue(), edited ? 'Keep this independent draft' : '');
     }
     assert.equal(writes.length, 4);

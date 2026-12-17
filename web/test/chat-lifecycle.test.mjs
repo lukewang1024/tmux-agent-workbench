@@ -212,7 +212,7 @@ for (const mobile of [false, true]) {
     await chat.duplicate();
     pendingA.resolve({ error: 'Alpha failed' }, 409);
     await chat.open('ALPHA');
-    await page.locator('#chat-error').getByText('Alpha failed', { exact: true }).waitFor();
+    await page.locator('#notification-title').getByText('Alpha failed', { exact: true }).waitFor();
     assert.equal(await input.inputValue(), 'Alpha text');
     await chat.open('BETA');
     assert.equal(await send.isDisabled(), true);
@@ -298,10 +298,10 @@ for (const mobile of [false, true]) {
     await page.locator('#outgoing-messages [data-delivery-state="sending"]').getByText('Draft to keep').waitFor();
     await chat.duplicate();
     pending.resolve({ error: 'Try again' }, 409);
-    await page.locator('#chat-error').getByText('Try again', { exact: true }).waitFor();
+    await page.locator('#notification-title').getByText('Try again', { exact: true }).waitFor();
     assert.equal(await input.inputValue(), 'Draft to keep');
     const retry = chat.hold(prompt);
-    await page.locator('.delivery-retry').click();
+    await page.locator('#notification-action').click();
     const request = await retry.started;
     assert.equal(request.thread, 'permanent');
     assert.equal(request.requestId, original.requestId);
@@ -343,7 +343,7 @@ browserTest('shows conversation status errors and preserves the draft on retry',
   const chat = await fixture(t, false, [agent('alpha', 'thread')]);
   chat.update({ chatInputReadiness: true, summaryError: 'The Agent is no longer running.' });
   await chat.open('ALPHA');
-  const notice = chat.page.locator('#chat-status-error');
+  const notice = chat.page.locator('#toast');
   await notice.getByText('Could not load conversation status. The Agent is no longer running.').waitFor();
   assert.equal(await chat.send.isDisabled(), true);
   await chat.input.fill('Keep this draft');
@@ -368,18 +368,90 @@ browserTest('retry keeps the original settings payload and preserves a newer sel
   await chat.typeAndSend('Keep the original request');
   const original = await first.started;
   assert.equal(original.settings.model, 'late');
-  first.resolve({ error: 'The response was lost' }, 502);
-  await chat.page.locator('#chat-error').getByText('The response was lost').waitFor();
+  first.resolve({ error: 'Terminal input is busy' }, 409);
+  await chat.page.locator('#notification-title').getByText('Terminal input is busy').waitFor();
 
   await chat.changeSetting('#chat-settings', 'next');
   const retry = chat.hold(prompt);
-  await chat.page.locator('.delivery-retry').click();
+  await chat.page.locator('#notification-action').click();
   const replayed = await retry.started;
   assert.equal(replayed.requestId, original.requestId);
   assert.deepEqual(replayed.settings, original.settings);
   retry.resolve({ settingsApplied: true, submittedAt: Date.now() });
   await chat.page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Keep the original request').waitFor();
   assert.equal((await chat.pendingSettings('thread')).model, 'next');
+});
+
+for (const mobile of [false, true]) browserTest(`global chat issues preserve their source on ${mobile ? 'mobile' : 'desktop'}`, {
+  timeout: 30_000,
+}, async (t) => {
+  const chat = await fixture(t, mobile, [agent('alpha', 'thread-alpha'), agent('beta', 'thread-beta')]);
+  const { page, input, requests } = chat;
+  const toast = page.locator('#toast[data-issue]');
+  const center = page.locator('#notification-center');
+  const issue = (text) => center.locator('.notification-issue').filter({ hasText: text });
+  const showIssues = () => toast.getByRole('button', { name: /^View \d+ issues?$/ }).click();
+  async function fail(text, error, status) {
+    const pending = chat.hold(prompt);
+    await chat.typeAndSend(text);
+    const original = await pending.started;
+    pending.resolve({ error }, status);
+    return original;
+  }
+  await chat.open('ALPHA');
+  const original = await fail('Alpha first', 'Terminal input is busy', 409);
+  await toast.getByText('Terminal input is busy', { exact: true }).waitFor();
+  const second = await fail('Alpha second', 'Agent is busy', 409);
+  await toast.getByRole('button', { name: 'View 2 issues' }).waitFor();
+  await chat.open('BETA');
+  await fail('Beta may be delivered', 'Gateway lost the reply', 502);
+  await toast.getByText(/Delivery could not be confirmed/).waitFor();
+  assert.equal(await toast.getByRole('button', { name: 'Retry', exact: true }).count(), 0);
+  await chat.send.click();
+  assert.equal(requests.length, 3);
+  assert.equal(await input.inputValue(), 'Beta may be delivered');
+
+  if (mobile) await page.evaluate(() => {
+    Object.defineProperty(visualViewport, 'height', { value: 505, configurable: true });
+    visualViewport.dispatchEvent(new Event('resize'));
+  });
+  await toast.evaluate((notice, phone) => {
+    const composer = document.querySelector('.composer-wrap').getBoundingClientRect();
+    const bounds = notice.getBoundingClientRect();
+    if (bounds.bottom > composer.top || (phone && (bounds.bottom > 505 || composer.bottom > 505))) {
+      throw new Error('The notification or composer overlaps the input area');
+    }
+  }, mobile);
+  if (mobile) await page.evaluate(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); });
+
+  await toast.getByRole('button', { name: 'Minimize chat notice' }).press('Enter');
+  await toast.getByText('Chat needs attention', { exact: true }).waitFor();
+  await showIssues();
+  await issue('BETA').getByRole('button', { name: 'Check history', exact: true }).waitFor();
+  await issue('Alpha first').getByRole('button', { name: 'Open', exact: true }).click();
+  await page.locator('#detail-name').getByText('ALPHA', { exact: true }).waitFor();
+  assert.equal(requests.length, 3);
+  await showIssues();
+  const replay = chat.hold(prompt);
+  await issue('Alpha first').getByRole('button', { name: 'Retry', exact: true }).press('Enter');
+  assert.deepEqual(await replay.started, original);
+  replay.resolve();
+  await toast.getByRole('button', { name: 'View 2 issues' }).waitFor();
+  const failed = page.locator('[data-delivery="' + second.requestId + '"]');
+  await failed.getByRole('button', { name: 'Delete', exact: true }).click();
+  await toast.getByRole('button', { name: 'View 1 issue' }).waitFor();
+
+  await page.reload();
+  await toast.getByRole('button', { name: 'View 1 issue' }).waitFor();
+  await chat.open('BETA');
+  const matching = { id: 1, role: 'user', text: 'Beta may be delivered', time: new Date().toISOString() };
+  chat.update({ messages: [matching] });
+  await showIssues();
+  await issue('BETA').getByRole('button', { name: 'Check history', exact: true }).click();
+  await page.locator('#messages').getByText('Beta may be delivered', { exact: true }).waitFor();
+  await toast.waitFor({ state: 'hidden' });
+  assert.equal(await input.inputValue(), '');
+  assert.equal(requests.length, 4);
 });
 
 
