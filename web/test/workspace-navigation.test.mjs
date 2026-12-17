@@ -367,7 +367,8 @@ test('graded task routing checks the target before enabling confirmation', {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
-  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 960, height: 900 } });
+  page.setDefaultTimeout(5000);
   const profile = { cli: 'codex', model: 'gpt-6.2-sol', effort: 'high', speed: 'standard' };
   const direction = randomUUID();
   const executor = { title: 'Fixture Executor', thread: randomUUID(), pane: '%9', direction };
@@ -398,17 +399,55 @@ test('graded task routing checks the target before enabling confirmation', {
   const executorField = overlay.getByLabel('Executor', { exact: true });
   assert.equal(await overlay.isVisible(), true, await page.locator('body').innerText());
   await executorField.selectOption(executor.thread, { timeout: 5000 });
-  await overlay.getByLabel('Next-stage tier', { exact: true }).selectOption('sol');
+  const tier = overlay.getByRole('button', { name: /^Next-stage tier/ });
+  const picker = page.locator('#picker-dialog');
+  const pick = (label) => picker.getByRole('button', { name: label, exact: true });
+  const panel = overlay.locator(':scope > .sheet');
+  await panel.evaluate((element) => { element.style.maxHeight = '280px'; });
+  await tier.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await pick('Terra').getAttribute('aria-current'), 'true');
+  assert.equal(await pick('Terra').evaluate((row) => row === document.activeElement), true);
+  const above = await picker.evaluate((dialog) => dialog.style.getPropertyValue('--menu-y'));
+  const scrolled = await panel.evaluate((element) => {
+    const previous = element.scrollTop;
+    element.scrollTop += 26;
+    return element.scrollTop - previous;
+  });
+  assert.ok(scrolled > 0);
+  await page.waitForFunction((position) =>
+    document.querySelector('#picker-dialog').style.getPropertyValue('--menu-y') !== position, above, { timeout: 4000 });
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Escape');
+  await picker.waitFor({ state: 'hidden' });
+  assert.equal(await tier.evaluate((element) => element === document.activeElement), true);
+  assert.equal(await tier.getAttribute('aria-expanded'), 'false');
+  assert.equal(await tier.evaluate((element) => element.value), 'terra');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await pick('Sol').evaluate((row) => row === document.activeElement), true);
+  await page.keyboard.press('Enter');
+  assert.equal(await tier.evaluate((element) => element.value), 'sol');
+  assert.deepEqual(decisions, []);
   await overlay.getByLabel('Reason for the tier', { exact: true }).fill('Review a cross-system decision.');
   assert.equal(await overlay.getByRole('button', { name: 'Confirm dispatch' }).isDisabled(), true);
   await overlay.getByRole('button', { name: 'Check target' }).click();
   await overlay.getByText('Live profile · codex · gpt-6.2-sol · high · standard').waitFor();
   await overlay.getByText('Confirmation queues a new assignment notice.').waitFor();
+  await tier.click();
+  await pick('Luna').click();
+  assert.equal(await overlay.getByRole('button', { name: 'Assign task', exact: true }).isDisabled(), true);
+  await tier.click();
+  await pick('Sol').click();
+  await overlay.getByRole('button', { name: 'Check target' }).click();
+  await overlay.getByText('Live profile · codex · gpt-6.2-sol · high · standard').waitFor();
   await overlay.getByRole('button', { name: 'Assign task' }).click();
   await page.getByText('Dispatch decision', { exact: true }).waitFor();
-  assert.deepEqual(decisions.map(({ preview }) => preview), [true, false]);
-  assert.equal(decisions[0].requestId, decisions[1].requestId);
-  assert.equal(decisions[1].expectedThread, executor.thread);
+  assert.deepEqual(decisions.map(({ preview }) => preview), [true, true, false]);
+  assert.notEqual(decisions[0].requestId, decisions[1].requestId);
+  assert.equal(decisions[1].requestId, decisions[2].requestId);
+  assert.equal(decisions[2].expectedThread, executor.thread);
+  assert.equal(decisions[2].tier, 'sol');
 });
 
 test('settings action text fits and larger touch buttons are opt-in', {
@@ -3917,16 +3956,17 @@ test('Executor launch offers automatic grading and sends explicit tiers with the
     await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Tier test');
     const goal = sheet.getByRole('textbox', { name: 'Goal (optional)' });
     await goal.fill('Check the result');
-    const tier = sheet.getByLabel('Launch profile by tier');
+    const tier = sheet.getByRole('button', { name: /^Launch profile by tier/ });
     await tier.waitFor();
-    assert.equal(await tier.inputValue(), 'auto');
+    assert.equal(await tier.evaluate((element) => element.value), 'auto');
     const automaticResponse = page.waitForResponse('**/api/subdirections');
     await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await automaticResponse;
     assert.equal(requests[0].message, 'Check the result');
     assert.equal(requests[0].profile, undefined);
     for (const value of ['luna', 'terra', 'sol']) {
-      await tier.selectOption(value);
+      await tier.click();
+      await page.locator('#picker-options').getByRole('button', { name: new RegExp('^' + value, 'i') }).click();
       await page.waitForFunction(() => !document.querySelector('#sheet-body button.primary')?.disabled);
       const response = page.waitForResponse('**/api/subdirections');
       await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
@@ -3937,6 +3977,7 @@ test('Executor launch offers automatic grading and sends explicit tiers with the
       assert.equal(request.profile.model, policy[value].model);
       assert.equal(request.profile.effort, policy[value].effort);
       assert.equal(request.profile.no_fast, true);
+      assert.equal(request.dispatchTier, undefined);
     }
     await sheet.getByRole('button', { name: 'Choose configuration…' }).click();
     await sheet.getByRole('button', { name: /^CLI · / }).click();
@@ -3947,6 +3988,91 @@ test('Executor launch offers automatic grading and sends explicit tiers with the
     await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await response;
     assert.equal(requests.at(-1).profile.tool, 'claude');
+  } finally { await page.close(); }
+});
+
+test('the Executor tier picker shows disabled recommendations and launches a verified tier on a narrow screen', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 320, height: 630 }, hasTouch: true,
+    isMobile: true, colorScheme: 'dark', serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  const direction = randomUUID();
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
+  const owner = { id: 'owner', title: 'Verified tier owner', direction, kind: 'codex',
+    expert: true, chat: true, state: 'idle', pane };
+  const machine = { id: 'local', name: 'Fixture machine', state: 'online', snapshotAvailable: true,
+    directionSubdirectionCreation: true, sidebar: { launchProfiles: true }, agents: [owner],
+    sessions: [{ id: pane.session, title: owner.title, pane, windows: [] }] };
+  const longModel = 'fixture-model-with-a-long-name-that-must-remain-readable-in-the-mobile-picker';
+  const issue = 'This scenario has no current recommendation on this machine. Select an available tier or explicitly choose a verified profile.';
+  const luna = { cli: 'codex', model: longModel, effort: 'medium', speed: 'standard' };
+  const terra = { ...luna, model: 'not-advertised' };
+  const launches = [];
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/session') return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [machine] } });
+    if (path === '/api/agent-launch-options') return route.fulfill({ json: {
+      dispatchPolicy: { luna, terra, sol: terra }, directionExecutorDefaults: true,
+      selections: { luna: { profile: luna, source: 'direction-scene' }, terra: { profile: terra, source: 'direction' }, sol: { issue } },
+      providers: [{ id: 'codex', name: 'Codex', managed: true, controls: ['speed', 'permission'], explicitLaunchSpeed: true,
+        models: [{ id: longModel, label: longModel, efforts: ['medium'] }] }],
+    } });
+    if (path === '/api/subdirections') {
+      launches.push(route.request().postDataJSON());
+      return route.fulfill({ status: 409, json: { error: 'Fixture keeps the launch form open.' } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    const row = page.locator('#groups .record-open').filter({ hasText: owner.title });
+    const sheet = page.locator('#sheet-body');
+    const add = sheet.getByRole('button', { name: 'Add Executor', exact: true });
+    await row.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
+    await add.waitFor();
+    await row.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
+    await add.tap();
+    await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Verified tier');
+    const scene = sheet.getByRole('textbox', { name: 'Scene (optional)', exact: true });
+    await scene.fill('daily');
+    await scene.blur();
+    const tier = sheet.getByRole('button', { name: /^Launch profile by tier/ });
+    await tier.tap();
+    const picker = page.locator('#picker-dialog[open][data-presentation="bottom"]');
+    await picker.waitFor();
+    assert.equal(await add.isDisabled(), true);
+    const unavailable = picker.getByRole('button', { name: 'Sol ' + issue, exact: true });
+    const available = picker.getByRole('button', { name: 'Luna ' + longModel, exact: true });
+    assert.equal(await unavailable.isDisabled(), true);
+    assert.match(await unavailable.ariaSnapshot(), /\[disabled\]/);
+    for (const detail of [unavailable.locator('small'), available.locator('small')]) {
+      assert.equal(await detail.evaluate((element) => getComputedStyle(element).whiteSpace), 'normal');
+      assert.ok(await detail.evaluate((element) => element.scrollWidth <= element.clientWidth));
+    }
+    assert.equal(await picker.locator('.sheet').evaluate((panel) => getComputedStyle(panel).backgroundColor),
+      await page.locator('#overlay > .sheet').evaluate((panel) => getComputedStyle(panel).backgroundColor));
+    await unavailable.dispatchEvent('click');
+    assert.equal(await picker.isVisible(), true);
+    assert.deepEqual(launches, []);
+    await page.keyboard.press('End');
+    assert.equal(await available.evaluate((row) => document.activeElement === row), true);
+    await page.keyboard.press('Escape');
+    await picker.waitFor({ state: 'hidden' });
+    assert.equal(await tier.evaluate((button) => document.activeElement === button), true);
+    assert.equal(await tier.evaluate((button) => button.value), 'auto');
+    await tier.tap();
+    await available.tap();
+    assert.equal(await tier.evaluate((button) => button.value), 'luna');
+    await sheet.getByText('Direction scene · Codex · ' + longModel + ' · medium', { exact: true }).waitFor();
+    assert.deepEqual(launches, []);
+    await add.tap();
+    await sheet.getByRole('alert').getByText('Fixture keeps the launch form open.').waitFor();
+    assert.equal(launches[0].dispatchTier, 'luna');
+    assert.equal(launches[0].scene, 'daily');
+    assert.equal(launches[0].profile, undefined);
   } finally { await page.close(); }
 });
 
@@ -4130,7 +4256,7 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
       if (viewport.width < 500) {
         const [typeBox, tierBox] = await Promise.all([
           sheet.getByLabel(zh ? '预览执行者类型' : 'Preview Executor type').boundingBox(),
-          sheet.getByLabel(zh ? '预览任务档位' : 'Preview task tier').boundingBox(),
+          sheet.getByRole('button', { name: zh ? /^预览任务档位/ : /^Preview task tier/ }).boundingBox(),
         ]);
         assert.ok(tierBox.y >= typeBox.y + typeBox.height);
       }
@@ -4140,7 +4266,15 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
       await sheet.getByText(zh ? 'Agent Team 暂无这个场景的推荐。可以在这里为它设置配置。'
         : 'Agent Team has no current recommendation for this scene. You can set a profile here.').waitFor();
       await sheet.getByLabel(zh ? '预览执行者类型' : 'Preview Executor type').selectOption('executor');
-      await sheet.getByLabel(zh ? '预览任务档位' : 'Preview task tier').selectOption('luna');
+      const tier = sheet.getByRole('button', { name: zh ? /^预览任务档位/ : /^Preview task tier/ });
+      await activate(tier);
+      const tierPicker = page.locator('#picker-dialog');
+      assert.equal(await tierPicker.getByRole('button', { name: 'Terra', exact: true }).getAttribute('aria-current'), 'true');
+      if (mobile) await tierPicker.getByRole('button', { name: 'Luna', exact: true }).tap();
+      else {
+        await page.keyboard.press('ArrowUp');
+        await page.keyboard.press('Enter');
+      }
       await row.getByText('inherited-model', { exact: true }).waitFor();
       assert.deepEqual(previews.at(-1), ['executor', 'luna']);
       await activate(edit);

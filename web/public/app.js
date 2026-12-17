@@ -2739,7 +2739,7 @@ function showDirectionExecutorDefaults(selection, trigger) {
   const { node, direction } = selection.target;
   const endpoint = '/api/direction-executor-defaults';
   const content = directionDefaultsForm({
-    t, nodeName: selection.machine.name || node,
+    t, setPicker, nodeName: selection.machine.name || node,
     read: (preview, signal) => api(pathWith(endpoint, { node, direction, ...preview }), 'GET', null, signal),
     save: (update) => api(endpoint, 'POST', { node, direction, ...update }),
     close: closeSheet,
@@ -4776,7 +4776,7 @@ function showTaskDispatch(task, trigger, reload) {
     hosts.unshift({ id: executorNode, name: machineName(executorNode) });
   }
   const path = '/api/kanban/' + task.id + '/dispatch';
-  const form = dispatchForm({ task, hosts, t,
+  const form = dispatchForm({ task, hosts, t, setPicker,
     request: (method, input) => method === 'GET' ? api(pathWith(path, input)) : api(path, method, input),
     cancel: () => mainSheet.close(),
     saved(updated) {

@@ -2,21 +2,24 @@ import { button, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export const dispatchTiers = ['luna', 'terra', 'sol'];
 export const dispatchTierLabel = (tier) => tier && tier[0].toUpperCase() + tier.slice(1);
+export const dispatchTierOptions = dispatchTiers.map((value) => ({ value, label: dispatchTierLabel(value) }));
 export const dispatchSourceLabel = (t, source = 'global') => t('dispatchSource-' + source);
 export const dispatchProfileLabel = (profile) => profile
   ? [profile.cli, profile.model, profile.effort, profile.speed].filter(Boolean).join(' · ') : '';
 
-export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
+export function dispatchForm({ task, hosts, t, setPicker, request, cancel, saved }) {
   const form = make('form', 'workspace-form');
   const machine = make('select');
   const executor = make('select');
-  const tier = make('select');
+  const tier = make('button', 'picker-button');
   const scene = make('input');
   scene.pattern = '[a-z0-9][a-z0-9_\\-]{0,39}';
   scene.maxLength = 40;
   scene.placeholder = t('executorDefaultsNoScene');
   const reason = make('textarea');
   const criteria = make('p', 'sheet-note');
+  criteria.id = 'dispatch-tier-criteria';
+  tier.setAttribute('aria-describedby', criteria.id);
   const override = make('input');
   const model = make('select');
   const effort = make('select');
@@ -171,13 +174,13 @@ export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
   }
 
   options(machine, hosts.map(({ id, name }) => ({ value: id, name })), node);
-  options(tier, dispatchTiers.map((value) => ({ value, name: dispatchTierLabel(value) })), 'terra');
   options(speed, ['standard', 'fast', 'ultrafast', 'flex'].map((value) => ({ value, name: value })), 'standard');
   overrideFields.append(label('model', model), label('launchReasoning', effort),
     label('chatSpeed', speed), label('dispatchOverrideReason', overrideReason));
   form.append(label('subdirectionExecutionMachine', machine), label('dispatchExecutor', executor),
     label('dispatchTier', tier), criteria, label('executorScene', scene), label('dispatchReason', reason), overrideToggle,
     overrideFields, description, status, sheetActions(button(t('cancel'), 'plain', cancel), check, apply));
+  setPicker(tier, t('dispatchTier'), dispatchTierOptions, 'terra', invalidate);
   machine.addEventListener('change', loadExecutors);
   model.addEventListener('change', loadEfforts);
   executor.addEventListener('change', () => {
@@ -186,7 +189,7 @@ export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
     override.checked = false;
     invalidate();
   });
-  for (const field of [tier, override, model, effort, speed]) field.addEventListener('change', invalidate);
+  for (const field of [override, model, effort, speed]) field.addEventListener('change', invalidate);
   for (const field of [scene, reason, overrideReason]) field.addEventListener('input', invalidate);
   form.addEventListener('submit', (event) => { event.preventDefault(); send(false); });
   void loadExecutors();

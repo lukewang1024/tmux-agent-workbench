@@ -1,6 +1,6 @@
 import { glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { modelPickerOption } from './picker.js?v=WORKBENCH_CACHE_VERSION';
-import { dispatchTierLabel, dispatchTiers } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
+import { dispatchTierOptions, dispatchTiers } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
 
 const customModel = '#custom-model';
 const speeds = ['fast', 'ultrafast'];
@@ -48,8 +48,9 @@ export function launchFields({ t, target, load, update, setPicker }) {
   choose.append(glyph('edit'));
   const reset = make('button', 'plain', t('useLastLaunchConfiguration'));
   const editor = make('div', 'workspace-form launch-profile-editor');
-  const tier = make('select');
-  const tierField = make('label', '', t('dispatchLaunchTier'));
+  const tier = make('button', 'picker-button');
+  const tierLabel = t('dispatchLaunchTier');
+  const tierField = make('label', '', tierLabel);
   tierField.hidden = true;
   tierField.append(tier);
   editor.hidden = true;
@@ -111,28 +112,23 @@ export function launchFields({ t, target, load, update, setPicker }) {
       && (!preset.effort || effortOptions(provider, preset.model).includes(preset.effort));
   }
 
-  function launchTierOptions(policy) {
+  function launchTierOptions(policy, selected = 'auto') {
     defaults = policy;
     tierField.hidden = !policy;
-    tier.replaceChildren();
-    if (!policy) return;
-    const choice = (value, label, disabled = false) => {
-      const item = make('option', '', label);
-      item.value = value;
-      item.disabled = disabled;
-      return item;
-    };
-    tier.append(choice('auto', t('dispatchLaunchAutomatic')));
-    tier.append(choice('', t('dispatchLaunchCustom')));
-    for (const key of dispatchTiers) {
-      const preset = tierPreset(key);
-      const available = tierAvailable(preset);
-      tier.append(choice(key, dispatchTierLabel(key) + (available ? ' · ' + preset.model
-        : ' · ' + t('dispatchLaunchUnavailable')), !available));
-    }
+    const options = policy ? [
+      { value: 'auto', label: t('dispatchLaunchAutomatic') },
+      { value: '', label: t('dispatchLaunchCustom') },
+      ...dispatchTierOptions.map((option) => {
+        const preset = tierPreset(option.value);
+        const available = tierAvailable(preset);
+        const detail = available ? preset.model : selections?.[option.value]?.issue || t('dispatchLaunchUnavailable');
+        return { ...option, detail, disabled: !available };
+      }),
+    ] : [];
+    setPicker(tier, tierLabel, options, selected, applyTier, { wrap: true });
   }
 
-  tier.onchange = () => {
+  function applyTier() {
     if (useTierSelection) {
       const key = dispatchTiers.includes(tier.value) ? tier.value : 'terra';
       const preset = tierPreset(key);
@@ -176,7 +172,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
     customized = Boolean(preset);
     paint();
     update();
-  };
+  }
 
   function closeEditor() {
     editor.hidden = true;
@@ -218,10 +214,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
       selections = data.selections;
       useTierSelection = target === 'executor' && data.directionExecutorDefaults === true;
       launchTierOptions(data.dispatchPolicy);
-      if (target === 'executor' && data.dispatchPolicy) {
-        tier.value = 'auto';
-        tier.onchange();
-      }
+      if (target === 'executor' && data.dispatchPolicy) applyTier();
       ready = true;
       paint();
     } catch (error) {
@@ -233,13 +226,13 @@ export function launchFields({ t, target, load, update, setPicker }) {
 
   reset.onclick = () => {
     if (useTierSelection) {
-      tier.value = 'auto';
-      tier.onchange();
+      launchTierOptions(defaults);
+      applyTier();
       choose.focus({ preventScroll: true });
       return;
     }
     profile = last;
-    tier.value = '';
+    launchTierOptions(defaults, '');
     automatic = target === 'executor' && Boolean(defaults);
     customized = false;
     paint();
@@ -331,7 +324,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
       profile = { ...preserveProfile({ model: selectedModel(), effort: effort.value,
         yolo: permission.value === 'yolo', speed: speed.value,
         no_fast: speed.value === (provider.explicitLaunchSpeed ? 'default' : 'off') }, provider, target), ...dispatch };
-      if (!useTierSelection) tier.value = '';
+      if (!useTierSelection) launchTierOptions(defaults, '');
       customized = true;
       done();
     };

@@ -1,16 +1,14 @@
 import { button, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { dispatchTierLabel, dispatchTiers } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
+import { dispatchTierOptions } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
 import { defaultsForEditing, directionDefaultsEditor, executorCLIName, executorScopeHelp, executorTypeOptions,
   labeledControl } from './direction-defaults-editor.js?v=WORKBENCH_CACHE_VERSION';
 
-export function directionDefaultsForm({ t, nodeName, read, save, close }) {
+export function directionDefaultsForm({ t, nodeName, read, save, close, setPicker }) {
   const root = make('div', 'executor-defaults');
   const overview = make('section', 'workspace-form executor-defaults-overview');
   const role = make('select');
   executorTypeOptions(t, role);
-  const tier = make('select');
-  for (const value of dispatchTiers) tier.add(new Option(dispatchTierLabel(value), value));
-  tier.value = 'terra';
+  const tier = make('button', 'picker-button');
   const filters = make('div', 'executor-defaults-filters');
   filters.append(labeledControl(t('executorDefaultsPreviewType'), role), labeledControl(t('executorDefaultsPreviewTier'), tier));
   const roleHelp = make('p', 'sheet-note', t(executorScopeHelp[role.value]));
@@ -145,7 +143,7 @@ export function directionDefaultsForm({ t, nodeName, read, save, close }) {
     roleHelp.textContent = t(executorScopeHelp[role.value]);
     void load();
   });
-  tier.addEventListener('change', () => void load());
+  setPicker(tier, t('executorDefaultsPreviewTier'), dispatchTierOptions, 'terra', () => void load());
   void load();
   return root;
 }
