@@ -3250,7 +3250,11 @@ test('rename is authorized and routed to the exact node, with a legacy-node upgr
   const cookies = new Map(['owner', 'operator', 'viewer'].map((id) => [id, auth.issueSession(id).split(';')[0]]));
   const direction = '11aa0000-1111-7777-aaaa-555555555555';
   const thread = '22bb0000-1111-7777-aaaa-555555555555';
-  const record = { id: 'agent-' + '1'.repeat(24), title: 'Original', direction, thread, kind: 'codex',
+  const taskThread = '33cc0000-1111-7777-aaaa-555555555555';
+  const ownerDirection = '44dd0000-1111-7777-aaaa-555555555555';
+  const assignment = { id: 1, executorThread: taskThread, executorNode: 'executor-node', executorDirection: direction,
+    ownerNode: 'local', ownerDirection };
+  const record = { id: 'agent-' + '1'.repeat(24), title: 'Original', direction, thread, taskThread, kind: 'codex',
     pane: { pane: '%3', key: '1.2.3.4', session: '$2', window: '@3', windowName: 'Original' } };
   const records = new Map(['local', ...peers].map((id) => [id, { ...record }]));
   const mutations = [];
@@ -3305,6 +3309,8 @@ test('rename is authorized and routed to the exact node, with a legacy-node upgr
   assert.deepEqual(mutations, [{ id: 'executor-node', args: input }]);
   const before = await observed('executor-node', 'online', input.title);
   assert.equal(before.agents[0].thread, record.thread);
+  assert.equal(before.agents[0].taskThread, taskThread);
+  assert.equal(before.agents[0].direction, direction);
   assert.equal((await observed('local', 'online', record.title)).agents[0].id, record.id);
   const old = await rename('older-node', 'owner');
   assert.equal(old.status, 503);
@@ -3319,12 +3325,16 @@ test('rename is authorized and routed to the exact node, with a legacy-node upgr
   assert.deepEqual(after.agents, before.agents);
 
   const roster = new DirectionRoster(store.directory);
-  roster.apply([{ ...after, catalogObservedAt: 1 }]);
+  const local = await observed('local', 'online', record.title);
+  roster.apply([{ ...after, catalogObservedAt: 1 }, local], [assignment]);
   const restored = new DirectionRoster(store.directory);
-  restored.apply([{ ...after, agents: [], catalogObservedAt: 2 }]);
-  const [ended] = restored.apply([{ ...after, agents: [], catalogObservedAt: 2100 }]);
+  restored.apply([{ ...after, agents: [], catalogObservedAt: 2 }, local], [assignment]);
+  const [ended] = restored.apply([{ ...after, agents: [], catalogObservedAt: 2100 }, local], [assignment]);
   assert.equal(ended.terminatedAgents[0].title, input.title);
   assert.equal(ended.terminatedAgents[0].thread, thread);
+  const archived = restored.taskExecutorHistory('executor-node', { thread: taskThread, direction });
+  assert.equal(archived.id, record.id);
+  assert.deepEqual(archived.rosterOwner, { node: 'local', direction: ownerDirection });
 });
 
 test('a gateway restart drains HTTP and restores both paired nodes without reconnecting them manually', { timeout: 25_000 }, async (t) => {

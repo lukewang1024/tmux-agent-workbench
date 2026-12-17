@@ -314,6 +314,7 @@ impl StateMachine {
                     kind: observation.kind,
                     label: observation.label.clone(),
                     thread_name: None,
+                    direction_manual_title: None,
                     task_progress: None,
                     target: observation.target.clone(),
                     process: Some(observation.process.clone()),

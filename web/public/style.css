@@ -892,6 +892,8 @@ a.sheet-row { color: inherit; text-decoration: none; }
 .sheet-row small { flex: 0 1 auto; min-width: 0; max-width: 55%; overflow: hidden; color: var(--muted); font-size: 11px; text-align: end; text-overflow: ellipsis; white-space: nowrap; }
 .sheet-row small:empty { display: none; }
 .choice { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 650; }
+.sheet-row.rename-unavailable { display: grid; grid-template-columns: auto minmax(0, 1fr); row-gap: 3px; padding-block: 7px; color: var(--muted); cursor: default; }
+.sheet-row.rename-unavailable small { grid-column: 2; max-width: none; overflow: visible; overflow-wrap: anywhere; text-align: start; text-overflow: clip; white-space: normal; }
 .workspace-form, .pane-form { display: grid; gap: 8px; }
 .launch-fields:not([hidden]) { display: grid; gap: 5px; border: 0; padding: 0; margin: 2px 0; min-width: 0; }
 .launch-profile-heading { display: flex; align-items: center; gap: 4px; font-size: 13px; }

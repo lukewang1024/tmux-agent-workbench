@@ -54,6 +54,7 @@ export function agentListItem(item, options) {
   const toggle = menuChoice ? null : disclosure(item, options, focusId + '/toggle');
   const canPin = sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction);
   const hasAgent = !item.sessionRecord && item.pane && item.kind !== 'shell';
+  const directionAgent = !item.sessionRecord && item.direction && role;
   const row = recordListItem({
     className: [
       item.worker && 'worker-row',
@@ -73,7 +74,7 @@ export function agentListItem(item, options) {
       label: item.sessionRecord ? t('reorderPinnedSession', { session: title }) : t('reorderPinnedAgent', { agent: title }),
       description: t(item.sessionRecord ? 'reorderPinnedSessionKeys' : 'reorderPinnedAgentKeys'),
     },
-    menu: !menuChoice && (item.terminatedAt ? dismissable : canPin || hasAgent || (item.sessionRecord && typeof item.canClose === 'boolean'))
+    menu: !menuChoice && (directionAgent || (item.terminatedAt ? dismissable : canPin || hasAgent || (item.sessionRecord && typeof item.canClose === 'boolean')))
       ? mountMenu : null,
   });
   const primary = row.querySelector('.record-open');

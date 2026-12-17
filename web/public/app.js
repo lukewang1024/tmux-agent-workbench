@@ -1924,9 +1924,11 @@ function showAgentRename(item, machine, title, trigger) {
     } catch (error) {
       const labels = {
         rename_invalid: 'agentRenameInvalid', rename_conflict: 'agentRenameConflict',
-        rename_unsupported: 'agentRenameUnsupported', rename_failed: 'agentRenameFailed',
+        rename_unsupported: 'agentRenameUnsupported', rename_unavailable: 'agentRenameUnavailable',
+        rename_failed: 'agentRenameFailed',
       };
-      notice.textContent = labels[error.code] ? t(labels[error.code]) : error.message;
+      const label = error.status === 403 ? 'agentRenamePermission' : labels[error.code];
+      notice.textContent = label ? t(label) : error.message;
     } finally {
       save.disabled = name.readOnly = false;
     }
@@ -1935,10 +1937,40 @@ function showAgentRename(item, machine, title, trigger) {
   name.select();
 }
 
+function agentRenameReason(item, machine) {
+  if (!canWrite()) return 'agentRenamePermission';
+  if (item.exited || item.terminatedAt) return 'agentRenameEnded';
+  if (disconnected || machine.state !== 'online') return 'agentRenameOffline';
+  if (machine.catalogStale || machine.snapshotAvailable === false || item.stale) return 'agentRenameChecking';
+  if (machine.agentRename === null) return 'agentRenameUnavailable';
+  if (machine.agentRename !== true) return 'agentRenameUnsupported';
+  if (item.pane?.launchPending) return 'agentRenameStarting';
+  if (item.canRename !== true || !item.pane?.key) return 'agentRenameChecking';
+  return '';
+}
+
 function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTerminal = true, includeFilter = false } = {}) {
   const session = item.sessionRecord;
   const title = item.manualTitle || (item.worker?.direction ? item.worker.title : item.worker?.name || item.title);
   const actions = [];
+  if (!session && item.direction && agentRole(item)) {
+    const reason = agentRenameReason(item, machine);
+    const label = t('renameAgent');
+    const rename = menuAction(choice(label, reason && t(reason), () => {
+      if (!reason) showAgentRename(item, machine, title, trigger);
+    }), 'rename');
+    rename.prepend(glyph('edit'));
+    if (reason) {
+      const detail = rename.querySelector('small');
+      detail.id = 'agent-rename-reason';
+      rename.classList.add('rename-unavailable');
+      rename.setAttribute('aria-disabled', 'true');
+      rename.setAttribute('aria-label', label);
+      rename.setAttribute('aria-describedby', detail.id);
+      delete rename.dataset.tooltipOverflow;
+    }
+    actions.push(rename);
+  }
   let dismissRecords;
   if (canWrite() && sharedDirections && !session && item.direction && isDirectionOwner(item)) {
     const ended = machine.endedDirectionCounts?.[item.id];
@@ -1950,10 +1982,12 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
     }
   }
   if (item.terminatedAt) {
-    if (!canWrite()) return;
-    const count = item.expert ? stoppedDescendantCount(item, machine) : 0;
-    const dismiss = menuAction(choice(t('dismissTerminatedAgent'), '', () => dismissTerminated(item, machine, count)), 'close');
-    actionSheet(title, dismissRecords ? [dismiss, dismissRecords] : [dismiss], anchor, trigger);
+    if (canWrite()) {
+      const count = item.expert ? stoppedDescendantCount(item, machine) : 0;
+      actions.push(menuAction(choice(t('dismissTerminatedAgent'), '', () => dismissTerminated(item, machine, count)), 'close'));
+      if (dismissRecords) actions.push(dismissRecords);
+    }
+    if (actions.length) actionSheet(title, actions, anchor, trigger);
     return;
   }
   if (canWrite() && session && item.pane && machine.state === 'online') {
@@ -1976,16 +2010,6 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
       { direction: Boolean(owner), role: directionOnly ? AgentRole.Owner : undefined }));
   }
   if (!session && item.pane && !item.exited) {
-    if (canWrite() && item.direction && agentRole(item)) {
-      const unavailable = disconnected || machine.state !== 'online' ? 'agentRenameOffline'
-        : machine.agentRename !== true ? 'agentRenameUnsupported'
-        : item.canRename !== true || item.stale || machine.catalogStale ? 'agentRenameChecking' : '';
-      const rename = choice(t('renameAgent'), unavailable && t(unavailable), () => showAgentRename(item, machine, title, trigger));
-      menuAction(rename, 'rename');
-      rename.prepend(glyph('edit'));
-      rename.disabled = Boolean(unavailable);
-      actions.push(rename);
-    }
     const direction = canWrite() && !item.stale && item.direction && isDirectionOwner(item)
       && subdirectionLocation({ node: machine.id, session: item.pane.session, direction: item.direction },
         { agent: item.id, pane: item.pane.key });

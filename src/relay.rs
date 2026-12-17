@@ -354,6 +354,7 @@ fn deliver_event<B: NotificationBackend>(
         kind: parse_kind(&event.agent_kind).unwrap_or(AgentKind::Codex),
         label: event.agent_label,
         thread_name: None,
+        direction_manual_title: None,
         task_progress: None,
         target: TmuxTarget {
             session_id: focus

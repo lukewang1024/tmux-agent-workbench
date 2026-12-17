@@ -645,6 +645,7 @@ mod tests {
             kind: crate::model::AgentKind::Codex,
             label: "build".into(),
             thread_name: None,
+            direction_manual_title: None,
             task_progress: None,
             target: TmuxTarget {
                 session_id: "$1".into(),

@@ -39,7 +39,12 @@ pub struct Target<'a> {
 impl Target<'_> {
     /// An explicit Agent close targets one process. Closing its pane or a containing
     /// group additionally checks for active work.
-    fn validate(&self, paths: &Paths, tmux: &Tmux, observe: bool) -> Result<Option<AgentProcess>> {
+    pub(crate) fn validate(
+        &self,
+        paths: &Paths,
+        tmux: &Tmux,
+        observe: bool,
+    ) -> Result<Option<AgentProcess>> {
         let live = read_pane(tmux, self.pane)?;
         if live.key != self.key {
             return Err(CHANGED.into());

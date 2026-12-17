@@ -839,12 +839,16 @@ impl Detector {
         for agent in &mut agents {
             if !agent.exited
                 && let Some(pane) = self.panes.get(&agent.target.pane_id)
-                && pane.direction_title
                 && pane.target.session_id == agent.target.session_id
                 && pane.target.window_id == agent.target.window_id
             {
-                agent.label.clone_from(&pane.target.window_name);
-                agent.thread_name = Some(agent.label.clone());
+                agent
+                    .direction_manual_title
+                    .clone_from(&pane.direction_manual_title);
+                if pane.direction_title && pane.direction_manual_title.is_none() {
+                    agent.label.clone_from(&pane.target.window_name);
+                    agent.thread_name = Some(agent.label.clone());
+                }
             }
         }
         agents
@@ -1652,6 +1656,7 @@ mod tests {
                     current_path: "/tmp".into(),
                     role: None,
                     direction_title: false,
+                    direction_manual_title: None,
                     visible: false,
                     window_active: false,
                     pane_active: false,

@@ -478,6 +478,8 @@ enum Command {
         recover: bool,
     },
     #[command(hide = true)]
+    WebRenameAgent,
+    #[command(hide = true)]
     CloseTarget {
         #[arg(long)]
         pane: String,
@@ -2869,6 +2871,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     tmux_agent_workbench::direction::auto_close::run(&paths, &server, input)?;
                 println!("{result}");
             }
+        }
+        Command::WebRenameAgent => {
+            use std::io::Read;
+            let mut input = Vec::new();
+            std::io::stdin().take(16_385).read_to_end(&mut input)?;
+            if input.len() > 16_384 {
+                return Err("Agent rename request is too large".into());
+            }
+            let request = serde_json::from_slice(&input)?;
+            let server = ServerIdentity::discover()?;
+            println!(
+                "{}",
+                tmux_agent_workbench::task_title::rename_direction_agent(&paths, &server, request)?
+            );
         }
         Command::CloseTarget {
             pane,

@@ -121,13 +121,13 @@ test('Owner and Executor menus rename by keyboard and touch without dropping con
   const direction = randomUUID();
   const agent = (slot, title, expert = false) => ({
     id: 'agent-' + String(slot).repeat(24), title, direction, expert, kind: 'codex',
-    state: expert ? 'idle' : 'working', chat: true, structured: true, canRename: true, thread: randomUUID(),
+    state: expert ? 'done' : 'working', chat: true, structured: true, canRename: true, thread: randomUUID(),
     pane: { pane: '%' + slot, key: '1.2.' + slot + '.' + (slot + 20), session: '$2', window: '@' + slot,
       windowName: expert ? 'Owner' : title, direction, directionExpert: expert },
   });
   const owner = agent(1, 'Fixture direction', true);
   const executor = agent(2, 'Fixture Executor');
-  const older = { ...agent(3, 'Older Owner', true), canRename: undefined };
+  const older = agent(3, 'Older Owner', true);
   let supported = true;
   let rejectEdit = true;
   const revisions = [];
@@ -199,7 +199,7 @@ test('Owner and Executor menus rename by keyboard and touch without dropping con
     await desktop.locator('#groups').getByText('Renamed Owner’s 文档', { exact: true }).waitFor();
   } finally { await desktop.close(); }
 
-  const mobile = await browser.newPage({ viewport: { width: 393, height: 852 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const mobile = await browser.newPage({ viewport: { width: 320, height: 852 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
   try {
     const row = mobile.locator('#groups .record-row').filter({ hasText: executor.title });
     await mobile.goto(origin);
@@ -219,10 +219,85 @@ test('Owner and Executor menus rename by keyboard and touch without dropping con
     supported = false;
     await mobile.reload();
     await mobile.locator('#groups .record-row').filter({ hasText: older.title }).locator('.item-menu').tap();
-    const oldRename = mobile.getByRole('button', { name: /Rename.*Update Workbench/ });
+    const oldRename = mobile.getByRole('button', { name: 'Rename', exact: true });
     await oldRename.waitFor();
     assert.equal(await oldRename.isDisabled(), true);
+    assert.equal(await oldRename.getAttribute('aria-describedby'), 'agent-rename-reason');
+    await oldRename.getByText('Update Workbench on this Agent’s node to rename it.').waitFor();
   } finally { await mobile.close(); }
+});
+
+test('Rename explains every unavailable state at desktop and 320px without a tooltip', {
+  skip: !playwright, timeout: 60_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const direction = randomUUID();
+  const pane = { pane: '%7', key: '1.2.7.30', session: '$2', window: '@7', windowName: 'Owner', direction, directionExpert: true };
+  const owner = { id: 'agent-' + '7'.repeat(24), title: 'Current fixture Owner', direction, expert: true, kind: 'codex',
+    state: 'done', chat: true, thread: randomUUID(), canRename: true, pane };
+  const variants = [
+    { node: { agentRename: false }, reason: 'Update Workbench on this Agent’s node to rename it.' },
+    { node: { agentRename: null }, reason: 'Workbench could not verify rename support on this node. Try again shortly.' },
+    { node: { state: 'offline' }, reason: 'Reconnect this Agent’s node to rename it.' },
+    { node: { catalogStale: true }, reason: 'Wait for Workbench to verify this Agent.' },
+    { agent: { canRename: false, pane: { ...pane, launchPending: true } }, reason: 'Wait for this Agent to finish starting.' },
+    { agent: { canRename: false }, reason: 'Wait for Workbench to verify this Agent.' },
+    { ended: true, reason: 'This Agent’s session has ended.' },
+    { viewer: true, reason: 'Your Workbench access cannot rename this Agent.' },
+  ];
+  for (const width of [1280, 320]) {
+    const phone = width === 320;
+    const page = await browser.newPage({ viewport: { width, height: 760 }, isMobile: phone, hasTouch: phone, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6_000);
+    let fixtureState;
+    let writes = 0;
+    await page.route('**/api/**', (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/session') return fixtureState.viewer
+        ? route.fulfill({ json: { authenticated: true, role: 'viewer', nodes: ['local'], viewId: 'rename-viewer' } })
+        : route.continue();
+      if (path === '/api/agents/rename') writes++;
+      if (path === '/api/workspace') {
+        const entry = { ...owner, ...fixtureState.agent };
+        return route.fulfill({ json: { sharedTasks: true, nodes: [{ id: 'local', name: 'Fixture', state: 'online', agentRename: true,
+          snapshotAvailable: true, agents: fixtureState.ended ? [] : [entry],
+          ...(fixtureState.ended && { terminatedAgents: [{ ...entry, pane: undefined, terminatedAt: 12345 }] }),
+          ...fixtureState.node,
+        }] } });
+      }
+      return route.fulfill({ json: {} });
+    });
+    try {
+      for (const variant of variants) {
+        fixtureState = variant;
+        await page.goto(origin);
+        const menu = page.locator('#groups .record-row').filter({ hasText: owner.title }).locator('.item-menu');
+        try {
+          if (phone) await menu.tap();
+          else await menu.press('Enter');
+        } catch (error) {
+          throw new Error(`Could not open the ${width}px menu for: ${variant.reason}`, { cause: error });
+        }
+        const rename = page.getByRole('button', { name: 'Rename', exact: true });
+        const reason = rename.getByText(variant.reason, { exact: true });
+        await reason.waitFor();
+        assert.equal(await rename.getAttribute('aria-disabled'), 'true');
+        assert.equal(await rename.getAttribute('aria-describedby'), await reason.getAttribute('id'));
+        assert(await reason.evaluate((detail) => {
+          const bounds = detail.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(detail);
+          return getComputedStyle(detail).whiteSpace === 'normal' && [...range.getClientRects()].every((rect) =>
+            rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1 && rect.bottom <= bounds.bottom + 1);
+        }), `${width}px: ${variant.reason}`);
+        await rename.focus();
+        assert(await rename.evaluate((button) => document.activeElement === button));
+        await page.keyboard.press('Enter');
+        assert.equal(await page.getByRole('textbox', { name: 'Agent name' }).count(), 0);
+      }
+      assert.equal(writes, 0);
+    } finally { await page.close(); }
+  }
 });
 
 async function setToolbarSafeArea(page) {

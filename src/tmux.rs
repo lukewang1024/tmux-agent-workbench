@@ -38,6 +38,7 @@ pub struct Pane {
     pub current_path: String,
     pub role: Option<String>,
     pub direction_title: bool,
+    pub direction_manual_title: Option<String>,
     pub visible: bool,
     pub window_active: bool,
     pub pane_active: bool,
@@ -412,6 +413,7 @@ impl Tmux {
             "#{pane_last}",
             "#{pane_current_path}",
             crate::direction::TITLE_FORMAT,
+            crate::direction::MANUAL_TITLE_FORMAT,
         ]
         .join(&separator);
         // The same pane inventory feeds detection and all sidebars. A unique
@@ -567,7 +569,7 @@ impl Tmux {
                     let pane: Vec<_> = pane_row.split(&separator).collect();
                     let extra: Vec<_> = extra_row.split(&separator).collect();
                     pane_rows.push(pane.join(&FIELD_SEPARATOR.to_string()));
-                    if pane.len() != 19 || extra.len() != 15 {
+                    if pane.len() != 20 || extra.len() != 15 {
                         // Preserve detection when a sidebar-only option
                         // cannot be represented by the inventory format.
                         surface_valid = false;
@@ -804,13 +806,21 @@ fn apply_client_visibility(panes: &mut [Pane], clients: &ClientPanes) {
 
 fn parse_pane(line: &str, visible: &HashSet<String>) -> Result<Pane, TmuxError> {
     let fields: Vec<_> = line.split(FIELD_SEPARATOR).collect();
-    if fields.len() != 19 {
+    if fields.len() != 20 {
         return Err(TmuxError::InvalidRow(line.to_owned()));
     }
     let pane_id = fields[5].to_owned();
     if !valid_pane_id(&pane_id) {
         return Err(TmuxError::InvalidRow(line.to_owned()));
     }
+    let direction_manual_title = if let Some(title) = fields[19].strip_prefix('p') {
+        Some(sanitize_text(title, 256))
+    } else {
+        // tmux doubles literal backslashes when it stores a window name.
+        fields[19]
+            .strip_prefix('w')
+            .map(|title| sanitize_text(&title.replace("\\\\", "\\"), 256))
+    };
     Ok(Pane {
         target: TmuxTarget {
             session_id: fields[0].to_owned(),
@@ -833,6 +843,7 @@ fn parse_pane(line: &str, visible: &HashSet<String>) -> Result<Pane, TmuxError> 
         current_path: sanitize_text(fields[17], 1024),
         role: (!fields[10].is_empty()).then(|| fields[10].to_owned()),
         direction_title: fields[18] == "1",
+        direction_manual_title,
         visible: visible.contains(&pane_id),
         window_active: fields[11] == "1",
         pane_active: fields[12] == "1",
@@ -1113,7 +1124,7 @@ mod tests {
 
     #[test]
     fn parses_inventory_and_visibility() {
-        let row = "$1\u{1f}task\u{1f}@2\u{1f}3\u{1f}agent\u{1f}%4\u{1f}0\u{1f}123\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}1\u{1f}8\u{1f}9\u{1f}10\u{1f}0\u{1f}/tmp/task\u{1f}1";
+        let row = "$1\u{1f}task\u{1f}@2\u{1f}3\u{1f}agent\u{1f}%4\u{1f}0\u{1f}123\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}1\u{1f}8\u{1f}9\u{1f}10\u{1f}0\u{1f}/tmp/task\u{1f}1\u{1f}pManual name";
         let pane = parse_pane(row, &HashSet::from(["%4".into()])).unwrap();
         assert_eq!(pane.target.session_name, "task");
         assert_eq!(pane.root_pid, 123);
@@ -1121,6 +1132,7 @@ mod tests {
         assert_eq!(pane.content_revision, "title:8:9:10");
         assert_eq!(pane.current_path, "/tmp/task");
         assert!(pane.direction_title);
+        assert_eq!(pane.direction_manual_title.as_deref(), Some("Manual name"));
     }
 
     #[test]
@@ -1130,12 +1142,12 @@ mod tests {
         assert_eq!(clients.unobscured(), HashSet::new());
 
         let sidebar = parse_pane(
-            "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%8\u{1f}0\u{1f}123\u{1f}sidebar\u{1f}tmux-agent-workbench\u{1f}sidebar\u{1f}1\u{1f}1\u{1f}0\u{1f}0\u{1f}0\u{1f}0\u{1f}/tmp/task\u{1f}0",
+            "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%8\u{1f}0\u{1f}123\u{1f}sidebar\u{1f}tmux-agent-workbench\u{1f}sidebar\u{1f}1\u{1f}1\u{1f}0\u{1f}0\u{1f}0\u{1f}0\u{1f}/tmp/task\u{1f}0\u{1f}",
             &clients.unobscured(),
         )
         .unwrap();
         let agent = parse_pane(
-            "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%4\u{1f}1\u{1f}456\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}0\u{1f}8\u{1f}9\u{1f}10\u{1f}1\u{1f}/tmp/task\u{1f}0",
+            "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%4\u{1f}1\u{1f}456\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}0\u{1f}8\u{1f}9\u{1f}10\u{1f}1\u{1f}/tmp/task\u{1f}0\u{1f}",
             &clients.unobscured(),
         )
         .unwrap();
@@ -1153,7 +1165,7 @@ mod tests {
         let clients = parse_client_panes("%4\u{1f}attached,focused,UTF-8\u{1f}1\u{1f}\n");
         let mut panes = vec![
             parse_pane(
-                "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%4\u{1f}0\u{1f}456\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}1\u{1f}8\u{1f}9\u{1f}10\u{1f}0\u{1f}/tmp/task\u{1f}0",
+                "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%4\u{1f}0\u{1f}456\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}1\u{1f}8\u{1f}9\u{1f}10\u{1f}0\u{1f}/tmp/task\u{1f}0\u{1f}",
                 &clients.unobscured(),
             )
             .unwrap(),

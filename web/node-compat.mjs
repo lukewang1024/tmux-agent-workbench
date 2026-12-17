@@ -29,13 +29,28 @@ export class CoreCapabilities {
 
   constructor(run) { this.run = run; }
 
-  supports(args, options) {
+  async supports(args, options) {
+    return (await this.supportStatus(args, options)) === true;
+  }
+
+  invalidate(args) {
+    this.#probes.delete(args.join(' '));
+  }
+
+  supportStatus(args, options) {
     const command = args.join(' ');
     const cached = this.#probes.get(command);
     if (cached?.until > Date.now()) return cached.task;
     const usage = new RegExp('^[ \\t]*Usage: .* ' + command + '(?:\\s|$)', 'm');
-    const task = this.run([...args, '--help'], options).then((help) => usage.test(help)).catch(() => false);
-    this.#probes.set(command, { task, until: Date.now() + 30_000 });
+    const task = this.run([...args, '--help'], options).then(
+      (help) => usage.test(help) ? true : null,
+      (error) => unknownCoreCommand(error) ? false : null,
+    );
+    const probe = { task, until: Date.now() + 30_000 };
+    this.#probes.set(command, probe);
+    void task.then((status) => {
+      if (status === null) probe.until = Date.now() + 1_000;
+    });
     return task;
   }
 

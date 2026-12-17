@@ -489,8 +489,9 @@ export class LocalNode {
       this.supportsGroupClose(),
       this.supportsExecutorHandoff(),
       this.coreCapabilities.supports(['direction', 'add-hosted-subdirection']),
-      this.coreCapabilities.supports(['web-rename-agent'], { useTmux: false }),
+      this.coreCapabilities.supportStatus(['web-rename-agent'], { useTmux: false }),
     ]);
+    const renameSupport = renameAgent.status === 'fulfilled' ? renameAgent.value : null;
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
     const inventory = panes.status === 'fulfilled' ? panes.value : [];
     const live = inventory.filter((pane) => !pane.dead);
@@ -573,8 +574,8 @@ export class LocalNode {
         ...(expert && { expert: true }),
         ...(manualTitle && { manualTitle }),
         ...(worker && { worker: manualTitle ? { ...worker, title: manualTitle } : worker }),
-        ...(direction && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus && !location.launchPending
-          && { canRename: true }),
+        ...(direction && { canRename: renameSupport === true && observedProcess && !agent.exited && !agent.stale
+          && !agent.relay_focus && !location.launchPending && location.window === agent.target.window_id }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         ...(!agent.exited && !agent.stale && needsHookReview(agent) ? { blockedReason: 'hook_review' }
           : !agent.exited && !agent.stale && needsTraeSignIn(agent) ? { blockedReason: 'authentication' }
@@ -732,7 +733,7 @@ export class LocalNode {
       pinnedAgents: prependFixedPins(fixedPins, pinnedAgents, (agent) => agent.pane?.window || agent.id),
       ...(typeof sidebar?.sharedPinOrder === 'boolean' && { sharedPinOrder: sidebar.sharedPinOrder }),
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
-      agentRename: renameAgent.status === 'fulfilled' && renameAgent.value,
+      agentRename: renameSupport,
       imagePrompts: true, agentSessionCreation: true, terminalSessionCreation: true, chatSpeed: true, chatQueue: true,
       chatInputReadiness: true,
       ...(executorHandoff.status === 'fulfilled' && executorHandoff.value && { executorHandoff: 1 }),
@@ -845,12 +846,19 @@ export class LocalNode {
     }
     const args = ['web-rename-agent'];
     const unsupported = () => new Failure(503, 'Update Workbench on this Agent’s node to rename it.', 'rename_unsupported');
-    if (!await this.coreCapabilities.supports(args, { useTmux: false })) throw unsupported();
+    const support = await this.coreCapabilities.supportStatus(args, { useTmux: false });
+    if (support === false) throw unsupported();
+    if (support !== true) {
+      throw new Failure(503, 'Workbench could not verify rename support on this node. Try again shortly.', 'rename_unavailable');
+    }
     try {
       const request = { pane, key, agent, session, window, direction, windowName, revision, title };
       return JSON.parse(await this.coreCommand(args, { input: JSON.stringify(request) }));
     } catch (error) {
-      if (unknownCoreCommand(error)) throw unsupported();
+      if (unknownCoreCommand(error)) {
+        this.coreCapabilities.invalidate(args);
+        throw unsupported();
+      }
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
       if (reason === 'The Agent or its name changed. Refresh and reopen Rename.'
           || reason === 'task title is being checked; retry shortly') throw new Failure(409, reason, 'rename_conflict');

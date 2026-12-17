@@ -988,6 +988,7 @@ mod tests {
             current_path: "/project".into(),
             role: None,
             direction_title: false,
+            direction_manual_title: None,
             visible: false,
             window_active: index == 0,
             pane_active: pane_index == 0,

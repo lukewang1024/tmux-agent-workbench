@@ -41,6 +41,9 @@ pub const EXPERT_OPTION: &str = "@workbench_direction_expert";
 pub(crate) const TITLE_OPTION: &str = "@workbench_direction_title";
 pub(crate) const TITLE_FORMAT: &str =
     "#{&&:#{@workbench_direction},#{==:#{@workbench_direction_title},#{@workbench_direction}}}";
+pub(crate) const MANUAL_REVISION: &str = "@workbench_direction_rename_revision";
+pub(crate) const MANUAL_PANE_TITLE: &str = "@workbench_direction_pane_title";
+pub(crate) const MANUAL_TITLE_FORMAT: &str = "#{?#{&&:#{@workbench_direction},#{@workbench_direction_rename_revision}},#{?#{@workbench_direction_pane_title},p#{@workbench_direction_pane_title},w#{window_name}},}";
 const SUBDIRECTION_OPTION: &str = "@workbench_direction_subdirection_owner";
 const COMPLETE_OPTION: &str = "@workbench_direction_complete";
 const PARENT_OPTION: &str = "@workbench_direction_parent";
@@ -777,7 +780,7 @@ pub fn catalog(paths: &Paths, server: &ServerIdentity, session: &str) -> Result<
                 .find(|pane| pane.pane == agent.target.pane_id && !pane.dead);
             let role = pane.map_or(Role::Subagent, PaneRole::role);
             let mut member = json!({ "pane": agent.target.pane_id, "window": agent.target.window_id,
-                "title": agent.label, "state": agent.display_state,
+                "title": agent.direction_manual_title.as_deref().unwrap_or(&agent.label), "state": agent.display_state,
                 "role": if role == Role::DirectionOwner { "expert" } else { "subagent" },
                 "teamRole": role,
                 "owner": pane.and_then(|pane| pane.owner(&panes)),
@@ -4334,7 +4337,7 @@ pub fn launch_receipt(server: &ServerIdentity, pane: &str) -> Option<Value> {
     serde_json::from_str(&value).ok()
 }
 
-fn member_title(name: &str) -> Result<&str, String> {
+pub(crate) fn member_title(name: &str) -> Result<&str, String> {
     let name = name.trim();
     if name.is_empty()
         || name.chars().count() > 64
@@ -4637,11 +4640,13 @@ fn verified_caller(
         owner: pane.owner(&panes).map(str::to_owned),
         socket: server.socket_path.to_str().map(str::to_owned),
     };
-    let title = if caller.label.trim().is_empty() {
-        &caller.target.window_name
-    } else {
-        &caller.label
-    };
+    let title = caller.direction_manual_title.as_ref().unwrap_or_else(|| {
+        if caller.label.trim().is_empty() {
+            &caller.target.window_name
+        } else {
+            &caller.label
+        }
+    });
     let thread = caller_thread(paths, &snapshot, caller, &source);
     Ok(VerifiedCaller {
         identity,
@@ -4802,7 +4807,11 @@ pub(crate) fn verified_kanban_executor(
     continuation::remember(paths, server, &role, &session);
     Ok(Executor {
         thread: session.thread,
-        title: session.agent.label.clone(),
+        title: session
+            .agent
+            .direction_manual_title
+            .clone()
+            .unwrap_or_else(|| session.agent.label.clone()),
         direction: Uuid::parse_str(&role.direction).ok(),
         node: None,
     })
@@ -5274,7 +5283,7 @@ pub fn send(
             &identity.direction,
             title,
         ) {
-            Ok(()) => true,
+            Ok(applied) => applied,
             Err(error) => {
                 eprintln!(
                     "Workbench queued the assignment but could not set the window title: {error}"

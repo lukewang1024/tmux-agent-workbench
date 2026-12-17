@@ -9,6 +9,7 @@ cargo build --locked --bin tmux-agent-workbench
 "$python_runner" "$repo/tests/macos-spawn-events.py" "$repo/target/debug/tmux-agent-workbench"
 cargo build --locked --example codex
 "$python_runner" "$repo/tests/snapshot-observe.py" "$repo/target/debug/tmux-agent-workbench" "$repo/target/debug/examples/codex"
+"$python_runner" "$repo/tests/direction-rename.py" "$repo/target/debug/tmux-agent-workbench" "$repo/target/debug/examples/codex"
 if [ "$(uname -s)" = Darwin ]; then
   "$python_runner" "$repo/tests/low-process-churn.py" "$repo/target/debug/tmux-agent-workbench"
 fi
