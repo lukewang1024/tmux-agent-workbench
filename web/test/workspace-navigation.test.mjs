@@ -4246,6 +4246,8 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
           ...(hasCatalog ? [
             { id: scenario, label: 'Agent Team 提供的较长场景名称', label_en: 'A long scene name supplied by the Agent Team catalog',
               modelDial, effective: { source: saved ? 'direction-scene' : 'direction', profile: saved || inherited } },
+            { id: 'computer', label: '电脑自动化', label_en: 'Computer automation', modelDial: [],
+              modelDialIssue: 'desktop_evidence_insufficient', issue: 'No comparable desktop measurements' },
             { id: 'unavailable', label: '暂不可用场景', label_en: 'Unavailable preset',
               issue: 'The selected scene has no current benchmark recommendation' },
           ] : []),
@@ -4269,6 +4271,11 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
       assert.match(await sheet.ariaSnapshot(), zh ? /combobox "预览执行者类型"/ : /combobox "Preview Executor type"/);
       await sheet.getByText(zh ? 'Agent Team 暂无这个场景的推荐。可以在这里为它设置配置。'
         : 'Agent Team has no current recommendation for this scene. You can set a profile here.').waitFor();
+      const computer = sheet.getByRole('listitem').filter({ hasText: zh ? '电脑自动化' : 'Computer automation' });
+      await computer.getByText(zh ? /ModelDial 缺少可按模型和推理档比较/
+        : /ModelDial has insufficient desktop automation evidence/).waitFor();
+      assert.equal(await computer.locator('summary').count(), 0);
+      assert.equal(await computer.getByRole('button', { name: zh ? '修改电脑自动化' : 'Edit Computer automation' }).count(), 1);
       await sheet.getByLabel(zh ? '预览执行者类型' : 'Preview Executor type').selectOption('executor');
       const tier = sheet.getByRole('button', { name: zh ? /^预览任务档位/ : /^Preview task tier/ });
       await activate(tier);

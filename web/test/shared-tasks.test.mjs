@@ -344,7 +344,8 @@ test('hosted subdirections validate the exact Owner and are included in its clos
         assert.equal(args.target, 'executor-defaults');
         return sceneCatalog ? { directionExecutorDefaults: true, agentTeamDispatch: { version: 1,
           scenes: [{ id: 'prescribed', label: '预设', label_en: 'Catalog preset' }],
-          modelDial: { stale: true, scenes: { prescribed: [{ cli: 'antigravity', measured_pairs: 1 }] } },
+          modelDial: { stale: true, scenes: { prescribed: [{ cli: 'antigravity', measured_pairs: 1 }] },
+            unavailable_scenes: { prescribed: { code: 'desktop_evidence_insufficient' } } },
         } } : {};
       }
       if (method === 'executor-selection') {
@@ -414,6 +415,7 @@ test('hosted subdirections validate the exact Owner and are included in its clos
     assert.equal(overview.scenes[1].label_en, 'Catalog preset');
     assert.deepEqual(overview.scenes[1].modelDial, [{ cli: 'antigravity', measured_pairs: 1 }]);
     assert.equal(overview.scenes[1].modelDialStale, true);
+    assert.equal(overview.scenes[1].modelDialIssue, 'desktop_evidence_insufficient');
     assert.match(overview.scenes[1].issue, /no current benchmark/);
     assert.equal(overview.scenes[2].saved, true);
     assert.deepEqual(resolutions, [undefined, 'prescribed', 'saved-review'].map((scene) => ({

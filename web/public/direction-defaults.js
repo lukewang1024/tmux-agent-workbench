@@ -41,7 +41,9 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
   function rowDetails(row, pending) {
     if (pending) return make('p', 'sheet-note executor-defaults-profile', t('executorDefaultsCalculating'));
     const profile = row.effective?.profile;
-    if (!profile) return make('p', 'sheet-note executor-defaults-profile', previewError(row.issue));
+    const evidenceIssue = row.modelDialIssue === 'desktop_evidence_insufficient'
+      ? t('executorModelDialDesktopInsufficient') : '';
+    if (!profile) return make('p', 'sheet-note executor-defaults-profile', evidenceIssue || previewError(row.issue));
     const option = (key, value) => {
       const pair = make('div');
       pair.append(make('dt', '', t(key)), make('dd', '', value || t('executorDefaultsUnspecified')));
@@ -55,6 +57,7 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
       : row.effective.source === 'direction' ? (row.id ? 'executorDefaultsFromDirection' : 'executorDefaultsDirect')
         : 'executorDefaultsFromGlobal';
     block.append(values, make('p', 'sheet-note executor-defaults-source', t(source)));
+    if (evidenceIssue) block.append(make('p', 'sheet-note', evidenceIssue));
     return block;
   }
 
@@ -109,7 +112,7 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
       edit.setAttribute('aria-label', t('executorDefaultsEditTitle', { name }));
       editButtons.set(row.id, edit);
       item.append(title, edit, rowDetails(row, pending));
-      if (!pending && Array.isArray(row.modelDial)) item.append(benchmarkDetails(row));
+      if (!pending && row.modelDial?.length) item.append(benchmarkDetails(row));
       return item;
     }));
     if (focused !== undefined) editButtons.get(focused)?.focus({ preventScroll: true });

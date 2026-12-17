@@ -862,7 +862,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
       for (const { id, label, label_en } of catalog.scenes.filter(Boolean)) {
         if (validDispatchScene(id) && typeof label === 'string') {
           const modelDial = catalog.modelDial?.scenes?.[id];
+          const modelDialIssue = catalog.modelDial?.unavailable_scenes?.[id]?.code;
           scenes.set(id, { id, label, ...(typeof label_en === 'string' && { label_en }),
+            ...(modelDialIssue === 'desktop_evidence_insufficient' && { modelDialIssue }),
             ...(Array.isArray(modelDial) && { modelDial, modelDialStale: catalog.modelDial.stale === true }) });
         }
       }

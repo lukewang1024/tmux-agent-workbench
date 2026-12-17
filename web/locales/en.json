@@ -122,6 +122,7 @@
     "executorModelDialTransfer": "External evidence via {connection}. Local quality, cost, and time may differ.",
     "executorModelDialStale": "This review is stale. Reload after Agent Team refreshes the source and model catalogs.",
     "executorModelDialCatalog": "The live model and effort catalog is unavailable.",
+    "executorModelDialDesktopInsufficient": "ModelDial has insufficient desktop automation evidence by model and reasoning effort. You can choose a profile manually.",
     "executorModelDialNoEvidence": "No exact advertised model and effort has complete evidence.",
     "executorModelDialNoQuality": "No measured pair meets the quality floor.",
     "executorModelDialAmbiguous": "Multiple source measurements need review before selecting a pair.",

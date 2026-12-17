@@ -122,6 +122,7 @@
     "executorModelDialTransfer": "测量来自 {connection}。本机 Agent 的质量、费用及耗时可能不同。",
     "executorModelDialStale": "这份复核已过期。Agent Team 刷新来源和模型目录后可重新加载。",
     "executorModelDialCatalog": "暂时无法读取实时模型和推理档目录。",
+    "executorModelDialDesktopInsufficient": "ModelDial 缺少可按模型和推理档比较的桌面自动化证据。你可以手动选择配置。",
     "executorModelDialNoEvidence": "可用组合中暂无模型和推理档都精确匹配的完整测量。",
     "executorModelDialNoQuality": "已测组合均未达到质量门槛。",
     "executorModelDialAmbiguous": "同一组合存在多套来源数据，需要复核后选择。",
