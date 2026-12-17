@@ -69,7 +69,7 @@ const sessionActions = (page) => page.locator('#detail-terminal-actions .termina
 
 async function openAgentTerminal(page) {
   await page.locator('#chat-menu').click();
-  await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+  await page.locator('#overlay').getByRole('button', { name: /^(Open terminal|打开终端)$/ }).click();
 }
 
 async function setToolbarSafeArea(page) {
