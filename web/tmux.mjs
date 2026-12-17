@@ -2593,7 +2593,7 @@ export class LocalNode {
     mkdirSync(workbenchState, { recursive: true, mode: 0o700 });
     try { mkdirSync(lock, { mode: 0o700 }); }
     catch (error) {
-      if (error.code === 'EEXIST') throw new Failure(409, 'Another side terminal request is in progress. Try again.');
+      if (error.code === 'EEXIST') throw new Failure(409, 'Another side terminal request is in progress. Try again; if this persists, ask an administrator to clear the interrupted request.');
       throw error;
     }
     try { return await this.openLockedSidebarShell(entry); }
@@ -2601,21 +2601,25 @@ export class LocalNode {
   }
 
   async openLockedSidebarShell(entry) {
-    const owner = await this.verify(entry.pane);
+    const location = (pane) => pane.session + ':' + pane.window + '.' + pane.pane;
+    const owner = await this.verify(entry.pane, location(entry.pane));
+    if (owner.session !== entry.pane.session || owner.window !== entry.pane.window) {
+      throw new Failure(409, 'The Agent changed sessions. Refresh and try again.');
+    }
     const candidates = (await this.panes()).filter((item) => item.session === owner.session && item.window === owner.window
       && item.owned && item.sidebarShellFor === owner.key);
     if (candidates.length > 1) throw new Failure(409, 'More than one side terminal exists. Close the extra terminal and retry.');
     if (candidates.length) {
-      const existing = await this.verify(candidates[0]);
+      const existing = await this.verify(candidates[0], location(candidates[0]));
       return { ...existing, cwd: (await this.tmux(['display-message', '-p', '-t', existing.pane, '#{pane_current_path}'])).trimEnd() };
     }
     const created = await this.create(true, owner.session, owner.key);
     try {
-      await this.verify(owner);
+      await this.verify(owner, location(owner));
       await this.tmux(['set-option', '-p', '-t', created.pane, '@pane_role', 'tool', ';',
         'set-option', '-p', '-t', created.pane, '@workbench_web_tool_for', owner.key, ';',
         'set-option', '-p', '-t', created.pane, '@workbench_sidebar_shell_for', owner.key]);
-      const verified = await this.verify(created);
+      const verified = await this.verify(created, location(created));
       return { ...verified, cwd: (await this.tmux(['display-message', '-p', '-t', verified.pane, '#{pane_current_path}'])).trimEnd() };
     } catch (error) {
       await this.verify(created).then(() => this.tmux(['kill-pane', '-t', created.pane])).catch(() => {});

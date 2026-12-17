@@ -4005,7 +4005,7 @@ function paintMessageSelection() {
 
 function paintChatHeaderActions() {
   const showActions = !chatSession.transcript?.selected && route === 'agents' && Boolean(active?.pane);
-  const terminal = showActions && active.chat && !active.exited;
+  const terminal = !chatSession.transcript?.selected && route === 'agents' && active?.chat && !active.exited;
   const focused = document.activeElement;
   if (chatHeaderTerminal.hidden === Boolean(terminal) && mainSheet.isMenu && mainSheet.invoker === chatMenu) closeSheet();
   chatHeaderTerminal.hidden = !terminal;
@@ -6118,7 +6118,8 @@ new ResizeObserver(paintChatHeaderActions).observe(detailBar);
 chatHeaderTerminal.addEventListener('click', async () => {
   const target = active;
   const targetKey = activeKey;
-  if (!target?.pane || !target.chat || target.exited) return;
+  if (!target?.chat || target.exited) return;
+  if (!target.pane) { toast(t('sideShellOffline')); return; }
   if (!canWrite()) { toast(t('sideShellNoPermission')); return; }
   if (disconnected || machines.find(({ id }) => id === target.node)?.state !== 'online') { toast(t('sideShellOffline')); return; }
   chatHeaderTerminal.disabled = true;
