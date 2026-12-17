@@ -10952,7 +10952,7 @@ test('Agent, sidebar and switcher menus share semantic action order on desktop a
       const menu = page.locator('#sheet-body');
       await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
       assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
-        ['add', 'agentTerminal', 'pin', 'rename', 'filter', 'close']);
+        ['add', 'agentTerminal', 'pin', 'rename', 'organize', 'filter', 'close']);
       if (!mobile) {
         await page.keyboard.press('Home');
         assert.equal(await menu.locator('.sheet-row').first().evaluate((row) => row === document.activeElement), true);
@@ -10965,7 +10965,7 @@ test('Agent, sidebar and switcher menus share semantic action order on desktop a
       await page.locator('#chat-menu').click();
       await menu.getByRole('button', { name: 'Unpin', exact: true }).waitFor();
       assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
-        ['add', 'agentTerminal', 'pin', 'rename', 'filter', 'close']);
+        ['add', 'agentTerminal', 'pin', 'rename', 'organize', 'filter', 'close']);
       await page.keyboard.press('Escape');
       node.pinnedAgents = [];
       await page.reload();
@@ -10975,7 +10975,7 @@ test('Agent, sidebar and switcher menus share semantic action order on desktop a
       else await ownerRow.locator('.record-open').click({ button: 'right' });
       await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
       assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
-        ['add', 'agentTerminal', 'pin', 'rename', 'close']);
+        ['add', 'agentTerminal', 'pin', 'rename', 'organize', 'close']);
       await page.keyboard.press('Escape');
       const executorRow = page.locator('#groups .record-row').filter({ hasText: executor.title }).first();
       if (!await executorRow.count()) await ownerRow.locator('.direction-toggle').click();

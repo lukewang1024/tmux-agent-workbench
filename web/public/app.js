@@ -1990,7 +1990,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
       add.prepend(glyph('plus'));
       actions.push(add);
       if (accessRole === 'owner') {
-        actions.push(choice(t('executorDefaults'), '', () => showDirectionExecutorDefaults(direction, trigger)));
+        actions.push(menuAction(choice(t('executorDefaults'), '', () => showDirectionExecutorDefaults(direction, trigger)), 'organize'));
       }
     }
     if (includeTerminal) {
