@@ -1,3 +1,4 @@
+import { modelDialExecutionNotes, modelDialFamilyCoverage, modelDialMetrics } from './direction-modeldial.js?v=WORKBENCH_CACHE_VERSION';
 import { button, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { dispatchTierOptions } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
 import { defaultsForEditing, directionDefaultsEditor, executorCLIName, executorScopeHelp, executorTypeOptions,
@@ -19,11 +20,12 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
   status.setAttribute('role', 'status');
   const catalogNote = make('p', 'sheet-note', t('executorDefaultsCatalogUnavailable'));
   catalogNote.hidden = true;
+  const families = make('div', 'workspace-form');
   const list = make('ul', 'executor-defaults-list');
   const retry = button(t('executorDefaultsReload'), 'secondary', () => void load());
   retry.hidden = true;
   const editButtons = new Map();
-  overview.append(filters, roleHelp, note, status, catalogNote, list, sheetActions(retry, button(t('close'), 'plain', close)));
+  overview.append(filters, roleHelp, note, status, catalogNote, families, list, sheetActions(retry, button(t('close'), 'plain', close)));
   root.append(overview);
   let settings;
   let scenes = [];
@@ -78,17 +80,26 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
         ambiguous_evidence: 'executorModelDialAmbiguous',
         single_model: 'executorModelDialSingleModel',
         single_configuration: 'executorModelDialSinglePair',
+        incomparable_cohorts: 'executorModelDialIncomparable',
       }[ranking.issue];
       if (issue) group.append(make('p', 'sheet-note', t(issue)));
+      if (ranking.options.some((option) => option.selectable === false)) {
+        group.append(make('p', 'sheet-note', t('executorModelDialEvaluationOnly')));
+      }
       for (const option of ranking.options) {
-        const metrics = t('executorModelDialOption', {
-          model: option.profile.model, effort: option.profile.effort, quality: option.quality.toFixed(2),
-          cost: option.cost_proxy.toFixed(3), minutes: option.minutes_proxy.toFixed(2),
-        });
-        group.append(make('p', 'sheet-note', t(option.native_evidence
-          ? 'executorModelDialNative' : 'executorModelDialTransfer', { connection: option.connection })));
-        if (row.modelDialStale) group.append(make('p', '', metrics));
+        const metrics = modelDialMetrics(t, { model: option.profile.model, effort: option.profile.effort,
+          quality: option.quality, cost: option.cost_proxy, minutes: option.minutes_proxy });
+        const source = t(option.native_evidence
+          ? 'executorModelDialNative' : 'executorModelDialTransfer', { connection: option.connection });
+        group.append(make('p', 'sheet-note', [source, ...modelDialExecutionNotes(t, option.execution_flags)].join(' · ')));
+        if (row.modelDialStale || option.selectable === false) group.append(make('p', '', metrics));
         else group.append(button(metrics, 'secondary', () => openEditor(row, option.profile)));
+      }
+      for (const option of ranking.below_floor || []) {
+        group.append(make('p', 'sheet-note', t('executorModelDialPairBelowFloor', {
+          model: option.profile.model, effort: option.profile.effort, quality: option.quality.toFixed(2),
+          floor: ranking.quality_floor, connection: option.connection,
+        })));
       }
       details.append(group);
     }
@@ -131,6 +142,8 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
       settings = current;
       scenes = current.scenes || [{ id: '' }];
       catalogNote.hidden = current.sceneCatalogAvailable === true;
+      const coverage = current.modelDialFamilies;
+      families.replaceChildren(...(coverage ? [modelDialFamilyCoverage(t, coverage, current.modelDialStale)] : []));
       status.textContent = saved ? t('executorDefaultsSaved') : '';
       paintRows();
     } catch (error) {
@@ -138,6 +151,7 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
       status.textContent = error.status === 409 && /Update (the )?Workbench/i.test(error.message)
         ? t('executorDefaultsConnectorUpdate') : error.message;
       retry.hidden = false;
+      families.replaceChildren();
       scenes = scenes.map(({ effective, modelDial, ...row }) => ({ ...row, issue: error.message }));
       paintRows();
     } finally {

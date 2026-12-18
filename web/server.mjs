@@ -42,7 +42,7 @@ import { validAbsolutePreviewPath, validRelativePreviewPath } from './file-previ
 
 const run = promisify(execFile);
 const browserModules = ['chat-math.js', 'access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
-  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'direction-defaults.js', 'direction-defaults-editor.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
+  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'direction-defaults.js', 'direction-defaults-editor.js', 'direction-modeldial.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'menu-order.js', 'mermaid-preview.js', 'message-filter.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-links.js', 'terminal-viewport.js', 'terminal-selection.js', 'terminal-zoom.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
@@ -891,7 +891,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     requireOwner(session);
     grantNode(session, nodeId, true);
-    return { ...settings, scenes: rows, sceneCatalogAvailable };
+    const familyCoverage = catalog?.modelDial?.families;
+    return { ...settings, scenes: rows, sceneCatalogAvailable,
+      ...(familyCoverage && { modelDialFamilies: familyCoverage, modelDialStale: catalog.modelDial.stale === true }) };
   }
 
   async function addWorkspaceSubdirection(req, session, input) {

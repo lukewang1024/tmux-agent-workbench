@@ -333,6 +333,7 @@ test('hosted subdirections validate the exact Owner and are included in its clos
   let capable = false;
   let ownerSettings = { revision: 0, defaults: null };
   let sceneCatalog = true;
+  const families = { gemini: { published: [], catalogs: [] } };
   const resolutions = [];
   const local = {
     cleanup() {}, close() {}, kanbanBridgeInfo: () => boot('gateway'), kanbanCall: (args) => args.mode === 'dispatch-owner'
@@ -345,6 +346,7 @@ test('hosted subdirections validate the exact Owner and are included in its clos
         return sceneCatalog ? { directionExecutorDefaults: true, agentTeamDispatch: { version: 1,
           scenes: [{ id: 'prescribed', label: '预设', label_en: 'Catalog preset' }],
           modelDial: { stale: true, scenes: { prescribed: [{ cli: 'antigravity', measured_pairs: 1 }] },
+            families,
             unavailable_scenes: { prescribed: { code: 'desktop_evidence_insufficient' } } },
         } } : {};
       }
@@ -407,6 +409,8 @@ test('hosted subdirections validate the exact Owner and are included in its clos
     } } } } };
     const overview = await (await get(overviewPath)).json();
     assert.equal(overview.sceneCatalogAvailable, true);
+    assert.deepEqual(overview.modelDialFamilies, families);
+    assert.equal(overview.modelDialStale, true);
     assert.equal(overview.revision, 5);
     assert.deepEqual(overview.scenes.map(({ id }) => id), ['', 'prescribed', 'saved-review']);
     assert.deepEqual(overview.scenes[0].effective.profile, {

@@ -4168,9 +4168,22 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
   const scenario = 'preset-from-agent-team';
   const custom = 'release-review-configured-on-an-older-cli';
   const candidate = { cli: 'antigravity', model: 'gemini-4-neon-high', effort: 'high' };
-  const modelDial = [{ cli: 'antigravity', measured_pairs: 1, advertised_pairs: 4, quality_floor: 75,
-    issue: 'single_configuration', options: [{ profile: candidate, connection: 'openrouter',
-      quality: 86.76, cost_proxy: 3.790316, minutes_proxy: 25.141883, native_evidence: false }] }];
+  const neonHigh = { profile: candidate, connection: 'openrouter',
+    quality: 86.76, cost_proxy: 3.790316, minutes_proxy: 25.141883, native_evidence: false };
+  const neonXhigh = { ...neonHigh, profile: { ...candidate, model: 'gemini-4-neon-xhigh', effort: 'xhigh' },
+    quality: 86.81, cost_proxy: 6.146455, minutes_proxy: 48.63, execution_flags: ['c3_unfinalized'] };
+  const deepseek = { profile: { cli: 'traex', model: 'DeepSeek-V4.1-Flash-1214', effort: 'max' },
+    connection: 'deepseek', quality: 62.70 };
+  const modelDial = [{ cli: 'antigravity', measured_pairs: 2, advertised_pairs: 4, quality_floor: 75,
+    issue: 'single_model', options: [neonHigh, neonXhigh] },
+  { cli: 'traex', measured_pairs: 1, advertised_pairs: 4, quality_floor: 75, options: [], below_floor: [deepseek] },
+  { cli: 'opencode', measured_pairs: 1, advertised_pairs: 4, quality_floor: 75, options: [{ ...neonHigh,
+    profile: { ...candidate, model: 'google-vertex/gemini-4-neon' }, selectable: false }] }];
+  const modelDialFamilies = { gemini: { published: [{ model: 'google/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen',
+    effort: 'default', display_effort: 'xhigh', quality: 73.62, cost_usd: .872387, minutes: 12.7587,
+    connection: 'openrouter', cost_coverage: 'estimated', cohort_size: 1, on_frontier: true }],
+  catalogs: [{ cli: 'antigravity', status: 'catalog_verified', models: [{ id: 'gemini-4-hydrogen',
+    efforts: [{ effort: 'xhigh', coverage: 'display_alias_only', references: [] }] }] }] } };
   for (const [locale, viewport, mobile] of [
     ['en-US', { width: 1440, height: 900 }, false],
     ['zh-CN', { width: 320, height: 630 }, true],
@@ -4241,7 +4254,8 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
         const { default: shared, tiers, scenes = {}, ...flat } = settings.defaults;
         const inherited = shared || flat;
         const saved = scenes[scenario]?.default;
-        return route.fulfill({ json: { ...settings, sceneCatalogAvailable: hasCatalog, scenes: [
+        return route.fulfill({ json: { ...settings, sceneCatalogAvailable: hasCatalog,
+          ...(hasCatalog && { modelDialFamilies }), scenes: [
           { id: '', effective: { source: 'direction', profile: inherited } },
           ...(hasCatalog ? [
             { id: scenario, label: 'Agent Team 提供的较长场景名称', label_en: 'A long scene name supplied by the Agent Team catalog',
@@ -4258,6 +4272,14 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
       await page.goto(origin + '/agents');
       await open();
       await row.getByText('inherited-model', { exact: true }).waitFor();
+      const coverage = sheet.getByText(zh ? 'DeepSeek 与 Gemini 模型覆盖' : 'DeepSeek and Gemini model coverage', { exact: true });
+      await activate(coverage);
+      await activate(sheet.locator('summary').getByText('Gemini', { exact: true }));
+      await activate(sheet.getByText(zh ? '公开测量（1 条）' : 'Published observations (1)', { exact: true }));
+      await sheet.getByText(/Gemini 4 Hydrogen.*default.*xhigh.*73\.62/).waitFor();
+      await activate(sheet.getByText(zh ? /^复核节点 CLI/ : /^Models and reasoning efforts in the review node/));
+      await sheet.getByText(zh ? /gemini-4-hydrogen.*仅有发布标签/ : /gemini-4-hydrogen.*published label only/).waitFor();
+      await activate(coverage);
       assert.equal(await row.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
       if (viewport.width < 500) {
         const [typeBox, tierBox] = await Promise.all([
@@ -4274,6 +4296,13 @@ test('Owners review and edit scene defaults with keyboard and touch in both lang
       const computer = sheet.getByRole('listitem').filter({ hasText: zh ? '电脑自动化' : 'Computer automation' });
       await computer.getByText(zh ? /ModelDial 缺少可按模型和推理档比较/
         : /ModelDial has insufficient desktop automation evidence/).waitFor();
+      await activate(row.locator('summary'));
+      await row.getByRole('button', { name: /^gemini-4-neon-xhigh/ }).waitFor();
+      await row.getByText(zh ? /C3 未收尾/ : /C3 run unfinalized/).waitFor();
+      await row.getByText(/DeepSeek-V4\.1-Flash-1214.*62\.70.*75/).waitFor();
+      await row.getByText(/^google-vertex\/gemini-4-neon/).waitFor();
+      assert.equal(await row.getByRole('button', { name: /^(DeepSeek-V4|google-vertex\/)/ }).count(), 0);
+      await activate(row.locator('summary'));
       assert.equal(await computer.locator('summary').count(), 0);
       assert.equal(await computer.getByRole('button', { name: zh ? '修改电脑自动化' : 'Edit Computer automation' }).count(), 1);
       await sheet.getByLabel(zh ? '预览执行者类型' : 'Preview Executor type').selectOption('executor');
