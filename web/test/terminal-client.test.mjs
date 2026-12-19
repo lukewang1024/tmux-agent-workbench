@@ -69,7 +69,6 @@ test('exclusive tmux client resizes only its window and restores size after disc
     await t.waitFor(async () => assert.ok((await tmux('list-clients', '-F', '#{client_pid}')).split('\n').includes(String(native.pid))));
     const client = (await tmux('list-clients', '-F', '#{client_pid}|#{client_name}')).split('\n').map((line) => line.split('|')).find(([pid]) => pid === String(native.pid))[1];
     await tmux('refresh-client', '-t', client, '-C', window + ':90x30');
-    await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '90x30'));
     await assert.rejects(local.watchResize(again.watch, 38, 19), /shared|multiple|changed/);
     await assert.rejects(local.watchInput(again.watch, 'DO_NOT_SEND', { literal: true }), /Another client attached/);
     await tmux('copy-mode', '-t', paneId);
@@ -78,7 +77,8 @@ test('exclusive tmux client resizes only its window and restores size after disc
     assert.doesNotMatch(await tmux('capture-pane', '-p', '-t', paneId), /DO_NOT_SEND/);
     local.watchClose(again.watch);
     await t.waitFor(async () => assert.equal(await tmux('show-options', '-pqv', '-t', paneId, '@workbench_web_view_owner'), ''));
-    assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '90x30');
+    // Older tmux includes the Workbench client in sizing until it detaches.
+    await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '90x30'));
     await assert.rejects(local.watchOpen(pane.key, false, true), /already being viewed/);
   } finally { native.stdin.end(); await new Promise((resolve) => native.once('exit', resolve)); }
   const inherited = await local.watchOpen(pane.key, false, true);

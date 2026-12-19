@@ -7,7 +7,7 @@ use crate::process::{ProcessSource, ProcessTree};
 
 pub(crate) const PROTOCOL: u32 = 1;
 const GUARD: &str = "@workbench_executor_close_guard";
-const PANE_KEY: &str = "#{pid}.#{start_time}.#{s/^%//:pane_id}.#{pane_pid}";
+const PANE_IDENTITY: &str = "#{pid}.#{start_time}.#{pane_id}.#{pane_pid}";
 const TARGET_CHANGED: &str = "The original Executor or its pane changed.";
 
 #[derive(Serialize, Deserialize)]
@@ -140,12 +140,13 @@ struct InputGuard<'a> {
 }
 
 impl InputGuard<'_> {
-    fn check(&self, key: &str) -> Result<(), String> {
-        let format = format!("{PANE_KEY}|#{{pane_input_off}}|#{{session_attached}}|#{{{GUARD}}}");
+    fn check(&self, identity: &str) -> Result<(), String> {
+        let format =
+            format!("{PANE_IDENTITY}|#{{pane_input_off}}|#{{session_attached}}|#{{{GUARD}}}");
         if tmux(
             self.tmux,
             &["display-message", "-p", "-t", self.pane, &format],
-        )? != format!("{key}|1|0|{}", self.token)
+        )? != format!("{identity}|1|0|{}", self.token)
         {
             return Err(
                 "Someone attached to the direction or the terminal input guard changed.".into(),
@@ -166,30 +167,28 @@ impl Drop for InputGuard<'_> {
 
 fn protect_input<'a>(
     tmux_command: &'a Tmux,
-    request: &'a Request,
+    pane: &'a str,
+    direction: Uuid,
+    identity: &str,
     record_path: std::path::PathBuf,
 ) -> Result<InputGuard<'a>, String> {
     let token = Uuid::new_v4();
     crate::state_file::update(&record_path, |saved: &mut Option<GuardRecord>| {
         *saved = Some(GuardRecord {
-            pane: request.pane.clone(),
+            pane: pane.into(),
             token,
         });
         Ok(())
     })?;
     let guard = InputGuard {
         tmux: tmux_command,
-        pane: &request.pane,
+        pane,
         token,
         record_path,
     };
-    let pane = guard.pane;
     let requirements = [
-        (PANE_KEY.to_owned(), request.key.clone()),
-        (
-            format!("#{{{SESSION_OPTION}}}"),
-            request.direction.to_string(),
-        ),
+        (PANE_IDENTITY.to_owned(), identity.to_owned()),
+        (format!("#{{{SESSION_OPTION}}}"), direction.to_string()),
         ("#{pane_dead}".into(), "0".into()),
         ("#{session_attached}".into(), "0".into()),
         ("#{window_linked}".into(), "0".into()),
@@ -213,7 +212,7 @@ fn protect_input<'a>(
     {
         return Err("The tmux session is attached, the pane is shared, or terminal input cannot be guarded.".into());
     }
-    guard.check(&request.key)?;
+    guard.check(identity)?;
     Ok(guard)
 }
 
@@ -346,6 +345,7 @@ fn checked_close(
     {
         return Err(TARGET_CHANGED.into());
     }
+    let identity = format!("{}.{}.{}.{}", parts[0], parts[1], request.pane, parts[3]);
     let tmux_command = Tmux::new(server.clone());
     let _transaction = try_transaction(paths, server)?;
     let guard_path = recovery_path(paths, server);
@@ -471,13 +471,19 @@ fn checked_close(
     };
     foreground(paths, request, &agent)?;
     let handle = process_handle(&agent)?;
-    let input = protect_input(&tmux_command, request, guard_path)?;
+    let input = protect_input(
+        &tmux_command,
+        &request.pane,
+        request.direction,
+        &identity,
+        guard_path,
+    )?;
     provider_ready(server, request, &agent)?;
     foreground(paths, request, &agent)?;
     continuation::remember(paths, server, role, &session);
     continuation::verify_saved(paths, server, role, &session)?;
     let _board = verify_board()?;
-    input.check(&request.key)?;
+    input.check(&identity)?;
     if !process::is_live_agent(&agent) {
         return Err(TARGET_CHANGED.into());
     }
@@ -539,23 +545,12 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut request = Request {
-            key: tmux(&mux, &["display-message", "-p", "-t", &pane, PANE_KEY]).unwrap(),
-            pane,
-            agent: String::new(),
-            direction,
-            thread: Uuid::new_v4(),
-            task: 1,
-            revision: 1,
-            since: 1,
-        };
+        let identity = tmux(&mux, &["display-message", "-p", "-t", &pane, PANE_IDENTITY]).unwrap();
         let saved = directory.path().join("recovery.json");
-        let original = request.key.clone();
-        request.key.push('7');
-        assert!(protect_input(&mux, &request, saved.clone()).is_err());
-        request.key = original;
-        let guard = protect_input(&mux, &request, saved.clone()).unwrap();
-        guard.check(&request.key).unwrap();
+        let changed = format!("{identity}7");
+        assert!(protect_input(&mux, &pane, direction, &changed, saved.clone()).is_err());
+        let guard = protect_input(&mux, &pane, direction, &identity, saved.clone()).unwrap();
+        guard.check(&identity).unwrap();
         // Simulate a process crash that skips Drop.
         std::mem::forget(guard);
         recover_guard(&mux, &saved).unwrap();
@@ -563,13 +558,7 @@ mod tests {
         assert_eq!(
             tmux(
                 &mux,
-                &[
-                    "display-message",
-                    "-p",
-                    "-t",
-                    &request.pane,
-                    "#{pane_input_off}"
-                ]
+                &["display-message", "-p", "-t", &pane, "#{pane_input_off}"]
             )
             .unwrap(),
             "0"

@@ -3108,9 +3108,11 @@ export class LocalNode {
   }
 
   terminalClientGuard(watch) {
-    const [server, start, pane, process] = watch.pane.key.split('.');
-    const ownClient = `#{m/r:^o$,#{L:#{?#{==:#{client_session},#{session_name}},#{?#{==:#{client_pid},${watch.stream.pid}},o,c},}}}`;
-    const identity = `#{==:#{pid}/#{start_time}/#{s/^%//:pane_id}/#{pane_pid},${server}/${start}/${pane}/${process}}`;
+    const [server, start, , process] = watch.pane.key.split('.');
+    const ownClient = `#{&&:#{==:#{session_attached},1},#{==:#{session_attached_list},${watch.clientName}}}`;
+    // Callers target the verified pane ID. Check its server and process without
+    // a literal '%' that display-message can interpret as a time format.
+    const identity = `#{==:#{pid}/#{start_time}/#{pane_pid},${server}/${start}/${process}}`;
     return `#{&&:${ownClient},${identity}}`;
   }
 
@@ -3222,8 +3224,7 @@ export class LocalNode {
     const windowCols = cols + extraWidth;
     const windowRows = rows + extraHeight;
     windows.sort((a, b) => Number(b.active) - Number(a.active));
-    const ownClient = `#{m/r:^o$,#{L:#{?#{==:#{client_session},#{session_name}},#{?#{==:#{client_pid},${watch.stream.pid}},o,c},}}}`;
-    const guard = `#{&&:${this.exclusivePanelResizeAllowed(watch)},#{&&:${ownClient},#{&&:#{==:#{${watch.restoreHook.ownerOption}},${watch.restoreHook.token}},#{&&:#{==:#{pane_width}x#{pane_height},${pane.cols}x${pane.rows}},#{&&:#{==:${windowFormat},${snapshot}},#{==:#{default-size},${defaultSize}}}}}}}`;
+    const guard = `#{&&:${this.exclusivePanelResizeAllowed(watch)},#{&&:#{==:#{${watch.restoreHook.ownerOption}},${watch.restoreHook.token}},#{&&:#{==:#{pane_width}x#{pane_height},${pane.cols}x${pane.rows}},#{&&:#{==:${windowFormat},${snapshot}},#{==:#{default-size},${defaultSize}}}}}}`;
     const preserve = windows.map(({ window, width, height }) => `refresh-client -t ${watch.clientName} -C ${window}:${width}x${height}`);
     const resize = `set-option -p -t ${pane.pane} ${watch.restoreHook.sizeOption} ${windowCols}x${windowRows} ; refresh-client -t ${watch.clientName} -C ${pane.window}:${windowCols}x${windowRows}`;
     const ok = 'WORKBENCH_VIEW_RESIZED';
@@ -3264,11 +3265,8 @@ export class LocalNode {
       } else if (alternate === '1') {
         command = `send-keys -t ${target.pane} ${direction === 'up' ? 'Up' : 'Down'}`;
       } else throw new Failure(409, 'This screen does not support interactive scrolling.');
-      const [server, start, pane, process] = watch.pane.key.split('.');
-      const ownClient = `#{m/r:^o$,#{L:#{?#{==:#{client_session},#{session_name}},#{?#{==:#{client_pid},${watch.stream.pid}},o,c},}}}`;
-      const identity = `#{==:#{pid}/#{start_time}/#{s/^%//:pane_id}/#{pane_pid},${server}/${start}/${pane}/${process}}`;
       const modes = `#{==:#{alternate_on}/#{mouse_standard_flag}/#{mouse_button_flag}/#{mouse_all_flag}/#{mouse_sgr_flag}/${target.terminalMode || ''},${alternate}/${standard}/${drag}/${move}/${sgr}/#{pane_mode}}`;
-      const guard = `#{&&:${ownClient},#{&&:${identity},${modes}}}`;
+      const guard = `#{&&:${this.terminalClientGuard(watch)},${modes}}`;
       const result = await this.tmux(['if-shell', '-F', '-t', target.pane, guard,
         [...Array(steps).fill(command), 'display-message -p WORKBENCH_SCROLL_OK'].join(' ; '), 'display-message -p WORKBENCH_SCROLL_BUSY']);
       if (!result.includes('WORKBENCH_SCROLL_OK')) {
