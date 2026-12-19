@@ -735,6 +735,8 @@ for (const mobile of [false, true]) {
     assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
     if (mobile) {
       assert.equal(await popover.evaluate((dialog) => dialog.matches(':modal')), true);
+      await popover.locator('.sheet').evaluate((sheet) =>
+        Promise.all(sheet.getAnimations().map((animation) => animation.finished)));
       const box = await popover.locator('.sheet').boundingBox();
       assert.ok(Math.abs(box.y + box.height - 900) < 1);
     } else {
@@ -5471,6 +5473,20 @@ function settleTerminalLayout(page) {
     requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
 }
 
+async function waitForFittedTerminal(t, screen, tmux, pane) {
+  await t.waitFor(async () => {
+    const grid = await screen.evaluate((element) => ({
+      responsive: element.hasAttribute('data-responsive'),
+      pending: element.hasAttribute('data-resize-pending'),
+      cols: window.testTerminal.cols,
+      rows: window.testTerminal.rows,
+      hint: element.closest('.terminal').querySelector('.terminal-width-hint')?.textContent,
+    }));
+    assert.ok(grid.responsive && !grid.pending && grid.cols < 80, JSON.stringify(grid));
+    assert.equal(await tmux('display-message', '-p', '-t', pane, '#{pane_width} #{pane_height}'), `${grid.cols} ${grid.rows}`);
+  }, { timeout: 10000, interval: 100 });
+}
+
 test('the main Terminal keeps a wrapped history line through resize snapshots', {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {
@@ -5518,9 +5534,17 @@ test('the main Terminal keeps a wrapped history line through resize snapshots', 
       return buffer?.getLine(buffer.baseY)?.translateToString(true) === label;
     }, 'Repaint ' + count);
     await waitForRepaint(1);
-    terminalSocket.send(JSON.stringify({ data: base64('\x1b[2J\x1b[H' + output.join('\r\n')) }));
-    await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 100);
-    await page.evaluate(() => window.testTerminal.scrollToLine(80));
+    terminalSocket.send(JSON.stringify({ data: base64('\x1b[2J\x1b[H' + output.join('\r\n') + '\r\nHistory ready') }));
+    await page.waitForFunction(() => {
+      const buffer = window.testTerminal.buffer.active;
+      return buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true) === 'History ready';
+    });
+    await settleTerminalLayout(page);
+    await page.waitForFunction(() => {
+      const terminal = window.testTerminal;
+      if (terminal.buffer.active.viewportY === 80) return true;
+      terminal.scrollToLine(80);
+    });
     await settleTerminalLayout(page);
     const anchor = (await screen.evaluate(lastVisibleTerminalRow))?.match(/row-\d{3}/)?.[0];
     assert.match(anchor, /^row-\d{3}$/);
@@ -5528,8 +5552,8 @@ test('the main Terminal keeps a wrapped history line through resize snapshots', 
       const nextRepaint = resizeCount + 1;
       await page.setViewportSize(dimensions);
       await waitForRepaint(nextRepaint);
-      await settleTerminalLayout(page);
-      assert.match(await screen.evaluate(lastVisibleTerminalRow), new RegExp(anchor));
+      await t.waitFor(async () => assert.match(await screen.evaluate(lastVisibleTerminalRow), new RegExp(anchor)),
+        { timeout: 4000, interval: 50 });
       assert.ok(await page.evaluate(() => window.testTerminal.buffer.active.baseY > 100));
     }
   } finally { await page.close(); }
@@ -7120,7 +7144,18 @@ for (const mobile of [false, true]) test(`AGY Stop keeps legacy ACP and guards n
       const draft = kind + ' follow-up draft';
       await input.fill(draft);
       assert.equal(await send.isDisabled(), true);
+      if (!legacy) await page.locator('#notification-title').evaluate((title) => {
+        window.sawStopped = false;
+        const observer = new MutationObserver(() => {
+          if (title.textContent !== 'Stopped' || title.closest('#toast').hidden) return;
+          window.sawStopped = true;
+          observer.disconnect();
+        });
+        observer.observe(title, { childList: true, characterData: true, subtree: true });
+      });
+      const interrupted = page.waitForResponse((response) => response.url().endsWith('/api/interrupt'));
       await click(stop);
+      assert.equal((await interrupted).status(), 200);
       if (managed) {
         await page.locator('#chat-status').getByText('Stopping…', { exact: true }).waitFor();
         assert.equal(await stop.isVisible(), false);
@@ -7129,7 +7164,7 @@ for (const mobile of [false, true]) test(`AGY Stop keeps legacy ACP and guards n
         result = { id, state: 'cancelled' };
         state = 'idle';
       }
-      if (!legacy) await page.locator('#toast').getByText('Stopped', { exact: true }).waitFor();
+      if (!legacy) await page.waitForFunction(() => window.sawStopped);
       await page.locator('#send:enabled').waitFor();
       assert.equal(await input.inputValue(), draft);
       const sent = page.waitForResponse((response) => response.url().endsWith('/api/prompt'));
@@ -9514,10 +9549,11 @@ test('mobile main Terminal reflows a detached tmux window and keeps a shared win
     assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}'), '110');
   } finally { external.stdin.end(); await exited; }
   await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}'), '0'));
+  await page.setViewportSize({ width: 390, height: 844 });
   await terminal.getByRole('button', { name: 'Retry terminal', exact: true }).tap();
-  await page.waitForFunction(() => window.testTerminal.cols < 80);
+  await waitForFittedTerminal(t, screen, tmux, id);
   const fitted = await tmux('display-message', '-p', '-t', id, '#{pane_width} #{pane_height}');
-  await page.setViewportSize({ width: 200, height: 530 });
+  await page.setViewportSize({ width: 160, height: 530 });
   await terminal.getByText(/The screen is too small/).waitFor();
   assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize >= 13), true);
   assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width} #{pane_height}'), fitted);
@@ -9880,20 +9916,18 @@ test('exclusive mobile tmux view fits while read-only and restores on close', { 
   await page.getByRole('button', { name: 'Retry terminal', exact: true }).tap();
   await page.waitForFunction(() => window.testTerminal?.cols < 80 && window.testTerminal.buffer.active.baseY > 60);
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
-  await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 60);
-  await page.evaluate(() => window.testTerminal.scrollToBottom());
-  const bottom = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
   const screen = page.locator('#term-screen');
   const box = await screen.boundingBox();
   const touch = await page.context().newCDPSession(page);
   const point = { x: box.x + box.width / 2, y: box.y + box.height / 2, id: 1 };
-  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
-  await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y + 120 }] });
-  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-  await page.waitForFunction((line) => window.testTerminal.buffer.active.viewportY < line, bottom);
   async function measureSwipe(touchId, label) {
+    await waitForFittedTerminal(t, screen, tmux, id);
     await settleTerminalLayout(page);
-    await page.evaluate(() => window.testTerminal.scrollToBottom());
+    await page.waitForFunction(() => {
+      const { buffer } = window.testTerminal;
+      if (buffer.active.viewportY === buffer.active.baseY) return true;
+      window.testTerminal.scrollToBottom();
+    });
     await settleTerminalLayout(page);
     await new Promise((resolve) => setTimeout(resolve, 250));
     const startLine = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
