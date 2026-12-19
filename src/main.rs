@@ -28,6 +28,63 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum RulesCommand {
+    /// Show the published rule version installed on this node.
+    Version,
+    /// Inspect delivery and explicit reading receipts.
+    Status {
+        /// Inspect all directions approved for this version.
+        #[arg(long)]
+        approved: bool,
+    },
+    /// Queue the current version for verified sessions using their native queue.
+    Sync {
+        /// Use the machine-local audience approved for this version.
+        #[arg(long)]
+        approved: bool,
+        /// Preview the eligible sessions without queueing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum enqueue attempts in this invocation.
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=8))]
+        limit: u16,
+    },
+    /// Read the current version from your own verified session.
+    Read,
+    /// Record paired-node availability from the local Workbench Web gateway.
+    Nodes {
+        /// Port of the local Workbench Web gateway.
+        #[arg(long)]
+        gateway_port: u16,
+    },
+    /// Confirm reading a delivered version in your own verified session.
+    Ack {
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        receipt: uuid::Uuid,
+    },
+    /// Reconcile node-local rules through an approved Workbench pairing.
+    Peer {
+        #[command(subcommand)]
+        command: RulesPeerCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RulesPeerCommand {
+    /// Validate and persist an approved publication supplied on standard input.
+    Apply,
+    /// Inspect locally verified rule delivery on this paired node.
+    Status,
+    /// Reconcile delivery for the authenticated gateway's current version.
+    Sync {
+        #[arg(long)]
+        version: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum DirectionCommand {
     Create {
         #[arg(long)]
@@ -646,6 +703,11 @@ enum Command {
         #[command(subcommand)]
         command: HooksCommand,
     },
+    /// Publish and verify Workbench role rules for managed sessions.
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
+    },
     Hook {
         #[command(subcommand)]
         command: HookCommand,
@@ -656,6 +718,8 @@ enum Command {
     },
     #[command(hide = true)]
     Focus {
+        #[arg(long, hide = true)]
+        notification: bool,
         #[arg(long)]
         client: Option<String>,
         #[arg(long)]
@@ -726,6 +790,10 @@ enum ClientCommand {
         bind: String,
         #[arg(long)]
         session: Option<String>,
+    },
+    #[command(hide = true)]
+    NotificationEnabled {
+        config_file: PathBuf,
     },
 }
 
@@ -1295,8 +1363,12 @@ fn termux_click_action(
     let directory = paths.runtime_dir.join("notification-actions");
     fs::create_dir_all(&directory)?;
     let action = directory.join(event_id);
+    let executable = std::env::current_exe()?;
+    let config = paths.config_file();
     let script = format!(
-        "#!/system/bin/sh\n{} start --user 0 -n com.termux/.app.TermuxActivity >/dev/null 2>&1\n: > {}\n",
+        "#!/system/bin/sh\nif {} client notification-enabled {} >/dev/null 2>&1; then\n  {} start --user 0 -n com.termux/.app.TermuxActivity >/dev/null 2>&1\n  : > {}\nfi\n",
+        shell_quote(&executable.to_string_lossy()),
+        shell_quote(&config.to_string_lossy()),
         shell_quote(&am.to_string_lossy()),
         shell_quote(&click.to_string_lossy())
     );
@@ -1565,6 +1637,8 @@ fn client_attach(
         if let Some(stdin) = control.child.stdin.as_mut() {
             for (event_id, target) in &event_targets {
                 if fs::remove_file(click_path(paths, &format!("{endpoint_id}.{event_id}"))).is_ok()
+                    && Config::load(&paths.config_file())
+                        .is_ok_and(|config| config.notifications.enabled)
                 {
                     write_frame(
                         &mut *stdin,
@@ -2004,6 +2078,11 @@ fn platform_notify(
     title: &str,
     body: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Read on the output worker so an already-attached client can mute an
+    // older host without disconnecting or delaying its heartbeat.
+    if !Config::load(&paths.config_file())?.notifications.enabled {
+        return Ok(());
+    }
     validate_safe_name(event_id, "event id")?;
     let mut command = if std::env::var_os("TERMUX_VERSION").is_some() {
         let am = command_path("am").ok_or("Android activity manager is unavailable")?;
@@ -2205,6 +2284,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             ClientCommand::Serve => client_serve(&paths)?,
             ClientCommand::Status => client_status(&paths)?,
+            ClientCommand::NotificationEnabled { config_file } => {
+                if !Config::load(&config_file)?.notifications.enabled {
+                    return Err("native desktop notifications are disabled".into());
+                }
+            }
             ClientCommand::Setup { platform } => client_setup(&paths, platform.as_deref())?,
             ClientCommand::Attach {
                 ssh_host,
@@ -2333,6 +2417,50 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 HooksCommand::Remove { target } => ("remove", target),
             };
             tmux_agent_workbench::hooks::manage(action, &target)?;
+        }
+        Command::Rules { command } => {
+            use tmux_agent_workbench::direction::rules;
+            let output = match command {
+                RulesCommand::Version => rules::version(&paths)?,
+                RulesCommand::Status { approved } => {
+                    rules::synchronize(&paths, &ServerIdentity::discover()?, approved, 0, true)?
+                }
+                RulesCommand::Sync {
+                    approved,
+                    dry_run,
+                    limit,
+                } => rules::synchronize(
+                    &paths,
+                    &ServerIdentity::discover()?,
+                    approved,
+                    limit,
+                    dry_run,
+                )?,
+                RulesCommand::Read => {
+                    println!("{}", rules::read(&paths, &ServerIdentity::discover()?)?);
+                    return Ok(());
+                }
+                RulesCommand::Nodes { gateway_port } => {
+                    rules::observe_nodes(&paths, &ServerIdentity::discover()?, gateway_port)?
+                }
+                RulesCommand::Ack { version, receipt } => {
+                    rules::acknowledge(&paths, &ServerIdentity::discover()?, &version, receipt)?
+                }
+                RulesCommand::Peer { command } => match command {
+                    RulesPeerCommand::Apply => {
+                        rules::apply_publication(&paths, std::io::stdin().lock())?
+                    }
+                    RulesPeerCommand::Status => {
+                        rules::peer_status(&paths, ServerIdentity::discover().ok().as_ref())?
+                    }
+                    RulesPeerCommand::Sync { version } => rules::peer_sync(
+                        &paths,
+                        ServerIdentity::discover().ok().as_ref(),
+                        &version,
+                    )?,
+                },
+            };
+            println!("{output}");
         }
         Command::Hook {
             command: HookCommand::Ingest { agent, event },
@@ -3171,18 +3299,26 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tmux_socket,
                 session_id,
                 pane_id,
-            } => tmux_agent_workbench::relay::focus_click(
-                &paths,
-                &remote_id,
-                &tmux_socket,
-                &session_id,
-                &pane_id,
-            )?,
+            } => {
+                if Config::load(&paths.config_file())?.notifications.enabled {
+                    tmux_agent_workbench::relay::focus_click(
+                        &paths,
+                        &remote_id,
+                        &tmux_socket,
+                        &session_id,
+                        &pane_id,
+                    )?;
+                }
+            }
             RelayCommand::FocusTarget {
                 tmux_socket,
                 session_id,
                 pane_id,
-            } => tmux_agent_workbench::relay::focus_target(&tmux_socket, &session_id, &pane_id)?,
+            } => {
+                if Config::load(&paths.config_file())?.notifications.enabled {
+                    tmux_agent_workbench::relay::focus_target(&tmux_socket, &session_id, &pane_id)?;
+                }
+            }
             RelayCommand::Probe { endpoint } => tmux_agent_workbench::relay::probe(&endpoint)?,
         },
         Command::Agent {
@@ -3249,20 +3385,25 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         Command::Focus {
+            notification,
             client,
             session,
             window,
             pane,
             source_pane,
             responsive,
-        } => focus_target(
-            &session,
-            window.as_deref(),
-            pane.as_deref(),
-            source_pane.as_deref(),
-            responsive,
-            client.as_deref(),
-        )?,
+        } => {
+            if !notification || Config::load(&paths.config_file())?.notifications.enabled {
+                focus_target(
+                    &session,
+                    window.as_deref(),
+                    pane.as_deref(),
+                    source_pane.as_deref(),
+                    responsive,
+                    client.as_deref(),
+                )?;
+            }
+        }
         Command::SidebarControl {
             action,
             target,

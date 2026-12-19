@@ -97,14 +97,15 @@ pub fn ingest_detached(
     } else {
         serde_json::from_slice(input)?
     };
-    // Trae emits UserPromptSubmit from native child agents too. The child's
-    // hook runs under the same process as its parent, so PID alone cannot
-    // identify a terminal window for it.
+    // Trae child agents and legacy helpers such as title generation emit
+    // hooks under the parent's process. Legacy helpers report a null
+    // transcript, so their session IDs cannot identify the foreground pane.
     if agent == AgentKind::Trae
-        && payload
+        && (payload
             .get("agent_id")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty())
+            || payload.get("transcript_path").is_some_and(Value::is_null))
     {
         return Ok(json!({}));
     }

@@ -77,6 +77,8 @@ pub(crate) enum Content {
     ManagerTicket,
     #[serde(rename = "lifecycle.ready")]
     LifecycleReady,
+    #[serde(rename = "rules.version")]
+    RulesVersion { digest: String },
     #[serde(rename = "task.assigned")]
     TaskAssigned { task: TaskRef },
     #[serde(rename = "task.updated")]

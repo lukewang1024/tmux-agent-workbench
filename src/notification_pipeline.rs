@@ -35,6 +35,7 @@ impl NotificationPipeline {
         &mut self,
         now_ms: u64,
         agents: &[AgentSnapshot],
+        desktop_enabled: bool,
         clients: &mut ClientRegistry,
         relay: &mut RelaySender,
     ) -> Vec<Notification> {
@@ -47,13 +48,13 @@ impl NotificationPipeline {
             .collect();
         let relay_valid = ready
             .iter()
-            .filter(|n| n.desktop_allowed())
+            .filter(|n| desktop_enabled && n.desktop_allowed())
             .map(|n| n.event.id.clone())
             .collect();
         relay.retain_events(&relay_valid);
         let client_valid = valid
             .into_iter()
-            .filter(|id| !self.router.is_accepted(id))
+            .filter(|id| desktop_enabled && !self.router.is_accepted(id))
             .filter(|id| {
                 ready.iter().find(|n| &n.event.id == id).is_some_and(|n| {
                     !n.event.category.queued()
@@ -77,7 +78,14 @@ impl NotificationPipeline {
         targets: DeliveryTargets<'_, B>,
     ) -> Vec<String> {
         let mut seen = Vec::new();
-        for notification in self.refresh(now_ms, agents, targets.clients, targets.relay) {
+        let desktop_enabled = config.notifications.enabled;
+        for notification in self.refresh(
+            now_ms,
+            agents,
+            desktop_enabled,
+            targets.clients,
+            targets.relay,
+        ) {
             let event = &notification.event;
             match self.router.route(event, targets.clients, now_ms) {
                 RouteDecision::Watched {
@@ -85,7 +93,11 @@ impl NotificationPipeline {
                     sound_endpoint,
                 } => {
                     if !mark_seen {
-                        if let Some(endpoint) = sound_endpoint {
+                        // The v2 delivery frame can cause a desktop notice on
+                        // an older client even when only sound was requested.
+                        if let Some(endpoint) =
+                            sound_endpoint.filter(|_| desktop_enabled && config.notifications.sound)
+                        {
                             let _ = targets.clients.queue(&endpoint, event.clone());
                             continue;
                         }
@@ -96,7 +108,7 @@ impl NotificationPipeline {
                     self.router.accepted(&event.id, "watched");
                 }
                 RouteDecision::Deliver { endpoints, .. } => {
-                    if let Some(endpoint) = endpoints.first() {
+                    if let Some(endpoint) = endpoints.first().filter(|_| desktop_enabled) {
                         if !notification
                             .agent
                             .attention
@@ -108,9 +120,9 @@ impl NotificationPipeline {
                             self.router.accepted(&event.id, "seen");
                         }
                     } else {
-                        let desktop = notification.desktop_allowed();
-                        // Relay is an optional fallback transport alongside local
-                        // output, independent of whether desktop rendering succeeds.
+                        let desktop = desktop_enabled && notification.desktop_allowed();
+                        // A legacy relay event can render both sound and desktop
+                        // at its destination. Send it only on the desktop lane.
                         if desktop {
                             targets.relay.enqueue(&notification, now_ms);
                         }

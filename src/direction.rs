@@ -27,6 +27,7 @@ pub mod auto_close;
 mod continuation;
 pub mod executor_defaults;
 mod reports;
+pub mod rules;
 mod workflow;
 pub(crate) use continuation::{
     ContinuationTarget, ProfileCheck, continuation_live_profile, continue_executor,
@@ -4628,7 +4629,15 @@ fn verified_caller(
     server: &ServerIdentity,
     source: Caller,
 ) -> Result<VerifiedCaller, String> {
-    let snapshot = snapshot(paths, server)?;
+    verified_caller_in_snapshot(paths, server, source, snapshot(paths, server)?)
+}
+
+fn verified_caller_in_snapshot(
+    paths: &Paths,
+    server: &ServerIdentity,
+    source: Caller,
+    snapshot: Snapshot,
+) -> Result<VerifiedCaller, String> {
     let caller = resolve_agent(&snapshot, &source)?;
     let session = &caller.target.session_id;
     let tmux_command = Tmux::new(server.clone());
