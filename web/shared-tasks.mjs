@@ -5,8 +5,8 @@ import { Failure, nodeName, readJson, writeJson } from './state.mjs';
 
 export const taskRequestLimit = 16 * 1024;
 const roles = new Set(['inbox', 'retrospective', 'owner', 'worker', 'observer']);
-const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'confirmations', 'answer-confirmation',
-  'dispatch-target', 'dispatch-owner']);
+const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'queue-follow-up', 'confirmations', 'answer-confirmation',
+  'dispatch-target', 'dispatch-owner', 'continue-target', 'continue-fallback', 'executor-profile-capabilities']);
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 function isObject(value) {
@@ -17,7 +17,7 @@ export function requirePeerTaskCall(input, node) {
   if (!isObject(input) || !peerModes.has(input.mode)) {
     throw new Failure(400, 'Unsupported peer task operation.');
   }
-  if (input.mode === 'queue' && input.notice?.node !== node) {
+  if (['queue', 'queue-follow-up'].includes(input.mode) && input.notice?.node !== node) {
     throw new Failure(403, 'The delivery is addressed to another node.');
   }
 }
@@ -157,6 +157,7 @@ function targetNode(value) {
 
 export class SharedTasks {
   #busy = false;
+  #recovering = false;
   #scheduled = false;
   #timer;
   #stopped = false;
@@ -177,7 +178,8 @@ export class SharedTasks {
       : this.lookup(node).request('kanban-call', input);
   }
 
-  async run(input, source) {
+  async run(input, source, pendingRecovery) {
+    if (pendingRecovery && pendingRecovery.expiresAt <= Date.now()) return;
     const call = taskBridgeRequest(input, source);
     if (call.mode === 'run') {
       const { actor, command } = call;
@@ -199,7 +201,7 @@ export class SharedTasks {
         const { direction, name, session } = await this.#call(target, { mode: 'owner', direction: command.direction });
         call.owner = { direction, name, ...(session && { session }), ...(target && { node: target }) };
       }
-      if (command.command === 'create' && actor.role === 'owner' && actor.node) {
+      if (['create', 'intake'].includes(command.command) && actor.role === 'owner' && actor.node && !command.preview) {
         const { direction, name } = await this.#call(actor.node, { mode: 'owner', direction: actor.direction });
         call.owner = { direction, name, node: actor.node };
         if (command.executor != null) {
@@ -209,6 +211,18 @@ export class SharedTasks {
           call.executor = { thread, title, direction, node: actor.node };
         }
       }
+      const ownerDefaults = async () => {
+        const { thread, executorDefaults } = await this.#dispatchCheck(actor.node, {
+          mode: 'dispatch-owner', direction: actor.direction,
+        });
+        if (thread !== actor.thread || !executorDefaults) {
+          throw new Failure(409, 'The paired Owner or its Executor defaults could not be verified. Update Workbench on both nodes and retry.');
+        }
+        call.executor_defaults = executorDefaults;
+      };
+      if (actor.node && actor.role === 'owner'
+          && (['delegate', 'reassign', 'continue'].includes(command.command)
+            || command.command === 'create' && command.executor != null)) await ownerDefaults();
       if (command.command === 'reassign') {
         const previous = await this.local.kanbanCall({ mode: 'run', actor, command: { command: 'show', id: command.id } });
         if (actor.role !== 'owner' || previous.owner?.direction !== actor.direction
@@ -230,20 +244,61 @@ export class SharedTasks {
         });
         call.executor = { thread, title, direction, ...(target && { node: target }) };
       }
+      if (command.command === 'continue') {
+        const { id, revision, command: _command, ...choice } = command;
+        const authorizationChoice = pendingRecovery ? { preview: true } : choice;
+        const authorization = await this.local.kanbanCall({
+          mode: 'continue-authorize', actor, task: id, revision, choice: authorizationChoice, executor_defaults: call.executor_defaults,
+        });
+        if (!authorization.recorded) {
+          const { owner, executor, executorDirection, profile } = authorization;
+          const executionNode = targetNode(executor?.node);
+          const ownerNode = targetNode(owner.node);
+          for (const participant of new Set([ownerNode, executionNode].filter(Boolean))) {
+            const { items } = await this.#call(participant, { mode: 'confirmations', task: id });
+            if (!Array.isArray(items) || items.some((item) => !item.skippedAt
+                && (!item.resolution || item.resolution.awaitingDelivery?.length !== 0))) {
+              throw new Failure(409, 'Settle the task’s confirmations on its paired nodes before continuing.');
+            }
+          }
+          if (profile && executor && executionNode) {
+            const capabilities = await this.#dispatchCheck(executionNode, { mode: 'executor-profile-capabilities' });
+            if (capabilities.directionExecutorDefaults !== true) {
+              throw new Failure(409, 'Update the execution node before continuing with a verified model and account.');
+            }
+          }
+          const original = executor && await this.#call(executionNode, {
+            mode: 'continue-target', executor, direction: executorDirection,
+            launch: !choice.preview && pendingRecovery === undefined,
+            ...(profile && { profile }),
+            ...(ownerNode !== executionNode && executorDirection === owner.direction && { hostOwner: ownerNode ?? 'local' }),
+          });
+          if (pendingRecovery && (this.#stopped || original?.status !== 'ready' || pendingRecovery.expiresAt <= Date.now()
+              || original.resumed !== true || original.pane !== pendingRecovery.pane)) return;
+          const replacement = choice.fallbackPane && (!executor || original.status === 'unavailable')
+            ? await this.#call(ownerNode, { mode: 'continue-fallback', direction: owner.direction,
+              pane: choice.fallbackPane, thread: choice.fallbackThread, ...(profile && { verify_profile: true }) }) : undefined;
+          call.continuation = { original, replacement, ...(replacement?.actual && { replacementProfile: replacement.actual }) };
+        }
+      }
       if (command.command === 'route') {
-        const { recorded } = await this.local.kanbanCall({
+        const { recorded, executorDefaults } = await this.local.kanbanCall({
           mode: 'dispatch-authorize', actor, task: command.id, requestId: command.preview ? undefined : command.requestId,
         });
+        if (actor.node && !recorded) await ownerDefaults();
         const observeTarget = !recorded && (target !== undefined || actor.node);
         if (observeTarget) {
+          const settings = call.executor_defaults ?? executorDefaults;
           call.dispatch = await this.#dispatchCheck(target, {
             mode: 'dispatch-target', pane: command.pane, ...(target === actor.node && { direction: actor.direction }),
+            ...(settings && { resolution: { direction: actor.direction, settings, choice: command } }),
           });
         }
       }
     }
     const result = await this.local.kanbanCall(call);
-    if (call.command?.command !== 'route' || (!call.command.preview && call.command.action !== 'resume')) this.schedule();
+    if (!pendingRecovery && (call.command?.command !== 'route'
+        || (!call.command.preview && call.command.action !== 'resume'))) this.schedule();
     return result;
   }
 
@@ -301,6 +356,24 @@ export class SharedTasks {
     if (!this.#busy) void this.#pump();
   }
 
+  async #recover(jobs) {
+    this.#recovering = true;
+    try {
+      for (const job of jobs) {
+        if (this.#stopped) break;
+        try {
+          await this.run({ mode: 'run', actor: job.actor,
+            command: { command: 'continue', id: job.task, revision: job.revision, ...job.choice } },
+          job.actor.node, job);
+        } catch {
+          // Keep the authorized request while the node or its session is unavailable.
+        }
+      }
+    } finally {
+      this.#recovering = false;
+    }
+  }
+
   async #pump() {
     this.#busy = true;
     this.#scheduled = false;
@@ -313,7 +386,8 @@ export class SharedTasks {
           // Keep the receipt so a later request or gateway tick can retry.
         }
       }
-      const { deliveries } = await this.local.kanbanCall({ mode: 'pending' });
+      const { deliveries, continuations = [] } = await this.local.kanbanCall({ mode: 'pending' });
+      if (!this.#recovering && continuations.length) void this.#recover(continuations);
       const byNode = new Map();
       for (const notice of deliveries) {
         const batch = byNode.get(notice.node) ?? [];
@@ -330,7 +404,10 @@ export class SharedTasks {
                 : { mode: 'retry-local', task: notice.task, key: notice.key });
               continue;
             }
-            const result = await this.#call(targetNode(notice.node), { mode: 'queue', notice });
+            // Older connectors must reject this operation instead of silently
+            // dropping the required pane check when they deserialize a notice.
+            const mode = notice.follow_up_pane === undefined ? 'queue' : 'queue-follow-up';
+            const result = await this.#call(targetNode(notice.node), { mode, notice });
             if (result?.queued !== true) continue;
             await this.local.kanbanCall(notice.handoff
               ? { mode: 'ack-handoff', key: notice.key }

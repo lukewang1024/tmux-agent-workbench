@@ -12,8 +12,8 @@ export function withAssistantTitles(catalog, title) {
   if (!assistants.size) return catalog;
   return {
     ...catalog,
-    agents: catalog.agents?.map((agent) => assistants.has(agent.id) ? { ...agent, title } : agent),
-    pinnedAgents: pinned.map((card) => card.assistant ? { ...card, title } : card),
+    agents: catalog.agents?.map((agent) => assistants.has(agent.id) && !agent.manualTitle ? { ...agent, title } : agent),
+    pinnedAgents: pinned.map((card) => card.assistant && !card.manualTitle ? { ...card, title } : card),
   };
 }
 
@@ -51,10 +51,10 @@ function withoutRetainedSessions(catalog) {
   };
 }
 
-function orderedAgentPins(pins, savedOrder, shared = false) {
+export function orderedAgentPins(catalog, savedOrder, shared = false) {
   const fixed = [];
   const other = [];
-  for (const { fixedPin, ...pin } of pins) {
+  for (const { fixedPin, ...pin } of catalog.pinnedAgents || []) {
     if (pin.session === 'Inbox' && (isDirectionOwner(pin) || fixedPin)) {
       fixed.push({ ...pin, fixedPin: true, pinOrderKey: undefined });
       continue;
@@ -81,7 +81,7 @@ export class WorkspaceCatalog {
 
   async agentPins(machine, catalog, savedOrder) {
     const pins = catalog.pinnedAgents || [];
-    if (typeof catalog.sharedPinOrder !== 'boolean') return orderedAgentPins(pins, savedOrder);
+    if (typeof catalog.sharedPinOrder !== 'boolean') return orderedAgentPins(catalog, savedOrder);
     if (catalog.sharedPinOrder) this.#migrations.delete(machine);
     if (!catalog.sharedPinOrder && catalog.snapshotAvailable !== false && Array.isArray(savedOrder) && savedOrder.length) {
       // A legacy Web build can know a thread alias that was absent in Core.
@@ -96,9 +96,29 @@ export class WorkspaceCatalog {
           if (this.#migrations.get(machine) === seeding) this.#migrations.delete(machine);
         });
       }
-      return orderedAgentPins(pins, await seeding, true);
+      return orderedAgentPins(catalog, await seeding, true);
     }
-    return orderedAgentPins(pins, undefined, true);
+    return orderedAgentPins(catalog, undefined, true);
+  }
+
+  confirmClose(id, target) {
+    if (target?.scope !== 'agent' || typeof target.agent !== 'string' || typeof target.pane !== 'string') return;
+    const matches = (item) => item.id === target.agent && item.pane?.key === target.pane;
+    for (const entry of this.#nodes.get(id)?.filters.values() || []) {
+      const previous = entry.lastGood?.payload;
+      if (!previous) continue;
+      // Only derive the Window from a cached record with the exact Pane identity.
+      const original = previous.agents?.find(matches) || previous.pinnedAgents?.find(matches);
+      const shell = previous.pinnedAgents?.find((item) => item.kind === 'shell' && item.pane?.key === target.pane);
+      const window = original?.pane?.window || shell?.pane?.window;
+      const pinMatches = (item) => matches(item) || (item.kind === 'shell' && window && item.id === window);
+      const payload = { ...previous,
+        ...(previous.agents && { agents: previous.agents.filter((item) => !matches(item)) }),
+        ...(previous.pinnedAgents && { pinnedAgents: previous.pinnedAgents.filter((item) => !pinMatches(item)) }),
+      };
+      entry.lastGood = { ...entry.lastGood, payload };
+      if (entry.latest === previous) entry.latest = payload;
+    }
   }
 
   invalidate(id) {

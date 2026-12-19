@@ -8,7 +8,8 @@ const versionQuery = '?v=' + version;
 const files = ['/', '/app.js', ...WORKBENCH_BROWSER_MODULES, '/reset.css', '/style.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png',
   '/manifest-light.webmanifest', '/manifest-dark.webmanifest',
   ...WORKBENCH_PROVIDER_ASSETS,
-  '/vendor/passkeys.js', '/vendor/xterm.js', '/vendor/xterm.css', '/vendor/fit.js', '/vendor/markdown-it.js',
+  ...WORKBENCH_MATH_FONTS, '/vendor/katex.js', '/vendor/katex.css',
+  '/vendor/passkeys.js', '/vendor/xterm.js', '/vendor/xterm.css', '/vendor/fit.js', '/vendor/terminal-unicode.js', '/vendor/markdown-it.js',
   '/vendor/readability.js', '/vendor/highlight.js', '/vendor/panzoom.js'];
 const shell = new Set(files);
 const workspacePath = new RegExp('WORKBENCH_WORKSPACE_PATH');

@@ -247,6 +247,8 @@ pub struct AgentSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction_manual_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_progress: Option<TaskProgress>,
     pub target: TmuxTarget,
     pub process: Option<ProcessFingerprint>,

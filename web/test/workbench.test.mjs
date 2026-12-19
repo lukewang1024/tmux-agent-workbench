@@ -13,8 +13,10 @@ import { Auth } from '../auth.mjs';
 import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexInputScreen, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
 import { codexDispatchRelease } from '../codex-control.mjs';
 import { enrollNode, runConnector } from '../connector.mjs';
+import { DirectionRoster } from '../direction-roster.mjs';
 import { History, sameProcess, sameProcessFingerprint, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
+import { unsupportedNodeOperation } from '../node-compat.mjs';
 import { AgentRole, DirectionMemberKind, agentRole, agentRoleTitle, directionWindowTitle } from '../public/agent-roles.js';
 import { historyQuote, quotedImage, quotedPrompt } from '../public/chat-quote.js';
 import { ChatState, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from '../public/chat-state.js';
@@ -29,6 +31,14 @@ import { LocalNode } from '../tmux.mjs';
 
 const codexPrompt = '\x1b[1m›\x1b[0m ';
 const codexPlaceholder = codexPrompt + '\x1b[2mAsk Codex to do anything\x1b[0m';
+
+test('a starting Executor cannot receive a second task before launch verification', async () => {
+  const node = new LocalNode({ socket: '/tmp/workbench-starting-executor.sock' });
+  node.chatAgent = async () => ({ kind: 'codex', pane: { launchPending: true }, state: 'idle' });
+  await assert.rejects(node.deliverPrompt('agent', 'thread', 'task', 'pane', {}, [], () => {}), {
+    status: 409, message: 'Finish the Executor launch before sending a task.',
+  });
+});
 
 async function scratch(t) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-web-'));
@@ -392,6 +402,9 @@ test('unsent input follows drafts, failed deliveries, and a promoted conversatio
   assert.equal(restored.hasUnsent(thread), false);
   restored.restore('Unconfirmed');
   assert.equal(restored.hasUnsent(thread), false);
+  storage.setItem('workbench-chat-v1/unsent-badge/' + thread, '1');
+  restored.forget();
+  assert.equal(storage.getItem('workbench-chat-v1/unsent-badge/' + thread), undefined);
 });
 
 test('a restored image delivery matches the saved Codex caption and leaves one history message', () => {
@@ -692,6 +705,23 @@ test('completion notifications only add observed working-to-done transitions', (
   assert.deepEqual(removed, added.map(({ key }) => key));
   tracker.reset();
   assert.deepEqual(tracker.observe(completed), { added: [], removed: [] });
+});
+
+test('Codex history keeps math backslashes in submitted and received text', async (t) => {
+  const directory = await scratch(t);
+  const session = 'c5a27de3-936f-446e-9de1-797eaa1cfc01';
+  const target = join(directory, 'sessions', '2026', '01', '01');
+  await mkdir(target, { recursive: true });
+  const text = String.raw`inline \(x^2\)
+\[\frac{1}{2}\]`;
+  const message = (role) => ({ type: 'response_item', payload: { type: 'message', role,
+    content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] } });
+  await writeFile(join(target, 'rollout-date-' + session + '.jsonl'),
+    [{ type: 'session_meta', payload: { id: session } }, message('user'), message('assistant')]
+      .map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const page = await new History(directory).page(session);
+  assert.deepEqual(page.messages.map((row) => row.text), [text, text]);
+  assert.equal(normalizeHistoryMessage(page.messages[0]).text, text);
 });
 
 test('Codex history is tied to an exact rollout and only returns visible text', async (t) => {
@@ -2148,6 +2178,35 @@ test('only Inbox stays pinned in Agents while Sessions and Retrospective honor m
   }
 });
 
+test('legacy Web Executor creation uses the product entry and preserves its request id', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const session = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-PF', '#{session_id}', 'exec sleep 30');
+  const direction = 'c5a27de3-936f-446e-9de1-797eaa1cfc20';
+  tmux('set-option', '-t', session, '@workbench_direction', direction);
+  const node = new LocalNode({ socket });
+  const commands = [];
+  node.coreCommand = async (args) => {
+    if (args[0] === 'web-launch-profiles') return JSON.stringify({ executorLaunchProfile: true, providers: [{ id: 'codex' }] });
+    if (args.includes('--help')) return 'Usage: tmux-agent-workbench direction add-executor [OPTIONS]';
+    commands.push(args);
+    const pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', session + ':', 'exec sleep 30');
+    return JSON.stringify({ pane, launchReceipt: { actual: { model: 'gpt-6.1-terra' } } });
+  };
+  try {
+    const target = (await node.panes()).find((pane) => pane.session === session);
+    node.catalog = async () => ({ sidebar: { directionLaunch: true }, sessions: [{ id: session, pane: target }] });
+    const requestId = 'c5a27de3-936f-446e-9de1-797eaa1cfc21';
+    const result = await node.request('launch', { session, pane: target.key, role: 'subagent', requestId });
+    assert.equal(result.launchReceipt.actual.model, 'gpt-6.1-terra');
+    assert.deepEqual(commands[0], ['direction', 'add-executor', '--session', session, '--direction', direction,
+      '--name', 'Executor', '--request-id', requestId]);
+  } finally {
+    tmux('kill-server');
+    node.close();
+  }
+});
+
 test('direct subdirection creation checks the live direction and allows independent requests', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
@@ -2162,7 +2221,7 @@ test('direct subdirection creation checks the live direction and allows independ
   const ready = Promise.withResolvers();
   node.coreCommand = async (args) => {
     if (args[0] === 'web-confirmations') return '{}';
-    if (args[0] === 'web-launch-profiles') return JSON.stringify({ providers: [{ id: 'codex' }] });
+    if (args[0] === 'web-launch-profiles') return JSON.stringify({ executorLaunchProfile: true, providers: [{ id: 'codex' }] });
     if (args.includes('--help')) return 'Usage: tmux-agent-workbench direction add-subdirection [OPTIONS]';
     commands.push(args);
     if (commands.length === 2) ready.resolve();
@@ -2337,6 +2396,42 @@ test('the gateway migrates legacy pin keys once and uses the native order on ref
   assert.deepEqual(await order(), ['Inbox', 'Alpha', 'Bravo']);
   assert.equal(migrations, 1);
   assert.deepEqual(store.pinnedOrders('agent'), { local: legacy });
+});
+
+test('simultaneous moves of legacy Agent pins compose against the saved order', async (t) => {
+  const directory = await scratch(t);
+  const store = new Store(directory);
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'first-browser' }, { id: 'second-browser' }]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = ['first-browser', 'second-browser'].map((id) => auth.issueSession(id).split(';')[0]);
+  const [alpha, bravo, charlie, delta, absent] = [4, 5, 6, 7, 8].map((id) => 'pane/1.2.3.' + id);
+  const pins = [alpha, bravo, charlie, delta].map((key) => ({ id: key, pane: { key: key.slice(5) } }));
+  store.writePinnedOrder('agent', 'local', [alpha, bravo, charlie, delta, absent]);
+  store.writePinnedOrder('agent', 'peer', [bravo, alpha]);
+  const bothReading = Promise.withResolvers();
+  let reads = 0;
+  const local = { cleanup() {}, close() {}, async request(method, args) {
+    assert.equal(method, 'catalog');
+    if (args.fresh) {
+      if (++reads === 2) bothReading.resolve();
+      await bothReading.promise;
+    }
+    return { snapshotAvailable: true, pinnedAgents: pins };
+  } };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const move = (source, target, cookie) => fetch(address + '/api/pinned-agent-order', {
+    method: 'POST', headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ node: 'local', source, target, before: true }),
+  });
+  const results = await Promise.all([move(delta, charlie, cookies[0]), move(bravo, alpha, cookies[1])]);
+  assert.deepEqual(results.map(({ status }) => status), [200, 200]);
+  assert.deepEqual(new Store(directory).pinnedOrders('agent'), { local: [bravo, alpha, delta, charlie, absent], peer: [bravo, alpha] });
+  pins.splice(3, 1);
+  assert.equal((await move(delta, alpha, cookies[0])).status, 409);
+  assert.deepEqual(store.pinnedOrders('agent').local, [bravo, alpha, delta, charlie, absent]);
 });
 
 test('Kanban notifications become task cards while quotations stay as user text', () => {
@@ -3140,6 +3235,106 @@ test('gateway protects data and accepts an outbound node handshake only after en
     await connector;
     await gateway.close();
   }
+});
+
+test('rename is authorized and routed to the exact node, with a legacy-node upgrade error', { timeout: 20_000 }, async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'https://workbench.example';
+  const peers = ['executor-node', 'older-node'];
+  const credentials = new Map(peers.map((id) => [id, store.enroll(store.issue('node', id))]));
+  store.writeKeys([
+    { id: 'owner' }, { id: 'operator', grant: { role: 'operator', nodes: ['executor-node'] } },
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['executor-node'] } },
+  ]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = new Map(['owner', 'operator', 'viewer'].map((id) => [id, auth.issueSession(id).split(';')[0]]));
+  const direction = '11aa0000-1111-7777-aaaa-555555555555';
+  const thread = '22bb0000-1111-7777-aaaa-555555555555';
+  const taskThread = '33cc0000-1111-7777-aaaa-555555555555';
+  const ownerDirection = '44dd0000-1111-7777-aaaa-555555555555';
+  const assignment = { id: 1, executorThread: taskThread, executorNode: 'executor-node', executorDirection: direction,
+    ownerNode: 'local', ownerDirection };
+  const record = { id: 'agent-' + '1'.repeat(24), title: 'Original', direction, thread, taskThread, kind: 'codex',
+    pane: { pane: '%3', key: '1.2.3.4', session: '$2', window: '@3', windowName: 'Original' } };
+  const records = new Map(['local', ...peers].map((id) => [id, { ...record }]));
+  const mutations = [];
+  const node = (id) => ({ cleanup() {}, close() {}, request(method, args) {
+    if (method === 'catalog') return { snapshotAvailable: true, agentRename: id !== 'older-node', agents: [records.get(id)] };
+    if (method !== 'rename-agent') return {};
+    if (id === 'older-node') throw unsupportedNodeOperation();
+    mutations.push({ id, args });
+    records.set(id, { ...records.get(id), title: args.title, manualTitle: args.title });
+    return { title: args.title };
+  } });
+  const gateway = await startServer({ store, local: node('local'), localName: 'Local', origin, listen: '127.0.0.1:0' });
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const connectors = [];
+  const connect = (id) => {
+    const controller = new AbortController();
+    const task = runConnector({ ...credentials.get(id), gateway: address }, node(id), controller.signal);
+    connectors.push({ controller, task });
+    return connectors.at(-1);
+  };
+  const executor = connect('executor-node');
+  connect('older-node');
+  t.after(async () => {
+    for (const { controller } of connectors) controller.abort();
+    await Promise.all([...connectors.map(({ task }) => task), gateway.close()]);
+  });
+
+  const workspace = () => fetch(address + '/api/workspace', { headers: { Cookie: cookies.get('owner') } }).then((res) => res.json());
+  async function observed(id, state, title) {
+    const deadline = Date.now() + 7000;
+    while (Date.now() < deadline) {
+      const node = (await workspace()).nodes.find((item) => item.id === id);
+      if (node?.state === state && (!title || (node.snapshotAvailable && node.agents[0]?.title === title))) return node;
+      await delay(50);
+    }
+    assert.fail(`${id} did not report ${state} ${title || ''}`);
+  }
+  const input = { ...record.pane, agent: record.id, direction, title: 'New Executor name' };
+  const rename = (node, credential, requestOrigin = origin) => fetch(address + '/api/agents/rename', {
+    method: 'POST', headers: { Origin: requestOrigin, Cookie: cookies.get(credential), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ node, ...input }),
+  });
+  await observed('executor-node', 'online', record.title);
+  await observed('older-node', 'online', record.title);
+  assert.equal((await rename('executor-node', 'viewer')).status, 403);
+  assert.equal((await rename('local', 'operator')).status, 403);
+  assert.equal((await rename('executor-node', 'owner', 'https://other.example')).status, 403);
+  assert.deepEqual(mutations, []);
+  const renamed = await rename('executor-node', 'operator');
+  assert.equal(renamed.status, 200);
+  assert.deepEqual(await renamed.json(), { title: input.title });
+  assert.deepEqual(mutations, [{ id: 'executor-node', args: input }]);
+  const before = await observed('executor-node', 'online', input.title);
+  assert.equal(before.agents[0].thread, record.thread);
+  assert.equal(before.agents[0].taskThread, taskThread);
+  assert.equal(before.agents[0].direction, direction);
+  assert.equal((await observed('local', 'online', record.title)).agents[0].id, record.id);
+  const old = await rename('older-node', 'owner');
+  assert.equal(old.status, 503);
+  assert.equal((await old.json()).code, 'rename_unsupported');
+
+  executor.controller.abort();
+  await executor.task;
+  await observed('executor-node', 'offline');
+  assert.equal((await rename('executor-node', 'operator')).status, 503);
+  connect('executor-node');
+  const after = await observed('executor-node', 'online', input.title);
+  assert.deepEqual(after.agents, before.agents);
+
+  const roster = new DirectionRoster(store.directory);
+  const local = await observed('local', 'online', record.title);
+  roster.apply([{ ...after, catalogObservedAt: 1 }, local], [assignment]);
+  const restored = new DirectionRoster(store.directory);
+  restored.apply([{ ...after, agents: [], catalogObservedAt: 2 }, local], [assignment]);
+  const [ended] = restored.apply([{ ...after, agents: [], catalogObservedAt: 2100 }, local], [assignment]);
+  assert.equal(ended.terminatedAgents[0].title, input.title);
+  assert.equal(ended.terminatedAgents[0].thread, thread);
+  const archived = restored.taskExecutorHistory('executor-node', { thread: taskThread, direction });
+  assert.equal(archived.id, record.id);
+  assert.deepEqual(archived.rosterOwner, { node: 'local', direction: ownerDirection });
 });
 
 test('a gateway restart drains HTTP and restores both paired nodes without reconnecting them manually', { timeout: 25_000 }, async (t) => {

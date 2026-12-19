@@ -24,7 +24,7 @@ tmux workspace workflow (distinct from the distributed `workbench` CLI)
 workflow: new [--prompt] task new|list|done add done promote inspect run prune projects rebuild
 agents:   agent start|list|goto|next|profiles|handoff
           direction create|ensure|status|spawn|assign|report
-tasks:    kanban list|show|directions|create|assign|delegate|update|notify|dispatch|retrospective
+tasks:    kanban intake|search|continue|list|show|directions|create|assign|delegate|update|notify|dispatch|retrospective
 layout:   reorganise batch-worker|snapshot|apply|restore
           auto-split status|finish
 titles:   title set [task-name] [--session <direction>] | title status
@@ -32,7 +32,7 @@ clients:  attach, client serve|status|setup|open-url
 web:      web serve|invite|node
 ui:       menu, sidebar, popup, switch window|session|agent|pane, pick repo|project|session|agent
 tmux:     resurrect save|restore|status|clean|relaunch candidates|seed|add
-system:   conventions, status, doctor, config, hooks, daemon
+system:   conventions, status, doctor, config, hooks, rules, daemon
 EOF
 }
 

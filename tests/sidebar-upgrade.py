@@ -198,7 +198,7 @@ with tempfile.TemporaryDirectory(prefix='wb-upgrade-') as directory, ExitStack()
             if previous_source != source:
                 daemon = json.loads(run(str(core), 'daemon', 'status', environment=server['env']))
                 assert daemon['pid'] != previous['daemon']['pid'], 'old daemon survived the upgrade'
-                assert daemon['runtime_revision'] == expected_revision, 'daemon revision was not updated'
+                assert daemon.get('implementation_runtime_revision', daemon['runtime_revision']) == expected_revision, 'daemon revision was not updated'
             if low_churn:
                 assert 'workbench-low-churn-focus-wake' in tmux(
                     server, 'show-hooks', '-g', 'client-session-changed'), 'low-churn wake hook missing'

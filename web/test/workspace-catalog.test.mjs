@@ -464,11 +464,10 @@ test('an older connector advertises and starts native CLIs after its bridge choi
   assert.equal((await post('/api/agents', { newSession: 'Quick Agent' })).status, 201);
   assert.equal((await post('/api/agents', { newSession: 'Owner', role: 'direction' })).status, 201);
   assert.equal((await post('/api/agents', { session: '$2', pane: '1.2.3.4', role: 'subagent' })).status, 409);
-  assert.equal((await post('/api/subdirections', { profile: saved('pi-trae') })).status, 201);
+  assert.equal((await post('/api/subdirections', { profile: saved('pi-trae') })).status, 400);
   assert.deepEqual(writes, [
     { method: 'launch', profile: opencode },
     { method: 'launch', profile: claude },
-    { method: 'add-subdirection', profile: pi },
   ]);
 });
 
@@ -704,3 +703,29 @@ async function dragPairedExecutor(t, task) {
     await browser.close();
   }
 }
+
+
+test('a successful Agent close removes only its identity from cached catalogs during refresh', async () => {
+  const pane = { key: '1.2.3.4', window: '@5' };
+  const agent = { id: 'agent-old', pane, state: 'idle' };
+  const sibling = { id: 'agent-live', pane: { key: '1.2.6.4', window: '@5' }, state: 'idle' };
+  const terminal = { id: '@5', kind: 'shell', pane };
+  const other = { id: '@7', kind: 'shell', pane: { key: '1.2.8.4', window: '@7' } };
+  let now = 1000;
+  let pending;
+  const node = { request: () => pending || { snapshotAvailable: true, agents: [agent, sibling],
+    pinnedAgents: [agent, terminal, other], sidebar: {} } };
+  const service = new WorkspaceCatalog({ inventory: () => [{ id: 'peer', state: 'online' }],
+    lookup: () => node, pinnedOrders: () => ({}), wait: 5, now: () => now });
+  const read = async () => (await service.read([], withScope('peer'))).nodes[0];
+  assert.equal((await read()).agents.length, 2);
+  // The caller's unrelated Window must never remove another pinned terminal.
+  service.confirmClose('peer', { scope: 'agent', agent: agent.id, pane: pane.key, window: other.id });
+  service.invalidate('peer');
+  pending = new Promise(() => {});
+  now += 1000;
+  const stale = await read();
+  assert.equal(stale.catalogStale, true);
+  assert.deepEqual(stale.agents.map((item) => item.id), [sibling.id]);
+  assert.deepEqual(stale.pinnedAgents.map((item) => item.id), [other.id]);
+});

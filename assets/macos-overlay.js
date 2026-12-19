@@ -42,7 +42,7 @@ function run(argv) {
               task.setArguments($(['relay', 'focus-click', '--remote-id', remoteId,
                 '--tmux-socket', tmuxSocket, '--session-id', session, '--pane-id', pane]));
             } else {
-              task.setArguments($(['focus', '--session', session, '--window', windowId, '--pane', pane]));
+              task.setArguments($(['focus', '--notification', '--session', session, '--window', windowId, '--pane', pane]));
             }
             task.launch;
             $.NSApp.terminate(null);

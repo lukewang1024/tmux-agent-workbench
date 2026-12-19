@@ -33,7 +33,7 @@ jobs:
   web:
     name: Web tests and Chromium
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 18
     defaults:
       run:
         working-directory: web

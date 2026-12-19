@@ -29,6 +29,10 @@ const agent = {
 };
 const conversation = [
   'Private response',
+  String.raw`公式 \(x^2\) 与 $y_1$`,
+  String.raw`\[
+\frac{1}{2} + \underbrace{a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a}_{long}
+\]`,
   '![Chat image](' + tracker + '/chat.png)',
   '[![Linked chat image](' + tracker + '/linked.png)](https://elsewhere.example/)',
   '![Inline attachment](data:image/png;base64,' + image + ')',
@@ -57,7 +61,7 @@ const article = '<article><h1>Reader article</h1><p>' + 'Reader content and acco
   '</p><p><picture><source srcset="' + tracker + '/source.png"><img alt="Reader image" src="' + tracker +
   '/reader.png" srcset="' + tracker + '/srcset.png"></picture><iframe src="' + tracker + '/reader-frame"></iframe></p></article>';
 
-async function fixture(t) {
+async function fixture(t, locale = 'en-US') {
   const directory = await mkdtemp(join(tmpdir(), 'wb-browser-privacy-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   // Start the gateway at its own localhost origin to exercise the loopback exemption.
@@ -76,7 +80,7 @@ async function fixture(t) {
     return { agents: [agent], imagePrompts: true };
   } };
   const previousLocale = process.env.LOCALE;
-  process.env.LOCALE = 'en-US';
+  process.env.LOCALE = locale;
   let gateway;
   try {
     gateway = await startServer({ local, localName: 'Fixture', store, origin, listen: '127.0.0.1:' + port });
@@ -98,8 +102,8 @@ function bounded(promise) {
   })]);
 }
 
-async function browserFixture(browser, origin, { direct = false } = {}) {
-  const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 900 } });
+async function browserFixture(browser, origin, { direct = false, ...options } = {}) {
+  const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 900 }, ...options });
   let session = 'valid';
   let viewId;
   let logout;
@@ -262,8 +266,10 @@ test('visible Usage refreshes by clock and by hand, preserving newer readings', 
   let fetched = quota(start + 60, 66);
   let pendingRead;
   await page.route('**/api/usage*', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.has('provider')) return route.fulfill({ json: { status: 'unavailable', reason: 'not_installed' } });
     const method = route.request().method();
-    const automatic = new URL(route.request().url()).searchParams.has('automatic');
+    const automatic = url.searchParams.has('automatic');
     methods.push(automatic ? 'automatic' : method);
     if (method === 'GET' && pendingRead) {
       const { started, release } = pendingRead;
@@ -305,7 +311,7 @@ test('visible Usage refreshes by clock and by hand, preserving newer readings', 
   cached = quota(start, 40, true);
   fetched = quota(start + 120, 88, true);
   await page.clock.fastForward(60_001);
-  await page.locator('#usage-note').getByText('Last recorded usage', { exact: true }).waitFor();
+  await page.locator('#usage-note').getByText('Last recorded', { exact: false }).waitFor();
   assert.equal(await page.locator('#usage-windows meter').getAttribute('value'), '12');
   assert.deepEqual(methods.slice(-2), ['GET', 'automatic']);
 
@@ -328,6 +334,110 @@ test('visible Usage refreshes by clock and by hand, preserving newer readings', 
   assert.deepEqual(errors, []);
 });
 
+test('touch Usage shows sample time, refresh failure and recovery', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const { page, errors } = await harness.page();
+  const start = 1_800_000_000;
+  let fail = true;
+  await page.route('**/api/usage*', (route) => {
+    const result = route.request().method() === 'GET' ? quota(start, 40) :
+      fail ? { ...quota(start, 40, true), refresh_failed: true } : quota(start + 60, 70);
+    return route.fulfill({ json: result });
+  });
+  await page.clock.install({ time: new Date(start * 1000) });
+  await page.goto(origin);
+  await page.locator('#modules').tap();
+  await page.locator('#settings-trigger').tap();
+  await page.locator('#usage-note').getByText('Sampled', { exact: false }).waitFor();
+  await page.locator('#usage-refresh').tap();
+  await page.locator('#usage-note').getByText('Refresh failed. Last recorded', { exact: false }).waitFor();
+  assert.match(await page.locator('#usage-note').textContent(), /\d/);
+  fail = false;
+  await page.locator('#usage-refresh').tap();
+  await page.locator('#usage-windows meter[value="30"]').waitFor();
+  await page.locator('#usage-note').getByText('Sampled', { exact: false }).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+for (const mobile of [false, true]) test(`Usage providers display availability and recover on ${mobile ? 'touch' : 'desktop'}`, { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin, mobile ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : {});
+  const { page, errors } = await harness.page();
+  const start = 1_800_000_000;
+  let failed = true;
+  await page.route('**/api/usage*', (route) => {
+    const provider = new URL(route.request().url()).searchParams.get('provider');
+    if (!provider) return route.fulfill({ json: quota(start, 40) });
+    if (provider === 'traex' || failed) return route.fulfill({ json: { status: 'unavailable', reason: provider === 'traex' ? 'unsupported' : 'not_signed_in' } });
+    return route.fulfill({ json: { status: 'ok', updated_at: start, windows: [{ label: 'Fixture window', remaining: 35 }] } });
+  });
+  await page.clock.install({ time: new Date(start * 1000) });
+  await page.goto(origin); await page.locator('#modules').click(); await page.locator('#settings-trigger').click();
+  const agy = page.locator('[data-provider="agy"]'), trae = page.locator('[data-provider="traex"]');
+  await agy.getByText('CLI account is not signed in').waitFor();
+  await trae.getByText('This CLI version does not expose quota').waitFor();
+  assert.equal(await agy.locator('meter').count(), 0);
+  failed = false;
+  if (mobile) await page.locator('#usage-refresh').tap(); else await page.locator('#usage-refresh').click();
+  await agy.locator('meter[value="35"]').waitFor();
+  await agy.getByText('Sampled', { exact: false }).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+for (const scenario of [
+  { name: 'desktop', width: 1440, height: 900, locale: 'en-US', columns: 2, dark: false },
+  { name: 'tablet', width: 768, height: 1024, locale: 'zh-CN', columns: 2, dark: false },
+  { name: 'phone', width: 390, height: 844, locale: 'en-US', columns: 1, dark: true },
+  { name: 'narrow phone', width: 320, height: 740, locale: 'zh-CN', columns: 1, dark: true },
+]) test(`compact Usage preserves quota information on ${scenario.name}`, { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { browser, origin } = await fixture(t, scenario.locale);
+  const harness = await browserFixture(browser, origin, { locale: scenario.locale,
+    viewport: { width: scenario.width, height: scenario.height }, isMobile: scenario.width < 500,
+    hasTouch: scenario.width < 500, colorScheme: scenario.dark ? 'dark' : 'light' });
+  const { page, errors } = await harness.page();
+  const now = 1_800_000_000, reset = now + 5000;
+  const longName = 'Model-with-a-deliberately-long-name-' + 'X'.repeat(45);
+  await page.route('**/api/usage*', (route) => {
+    const provider = new URL(route.request().url()).searchParams.get('provider');
+    if (!provider) { const result = quota(now, 40); result.payload.rate_limits.primary.resets_at = reset; return route.fulfill({ json: result }); }
+    return route.fulfill({ json: { status: 'ok', updated_at: now, windows: [
+      { label: provider === 'agy' ? 'Gemini Models · Weekly Limit Remaining' : longName, remaining: 23, resets_at: reset },
+      { label: provider === 'agy' ? 'Gemini Models · Five Hour Limit Remaining' : 'Second model', remaining: 76, resets_at: provider === 'agy' ? null : reset },
+    ] } });
+  });
+  await page.clock.install({ time: new Date(now * 1000) });
+  await page.goto(origin); await page.locator('#modules').click(); await page.locator('#settings-trigger').click();
+  const grid = page.locator('[data-provider="traex"] .quota-grid');
+  await grid.locator('meter[value="23"]').waitFor();
+  const layout = await grid.evaluate((el) => {
+    const [a, b] = [...el.querySelectorAll('.quota-row')];
+    const rows = [...el.querySelectorAll('.quota-line')];
+    return { columns: getComputedStyle(el).gridTemplateColumns.split(' ').length,
+      sameRow: Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top) < 2,
+      clipped: rows.some((row) => row.scrollWidth > row.clientWidth + 1 || [...row.querySelectorAll('.quota-label')].some((label) => label.scrollWidth > label.clientWidth + 1)),
+      width: document.querySelector('.settings-content').scrollWidth - document.querySelector('.settings-content').clientWidth };
+  });
+  assert.equal(layout.columns, scenario.columns); assert.equal(layout.sameRow, scenario.columns === 2);
+  assert.equal(layout.clipped, false); assert.ok(layout.width <= 1, JSON.stringify(layout));
+  const summary = grid.locator('summary').first();
+  assert.equal(await summary.locator('.quota-label').textContent(), longName);
+  assert.ok((await summary.locator('meter').getAttribute('aria-label')).includes(longName));
+  assert.ok((await summary.locator('meter').getAttribute('aria-valuetext')).includes('23'));
+  assert.ok((await summary.locator('time').getAttribute('aria-label')).includes('20'));
+  await summary.focus(); await page.keyboard.press('Enter');
+  assert.equal(await summary.locator('..').getAttribute('open'), '');
+  await summary.locator('..').locator('.quota-detail').waitFor();
+  const shortWithoutReset = page.locator('[data-provider="agy"] .quota-row').nth(1);
+  assert.equal(await shortWithoutReset.locator('.quota-label').textContent(), scenario.locale === 'zh-CN' ? 'Gemini · 5小时' : 'Gemini · 5h');
+  await shortWithoutReset.locator('summary').click();
+  assert.ok((await shortWithoutReset.locator('.quota-detail').textContent()).includes('Gemini Models · Five Hour Limit Remaining'));
+  if (process.env.WORKBENCH_USAGE_SCREENSHOTS) {
+    await page.locator('.settings-section.usage').screenshot({ path: join(process.env.WORKBENCH_USAGE_SCREENSHOTS, scenario.name.replaceAll(' ', '-') + '.png') });
+  }
+  assert.deepEqual(errors, []); await harness.context.close();
+});
+
 test('Usage viewers and denied refreshes fall back to read-only polling', { skip: !playwright, timeout: 25_000 }, async (t) => {
   const { browser, origin } = await fixture(t);
   const start = 1_800_000_000;
@@ -338,6 +448,7 @@ test('Usage viewers and denied refreshes fall back to read-only polling', { skip
     let cached = quota(start - 700, 40, true);
     await page.route('**/api/session', (route) => route.fulfill({ json: { authenticated: true, role, nodes: ['local'] } }));
     await page.route('**/api/usage*', (route) => {
+      if (new URL(route.request().url()).searchParams.has('provider')) return route.fulfill({ json: { status: 'unavailable', reason: 'not_installed' } });
       const method = route.request().method();
       methods.push(method);
       return method === 'GET' ? route.fulfill({ json: cached })
@@ -546,9 +657,19 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
     await openChat(page, origin);
     await input.fill('Keep typing later');
     await links.getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
-    await page.locator('#chat-header-terminal').click();
+    await page.locator('#chat-menu').click();
+    await page.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true }).click();
     await panel.locator('.side-terminal').waitFor();
-    assert.equal(await panel.getByRole('tab').count(), 2);
+    await panel.getByRole('button', { name: 'Enable input' }).waitFor();
+    const compactTabs = panel.locator('#link-tab-trigger');
+    if (await compactTabs.isVisible()) {
+      await compactTabs.click();
+      const choices = panel.locator('.link-tab-options .link-tab-title');
+      await choices.nth(1).waitFor();
+      assert.equal(await choices.count(), 2);
+      await page.keyboard.press('Escape');
+      await choices.first().waitFor({ state: 'hidden' });
+    } else assert.equal(await panel.getByRole('tab').count(), 2);
     assert.equal(await chat.isVisible(), true);
     await page.keyboard.press('Meta+w');
     await panel.getByRole('heading', { name: 'File preview' }).waitFor();
@@ -585,6 +706,91 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
   } finally { await harness.context.close(); }
 });
 
+test('Agent detail actions flow to the right as panels and their controls appear or disappear', {
+  skip: !playwright, timeout: 55_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  for (const width of [1440, 1000, 320, 390]) {
+    const mobile = width < 768;
+    const harness = await browserFixture(browser, origin, {
+      viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile,
+    });
+    try {
+      const { page, errors } = await harness.page();
+      await openChat(page, origin);
+      const panel = page.locator('#link-panel');
+      const toggle = page.locator('#toggle-link-panel');
+      const terminal = page.locator('#chat-header-terminal');
+      const menu = page.locator('#chat-menu');
+      const link = page.locator('#messages').getByRole('link', { name: 'Workspace Markdown', exact: true });
+      const actionLayout = () => page.locator('.detail-bar').evaluate((header) => {
+        const gap = parseFloat(getComputedStyle(header).columnGap);
+        const right = header.getBoundingClientRect().right - parseFloat(getComputedStyle(header).paddingRight);
+        const buttons = [...header.querySelectorAll(':scope > button:not(#back)')];
+        return { gap, right, buttons: buttons.filter((button) => button.getClientRects().length)
+          .map((button) => ({ id: button.id, ...button.getBoundingClientRect().toJSON() })) };
+      });
+      const assertFlow = ({ gap, right, buttons }) => {
+        assert.ok(Math.abs(buttons.at(-1).right - right) < 1);
+        for (let i = 1; i < buttons.length; i++) assert.ok(Math.abs(buttons[i].left - buttons[i - 1].right - gap) < 1);
+      };
+      await toggle.waitFor({ state: 'hidden' });
+      assert.equal(await toggle.evaluate((button) => button.getClientRects().length), 0);
+      assert.equal(await page.getByRole('button', { name: 'Open right panel', exact: true }).count(), 0);
+      await menu.waitFor();
+      assert.equal(await terminal.isVisible(), true);
+      const emptyLayout = await actionLayout();
+      assertFlow(emptyLayout);
+      assert.equal(emptyLayout.buttons.at(-1).id, 'chat-menu');
+
+      const back = page.locator('#detail #back');
+      await back.evaluate((button) => { button.hidden = true; });
+      try {
+        assert.equal(await back.evaluate((button) => button.getClientRects().length), 0);
+        assertFlow(await actionLayout());
+      } finally { await back.evaluate((button) => { button.hidden = false; }); }
+
+      if (mobile) await link.tap();
+      else await link.press('Enter');
+      await panel.getByRole('heading', { name: 'File preview' }).waitFor();
+      if (width === 1000) {
+        await page.locator('#workspace[data-layout="preview"]').waitFor();
+        assert.equal(await page.locator('#list').isVisible(), false);
+        assertFlow(await actionLayout());
+      }
+      if (mobile) await panel.getByRole('button', { name: 'Back to conversation' }).tap();
+      else await page.keyboard.press('Escape');
+      await panel.waitFor({ state: 'hidden' });
+      const reopen = page.getByRole('button', { name: 'Open right panel', exact: true });
+      await reopen.waitFor();
+      assert.equal(await reopen.getAttribute('aria-expanded'), 'false');
+      const withPreview = await actionLayout();
+      assertFlow(withPreview);
+      assert.equal(withPreview.buttons.at(-1).id, 'toggle-link-panel');
+      assert.ok(Math.abs(emptyLayout.buttons.at(-1).right - withPreview.buttons.at(-2).right
+        - withPreview.buttons.at(-1).width - withPreview.gap) < 1);
+      if (mobile) await reopen.tap();
+      else await reopen.press('Enter');
+      await panel.getByRole('heading', { name: 'File preview' }).waitFor();
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      const openEntry = await page.evaluate(() => history.state.workbench);
+      const close = panel.getByRole('button', { name: 'Close Workspace Markdown' });
+      if (mobile) await close.tap();
+      else await close.press('Enter');
+      await panel.waitFor({ state: 'hidden' });
+      await toggle.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.activeElement.id === 'detail-name');
+      await page.waitForFunction((reference) => history.state.workbench !== reference, openEntry);
+      await page.goForward();
+      assert.equal(await panel.isVisible(), false);
+      assert.equal(await toggle.isVisible(), false);
+      assert.equal(await terminal.isVisible(), true);
+      assertFlow(await actionLayout());
+      assert.deepEqual(errors, []);
+    } finally { await harness.context.close(); }
+  }
+});
+
 test('right panel tabs support middle click and scoped tab actions', { skip: !playwright, timeout: 25_000 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const harness = await browserFixture(browser, origin);
@@ -616,6 +822,8 @@ test('right panel tabs support middle click and scoped tab actions', { skip: !pl
     assert.equal(await action('Close tabs to the right').count(), 0);
     await action('Copy link').waitFor();
     await page.locator('.sheet').getByRole('link', { name: 'Open in browser' }).waitFor();
+    const tabMenu = await page.locator('#sheet-body .sheet-row').allTextContents();
+    assert.ok(tabMenu.findIndex((label) => label.includes('Copy link')) < tabMenu.findIndex((label) => label.includes('Close tab')));
     await page.keyboard.press('Escape');
 
     await tab('Workspace Markdown').click();
@@ -796,8 +1004,15 @@ test('browser keeps drafts across refresh and outages, and clears every signed-i
 
   const sibling = await harness.page();
   await openChat(sibling.page, origin);
+  await page.locator('#messages').getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
+  await page.locator('#link-panel').getByRole('heading', { name: 'File preview' }).waitFor();
+  await page.locator('#close-link-panel').click();
+  const reopen = page.getByRole('button', { name: 'Open right panel', exact: true });
+  await reopen.waitFor();
   harness.session('offline');
   await page.locator('#connection-overlay').waitFor({ timeout: 12_000 });
+  assert.equal(await reopen.isVisible(), true);
+  assert.equal(await sibling.page.locator('#toggle-link-panel').isVisible(), false);
   assert.equal(await page.locator('#chat-input').inputValue(), 'Private draft');
   assert.ok(await page.evaluate((key) => localStorage.getItem(key), expansionKey));
   assert.equal(await page.locator('#messages').getByText('Private response').count(), 1);
@@ -805,6 +1020,9 @@ test('browser keeps drafts across refresh and outages, and clears every signed-i
 
   harness.session('valid');
   await page.locator('#connection-overlay').waitFor({ state: 'hidden' });
+  await reopen.click();
+  await page.locator('#link-panel').getByRole('heading', { name: 'File preview' }).waitFor();
+  await page.locator('#close-link-panel').click();
   const viewerButton = page.locator('#draft-images .image-preview');
   await viewerButton.press('Enter');
   await page.locator('.image-viewer[open]').waitFor();
@@ -824,6 +1042,7 @@ test('browser clears before logout reaches the server and aborts a pending retry
   const harness = await browserFixture(browser, origin);
   const { page, errors } = await harness.page();
   await openChat(page, origin);
+  harness.setPrompt((route) => route.fulfill({ status: 409, json: { error: 'Terminal input is busy', code: 'terminal_input_busy' } }));
   await seedDraft(page);
   const promptStarted = Promise.withResolvers();
   const logoutStarted = Promise.withResolvers();
@@ -981,3 +1200,39 @@ test('browser discards private content if its signed-in session changes in anoth
     await assertCleared(page);
     assert.deepEqual(errors, []);
   });
+
+
+test('chat formulas render in desktop and touch history with safe offline assets', { skip: !playwright, timeout: 30000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  for (const options of [{}, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: 'dark' }]) {
+    const client = await browserFixture(browser, origin, options);
+    await client.context.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.copiedMath = text; } } }));
+    const { page, errors } = await client.page();
+    await openChat(page, origin);
+    const content = page.locator('#messages');
+    assert.equal(await content.locator('.katex').count(), 3);
+    assert.equal(await content.locator('.chat-math-display .katex-display').count(), 1);
+    assert.equal(await content.locator('.chat-math-display').evaluate(e => e.scrollWidth > e.clientWidth), true);
+    assert.equal(await page.evaluate(() => document.fonts.check('16px KaTeX_Main')), true);
+    const paragraph = content.locator('[data-history-id="2"] .message-content > p').filter({ hasText: '公式' });
+    if (options.hasTouch) {
+      await paragraph.scrollIntoViewIfNeeded();
+      const box = await paragraph.boundingBox();
+      const cdp = await client.context.newCDPSession(page);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }] });
+      await page.locator('#overlay[data-drawer][open] > .sheet').waitFor();
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await cdp.detach();
+      await page.locator('#overlay').getByRole('button', { name: 'Select text', exact: true }).tap();
+      const source = await page.locator('.message-text-selection').innerText();
+      assert.ok(source.includes(String.raw`\(x^2\)`));
+    } else {
+      await paragraph.click({ button: 'right' });
+      await page.locator('#overlay').getByRole('button', { name: 'Copy Markdown' }).click();
+      await page.waitForFunction(() => window.copiedMath);
+      assert.ok((await page.evaluate(() => window.copiedMath)).includes(String.raw`\(x^2\)`));
+    }
+    assert.deepEqual(errors, []);
+    await client.context.close();
+  }
+});

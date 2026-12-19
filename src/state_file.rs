@@ -9,6 +9,14 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 pub(crate) fn lock(path: &Path) -> Result<File, String> {
+    lock_with(path, FileExt::lock_exclusive)
+}
+
+pub(crate) fn try_lock(path: &Path) -> Result<File, String> {
+    lock_with(path, FileExt::try_lock_exclusive)
+}
+
+fn lock_with(path: &Path, acquire: impl FnOnce(&File) -> io::Result<()>) -> Result<File, String> {
     if let Some(parent) = path.parent() {
         fs::DirBuilder::new()
             .recursive(true)
@@ -24,7 +32,7 @@ pub(crate) fn lock(path: &Path) -> Result<File, String> {
         .mode(0o600)
         .open(path)
         .map_err(|error| error.to_string())?;
-    file.lock_exclusive().map_err(|error| error.to_string())?;
+    acquire(&file).map_err(|error| error.to_string())?;
     Ok(file)
 }
 

@@ -1,6 +1,6 @@
 import { glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { modelPickerOption } from './picker.js?v=WORKBENCH_CACHE_VERSION';
-import { dispatchTierLabel, dispatchTiers } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
+import { dispatchTierOptions, dispatchTiers } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
 
 const customModel = '#custom-model';
 const speeds = ['fast', 'ultrafast'];
@@ -48,8 +48,9 @@ export function launchFields({ t, target, load, update, setPicker }) {
   choose.append(glyph('edit'));
   const reset = make('button', 'plain', t('useLastLaunchConfiguration'));
   const editor = make('div', 'workspace-form launch-profile-editor');
-  const tier = make('select');
-  const tierField = make('label', '', t('dispatchLaunchTier'));
+  const tier = make('button', 'picker-button');
+  const tierLabel = t('dispatchLaunchTier');
+  const tierField = make('label', '', tierLabel);
   tierField.hidden = true;
   tierField.append(tier);
   editor.hidden = true;
@@ -66,16 +67,26 @@ export function launchFields({ t, target, load, update, setPicker }) {
   let lastMode;
   let profile;
   let customized = false;
+  let automatic = false;
   let defaults;
+  let selections;
+  let selectedSource;
+  let useTierSelection;
 
   const findProvider = (id) => providers.find((item) => item.id === id);
   const speedLabel = (speed) => t(speed === 'ultrafast' ? 'launchUltraFast' : 'launchFast');
 
   function paint() {
     choose.hidden = !ready;
-    reset.hidden = !last || !customized || !editor.hidden;
+    reset.hidden = !(last || useTierSelection) || !customized || !editor.hidden;
     if (!profile) return;
     const provider = findProvider(profile.tool);
+    if (automatic && !customized) {
+      status.textContent = selectedSource
+        ? t('dispatchSource-' + selectedSource) + ' · ' + [provider.name, profile.model, profile.effort].filter(Boolean).join(' · ')
+        : t('dispatchLaunchAutomaticHint');
+      return;
+    }
     const mode = customized ? 'customLaunchConfiguration' : lastMode || 'defaultLaunchConfiguration';
     const permission = supportsLaunchPermission(provider, target)
       && (profile.yolo ? 'YOLO' : t('launchCliDefaultPermission'));
@@ -83,47 +94,85 @@ export function launchFields({ t, target, load, update, setPicker }) {
       : profile.no_fast && t(provider.explicitLaunchSpeed ? 'launchDefaultSpeed' : 'launchForceOff');
     const summary = [provider.name, profile.model || t('launchCliDefault'), profile.effort,
       permission, speed].filter(Boolean).join(' · ');
-    status.replaceChildren(make('b', '', t(mode)), document.createTextNode(' · ' + summary));
+    const warning = target === 'executor' && provider.executorVerifiedLaunch === false
+      ? ' · ' + t('executorVerificationUnavailable') : '';
+    status.replaceChildren(make('b', '', t(mode)), document.createTextNode(' · ' + summary + warning));
   }
 
-  function launchTierOptions(policy) {
+  function tierPreset(key) {
+    return selections ? selections[key]?.profile : defaults?.[key];
+  }
+
+  function tierAvailable(preset) {
+    const provider = findProvider(preset?.cli);
+    if (!provider) return false;
+    if (preset.cli === 'codex' && (!provider.explicitLaunchSpeed || !preset.model || !preset.effort
+        || !['standard', ...speeds].includes(preset.speed))) return false;
+    return (!preset.model || provider.models.some(({ id }) => id === preset.model))
+      && (!preset.effort || effortOptions(provider, preset.model).includes(preset.effort));
+  }
+
+  function launchTierOptions(policy, selected = 'auto') {
     defaults = policy;
     tierField.hidden = !policy;
-    tier.replaceChildren();
-    if (!policy) return;
-    const choice = (value, label, disabled = false) => {
-      const item = make('option', '', label);
-      item.value = value;
-      item.disabled = disabled;
-      return item;
-    };
-    tier.append(choice('', t('dispatchLaunchCustom')));
-    for (const key of dispatchTiers) {
-      const preset = policy[key];
-      const provider = findProvider(preset?.cli);
-      const available = preset?.cli === 'codex' && provider?.explicitLaunchSpeed
-        && effortOptions(provider, preset.model).includes(preset.effort)
-        && ['standard', ...speeds].includes(preset.speed);
-      tier.append(choice(key, dispatchTierLabel(key) + (available ? ' · ' + preset.model
-        : ' · ' + t('dispatchLaunchUnavailable')), !available));
-    }
+    const options = policy ? [
+      { value: 'auto', label: t('dispatchLaunchAutomatic') },
+      { value: '', label: t('dispatchLaunchCustom') },
+      ...dispatchTierOptions.map((option) => {
+        const preset = tierPreset(option.value);
+        const available = tierAvailable(preset);
+        const detail = available ? preset.model : selections?.[option.value]?.issue || t('dispatchLaunchUnavailable');
+        return { ...option, detail, disabled: !available };
+      }),
+    ] : [];
+    setPicker(tier, tierLabel, options, selected, applyTier, { wrap: true });
   }
 
-  tier.onchange = () => {
+  function applyTier() {
+    if (useTierSelection) {
+      const key = dispatchTiers.includes(tier.value) ? tier.value : 'terra';
+      const preset = tierPreset(key);
+      selectedSource = selections?.[key]?.source;
+      const provider = findProvider(preset?.cli);
+      profile = tierAvailable(preset) ? preserveProfile({ model: preset.model, effort: preset.effort,
+        ...(preset.speed === 'standard' ? { no_fast: true } : { speed: preset.speed }) }, provider, target) : null;
+      automatic = true;
+      customized = false;
+      if (!profile) status.textContent = selections?.[key]?.issue || t('dispatchLaunchUnavailable');
+      paint();
+      update();
+      return;
+    }
+    if (tier.value === 'auto') {
+      const preset = defaults?.terra;
+      const provider = findProvider(preset?.cli);
+      const available = provider && effortOptions(provider, preset.model).includes(preset.effort);
+      profile = available ? preserveProfile({ model: preset.model, effort: preset.effort,
+        ...(preset.speed === 'standard' ? { no_fast: true } : { speed: preset.speed }) }, provider, target) : null;
+      automatic = true;
+      customized = false;
+      if (!profile) status.textContent = t('dispatchLaunchUnavailable');
+      paint();
+      update();
+      return;
+    }
     const preset = defaults?.[tier.value];
     const provider = findProvider(preset?.cli);
     if (preset && provider) {
       profile = { ...preserveProfile({ model: preset.model, effort: preset.effort,
         yolo: profile?.tool === provider.id ? profile.yolo : undefined,
         ...(preset.speed === 'standard' ? { no_fast: true } : { speed: preset.speed }) }, provider, target),
-        show_model_status: true };
+        show_model_status: true, dispatch_tier: tier.value,
+        dispatch_reason: tier.value === 'luna' ? 'Fixed low-risk work' : tier.value === 'sol'
+          ? 'High-impact or complex cross-system work' : 'Ordinary engineering work' };
     } else {
       profile = last || preserveProfile(null, providers[0], target);
     }
+    automatic = !preset;
     customized = Boolean(preset);
     paint();
     update();
-  };
+  }
 
   function closeEditor() {
     editor.hidden = true;
@@ -132,22 +181,25 @@ export function launchFields({ t, target, load, update, setPicker }) {
     choose.setAttribute('aria-expanded', 'false');
   }
 
-  async function machine(node) {
-    if (node?.id === nodeId) return;
-    nodeId = node?.id;
+  async function machine(node, scene = '') {
+    const key = node ? node.id + '/' + scene : null;
+    if (key === nodeId) return;
+    nodeId = key;
     const expected = ++generation;
     closeEditor();
+    selections = selectedSource = useTierSelection = undefined;
     launchTierOptions(null);
     element.hidden = !node?.sidebar?.launchProfiles;
     ready = element.hidden;
     last = lastMode = profile = null;
     customized = false;
+    automatic = false;
     status.textContent = ready ? '' : t('loadingAgentLaunchOptions');
     paint();
     update();
     if (ready) return;
     try {
-      const data = await load(node, target);
+      const data = await load(node, target, scene);
       if (generation !== expected) return;
       providers = data.providers.filter((provider) => !managedTarget(target) || provider.managed);
       if (!providers.length) throw new Error(t('noAgentLauncher'));
@@ -159,7 +211,10 @@ export function launchFields({ t, target, load, update, setPicker }) {
         lastMode = saved === roleProfile ? 'lastLaunchConfiguration' : 'lastQuickLaunchConfiguration';
       }
       profile = last || preserveProfile(null, providers[0], target);
+      selections = data.selections;
+      useTierSelection = target === 'executor' && data.directionExecutorDefaults === true;
       launchTierOptions(data.dispatchPolicy);
+      if (target === 'executor' && data.dispatchPolicy) applyTier();
       ready = true;
       paint();
     } catch (error) {
@@ -170,8 +225,15 @@ export function launchFields({ t, target, load, update, setPicker }) {
   }
 
   reset.onclick = () => {
+    if (useTierSelection) {
+      launchTierOptions(defaults);
+      applyTier();
+      choose.focus({ preventScroll: true });
+      return;
+    }
     profile = last;
-    tier.value = '';
+    launchTierOptions(defaults, '');
+    automatic = target === 'executor' && Boolean(defaults);
     customized = false;
     paint();
     choose.focus({ preventScroll: true });
@@ -251,17 +313,18 @@ export function launchFields({ t, target, load, update, setPicker }) {
           settings?.no_fast ? 'off' : 'default');
       }
     };
-    setPicker(cli, t('launchCLI'), providers.map(({ id, name }) => option(id, name)), profile.tool,
+    setPicker(cli, t('launchCLI'), providers.map(({ id, name }) => option(id, name)), profile?.tool || providers[0].id,
       () => setProviderFields());
     setProviderFields(profile);
     modelText.addEventListener('input', () => updateEffort());
     submit.onclick = () => {
       if (!modelText.reportValidity()) return;
       const provider = currentProvider();
-      profile = preserveProfile({ model: selectedModel(), effort: effort.value,
+      const dispatch = profile?.dispatch_tier && { dispatch_tier: profile.dispatch_tier, dispatch_reason: profile.dispatch_reason };
+      profile = { ...preserveProfile({ model: selectedModel(), effort: effort.value,
         yolo: permission.value === 'yolo', speed: speed.value,
-        no_fast: speed.value === (provider.explicitLaunchSpeed ? 'default' : 'off') }, provider, target);
-      tier.value = '';
+        no_fast: speed.value === (provider.explicitLaunchSpeed ? 'default' : 'off') }, provider, target), ...dispatch };
+      if (!useTierSelection) launchTierOptions(defaults, '');
       customized = true;
       done();
     };
@@ -286,5 +349,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
     cli.focus();
   };
 
-  return { element, machine, get ready() { return ready && editor.hidden; }, profile: () => profile || undefined };
+  return { element, machine, get ready() { return ready && editor.hidden && (!defaults || Boolean(profile)); },
+    profile: () => automatic && !customized ? undefined : profile || undefined,
+    dispatchTier: () => useTierSelection && dispatchTiers.includes(tier.value) ? tier.value : undefined };
 }

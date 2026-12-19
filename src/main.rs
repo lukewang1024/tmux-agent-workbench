@@ -28,6 +28,63 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum RulesCommand {
+    /// Show the published rule version installed on this node.
+    Version,
+    /// Inspect delivery and explicit reading receipts.
+    Status {
+        /// Inspect all directions approved for this version.
+        #[arg(long)]
+        approved: bool,
+    },
+    /// Queue the current version for verified sessions using their native queue.
+    Sync {
+        /// Use the machine-local audience approved for this version.
+        #[arg(long)]
+        approved: bool,
+        /// Preview the eligible sessions without queueing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum enqueue attempts in this invocation.
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=8))]
+        limit: u16,
+    },
+    /// Read the current version from your own verified session.
+    Read,
+    /// Record paired-node availability from the local Workbench Web gateway.
+    Nodes {
+        /// Port of the local Workbench Web gateway.
+        #[arg(long)]
+        gateway_port: u16,
+    },
+    /// Confirm reading a delivered version in your own verified session.
+    Ack {
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        receipt: uuid::Uuid,
+    },
+    /// Reconcile node-local rules through an approved Workbench pairing.
+    Peer {
+        #[command(subcommand)]
+        command: RulesPeerCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RulesPeerCommand {
+    /// Validate and persist an approved publication supplied on standard input.
+    Apply,
+    /// Inspect locally verified rule delivery on this paired node.
+    Status,
+    /// Reconcile delivery for the authenticated gateway's current version.
+    Sync {
+        #[arg(long)]
+        version: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum DirectionCommand {
     Create {
         #[arg(long)]
@@ -44,6 +101,13 @@ enum DirectionCommand {
         session: Option<String>,
     },
     Identity,
+    /// Recommend an Executor tier for a task description.
+    Recommend {
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        message: String,
+    },
     Complete {
         #[arg(long)]
         pane: Option<String>,
@@ -59,8 +123,75 @@ enum DirectionCommand {
         #[arg(long, requires = "name")]
         message: Option<String>,
         /// Choose a configured model tier when starting an Executor.
-        #[arg(long, value_enum, requires_all = ["owner", "name"], conflicts_with = "message")]
+        #[arg(long, value_enum)]
         dispatch_tier: Option<tmux_agent_workbench::kanban::DispatchTier>,
+        /// Explain the tier selected for the assignment.
+        #[arg(long, requires = "dispatch_tier")]
+        dispatch_reason: Option<String>,
+        /// Reuse this identifier when retrying a launch.
+        #[arg(long, requires = "name")]
+        request_id: Option<uuid::Uuid>,
+        /// Explicit launch configuration, taking precedence over the recommended tier.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional Agent Team scenario for this launch.
+        #[arg(long)]
+        scene: Option<String>,
+    },
+    /// Finish a launch after its startup prompt has been resolved.
+    FinishLaunch {
+        #[arg(long)]
+        pane: String,
+    },
+    #[command(hide = true)]
+    LegacyLaunchWorker {
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        token: uuid::Uuid,
+    },
+    /// Manage the default Executor CLI for your direction.
+    ExecutorDefaults {
+        #[command(subcommand)]
+        command: tmux_agent_workbench::direction::executor_defaults::Command,
+    },
+    #[command(hide = true)]
+    WebExecutorDefaults {
+        #[arg(long)]
+        direction: uuid::Uuid,
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long)]
+        update: Option<String>,
+    },
+    #[command(hide = true)]
+    WebExecutorSelection {
+        #[arg(long)]
+        direction: uuid::Uuid,
+        #[arg(long, value_enum)]
+        role: tmux_agent_workbench::direction::executor_defaults::MemberRole,
+        #[arg(long, value_enum)]
+        tier: tmux_agent_workbench::kanban::DispatchTier,
+        #[arg(long)]
+        scene: Option<String>,
+        #[arg(long)]
+        defaults: String,
+    },
+    /// Add an Executor from a Workbench product surface.
+    AddExecutor {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        direction: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, hide = true)]
+        profile: Option<String>,
+        #[arg(long)]
+        request_id: Option<uuid::Uuid>,
+        /// Optional Agent Team scenario for this launch.
+        #[arg(long)]
+        scene: Option<String>,
     },
     /// Add a named subdirection from a Workbench product surface.
     AddSubdirection {
@@ -76,6 +207,15 @@ enum DirectionCommand {
         message: Option<String>,
         #[arg(long, hide = true)]
         profile: Option<String>,
+        #[arg(long)]
+        request_id: Option<uuid::Uuid>,
+        #[arg(long, value_enum)]
+        dispatch_tier: Option<tmux_agent_workbench::kanban::DispatchTier>,
+        #[arg(long, requires = "dispatch_tier")]
+        dispatch_reason: Option<String>,
+        /// Optional Agent Team scenario for this launch.
+        #[arg(long)]
+        scene: Option<String>,
     },
     /// Run an Executor for a direction whose Owner lives on another Workbench node.
     AddHostedSubdirection {
@@ -91,6 +231,15 @@ enum DirectionCommand {
         request_id: uuid::Uuid,
         #[arg(long, hide = true)]
         profile: Option<String>,
+        #[arg(long, value_enum)]
+        dispatch_tier: Option<tmux_agent_workbench::kanban::DispatchTier>,
+        #[arg(long, requires = "dispatch_tier")]
+        dispatch_reason: Option<String>,
+        #[arg(long, hide = true)]
+        executor_defaults: Option<String>,
+        /// Optional Agent Team scenario for this launch.
+        #[arg(long)]
+        scene: Option<String>,
     },
     Assign {
         #[arg(long)]
@@ -376,6 +525,18 @@ enum Command {
         command: WebConfirmationCommand,
     },
     #[command(hide = true)]
+    WebExecutorCloseCandidates {
+        #[arg(long)]
+        since: u64,
+    },
+    #[command(hide = true)]
+    WebExecutorAutoClose {
+        #[arg(long)]
+        recover: bool,
+    },
+    #[command(hide = true)]
+    WebRenameAgent,
+    #[command(hide = true)]
     CloseTarget {
         #[arg(long)]
         pane: String,
@@ -542,6 +703,11 @@ enum Command {
         #[command(subcommand)]
         command: HooksCommand,
     },
+    /// Publish and verify Workbench role rules for managed sessions.
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
+    },
     Hook {
         #[command(subcommand)]
         command: HookCommand,
@@ -552,6 +718,8 @@ enum Command {
     },
     #[command(hide = true)]
     Focus {
+        #[arg(long, hide = true)]
+        notification: bool,
         #[arg(long)]
         client: Option<String>,
         #[arg(long)]
@@ -622,6 +790,10 @@ enum ClientCommand {
         bind: String,
         #[arg(long)]
         session: Option<String>,
+    },
+    #[command(hide = true)]
+    NotificationEnabled {
+        config_file: PathBuf,
     },
 }
 
@@ -1191,8 +1363,12 @@ fn termux_click_action(
     let directory = paths.runtime_dir.join("notification-actions");
     fs::create_dir_all(&directory)?;
     let action = directory.join(event_id);
+    let executable = std::env::current_exe()?;
+    let config = paths.config_file();
     let script = format!(
-        "#!/system/bin/sh\n{} start --user 0 -n com.termux/.app.TermuxActivity >/dev/null 2>&1\n: > {}\n",
+        "#!/system/bin/sh\nif {} client notification-enabled {} >/dev/null 2>&1; then\n  {} start --user 0 -n com.termux/.app.TermuxActivity >/dev/null 2>&1\n  : > {}\nfi\n",
+        shell_quote(&executable.to_string_lossy()),
+        shell_quote(&config.to_string_lossy()),
         shell_quote(&am.to_string_lossy()),
         shell_quote(&click.to_string_lossy())
     );
@@ -1461,6 +1637,8 @@ fn client_attach(
         if let Some(stdin) = control.child.stdin.as_mut() {
             for (event_id, target) in &event_targets {
                 if fs::remove_file(click_path(paths, &format!("{endpoint_id}.{event_id}"))).is_ok()
+                    && Config::load(&paths.config_file())
+                        .is_ok_and(|config| config.notifications.enabled)
                 {
                     write_frame(
                         &mut *stdin,
@@ -1900,6 +2078,11 @@ fn platform_notify(
     title: &str,
     body: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Read on the output worker so an already-attached client can mute an
+    // older host without disconnecting or delaying its heartbeat.
+    if !Config::load(&paths.config_file())?.notifications.enabled {
+        return Ok(());
+    }
     validate_safe_name(event_id, "event id")?;
     let mut command = if std::env::var_os("TERMUX_VERSION").is_some() {
         let am = command_path("am").ok_or("Android activity manager is unavailable")?;
@@ -2101,6 +2284,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             ClientCommand::Serve => client_serve(&paths)?,
             ClientCommand::Status => client_status(&paths)?,
+            ClientCommand::NotificationEnabled { config_file } => {
+                if !Config::load(&config_file)?.notifications.enabled {
+                    return Err("native desktop notifications are disabled".into());
+                }
+            }
             ClientCommand::Setup { platform } => client_setup(&paths, platform.as_deref())?,
             ClientCommand::Attach {
                 ssh_host,
@@ -2229,6 +2417,50 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 HooksCommand::Remove { target } => ("remove", target),
             };
             tmux_agent_workbench::hooks::manage(action, &target)?;
+        }
+        Command::Rules { command } => {
+            use tmux_agent_workbench::direction::rules;
+            let output = match command {
+                RulesCommand::Version => rules::version(&paths)?,
+                RulesCommand::Status { approved } => {
+                    rules::synchronize(&paths, &ServerIdentity::discover()?, approved, 0, true)?
+                }
+                RulesCommand::Sync {
+                    approved,
+                    dry_run,
+                    limit,
+                } => rules::synchronize(
+                    &paths,
+                    &ServerIdentity::discover()?,
+                    approved,
+                    limit,
+                    dry_run,
+                )?,
+                RulesCommand::Read => {
+                    println!("{}", rules::read(&paths, &ServerIdentity::discover()?)?);
+                    return Ok(());
+                }
+                RulesCommand::Nodes { gateway_port } => {
+                    rules::observe_nodes(&paths, &ServerIdentity::discover()?, gateway_port)?
+                }
+                RulesCommand::Ack { version, receipt } => {
+                    rules::acknowledge(&paths, &ServerIdentity::discover()?, &version, receipt)?
+                }
+                RulesCommand::Peer { command } => match command {
+                    RulesPeerCommand::Apply => {
+                        rules::apply_publication(&paths, std::io::stdin().lock())?
+                    }
+                    RulesPeerCommand::Status => {
+                        rules::peer_status(&paths, ServerIdentity::discover().ok().as_ref())?
+                    }
+                    RulesPeerCommand::Sync { version } => rules::peer_sync(
+                        &paths,
+                        ServerIdentity::discover().ok().as_ref(),
+                        &version,
+                    )?,
+                },
+            };
+            println!("{output}");
         }
         Command::Hook {
             command: HookCommand::Ingest { agent, event },
@@ -2443,6 +2675,33 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 session.map_or_else(|| direction::calling_session(&server), Ok)
             };
             let result = match command {
+                DirectionCommand::ExecutorDefaults { command } => serde_json::to_value(
+                    direction::executor_defaults::run(&paths, &server, command)?,
+                )?,
+                DirectionCommand::WebExecutorDefaults {
+                    direction,
+                    owner,
+                    update,
+                } => {
+                    let update = update.as_deref().map(serde_json::from_str).transpose()?;
+                    serde_json::to_value(direction::executor_defaults::web(
+                        &paths, &server, direction, owner, update,
+                    )?)?
+                }
+                DirectionCommand::WebExecutorSelection {
+                    direction,
+                    role,
+                    tier,
+                    scene,
+                    defaults,
+                } => direction::executor_defaults::preview(
+                    &paths,
+                    direction,
+                    role,
+                    tier,
+                    scene.as_deref(),
+                    &serde_json::from_str(&defaults)?,
+                )?,
                 DirectionCommand::Create { name, profile } => {
                     let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
                     let pane = direction::create(&paths, &server, &name, profile.as_ref())?;
@@ -2462,6 +2721,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 DirectionCommand::Identity => {
                     serde_json::to_value(direction::identity(&paths, &server)?)?
                 }
+                DirectionCommand::Recommend { title, message } => {
+                    direction::recommend_executor(&paths, title.as_deref(), &message)?
+                }
                 DirectionCommand::Complete { pane } => {
                     let pane = direction::complete(&paths, &server, pane.as_deref())?;
                     serde_json::json!({ "pane": pane, "completed": true })
@@ -2472,7 +2734,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     name,
                     message,
                     dispatch_tier,
+                    dispatch_reason,
+                    request_id,
+                    profile,
+                    scene,
                 } => {
+                    let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
                     let pane = direction::spawn(
                         &paths,
                         &server,
@@ -2481,8 +2748,41 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         name.as_deref(),
                         message.as_deref(),
                         dispatch_tier,
+                        dispatch_reason.as_deref(),
+                        profile.as_ref(),
+                        request_id,
+                        scene.as_deref(),
                     )?;
-                    serde_json::json!({ "pane": pane, "launchState": "starting" })
+                    serde_json::json!({ "launchReceipt": direction::launch_receipt(&server, &pane), "pane": pane, "launchState": "starting" })
+                }
+                DirectionCommand::FinishLaunch { pane } => {
+                    direction::finish_launch(&paths, &server, &pane)?;
+                    serde_json::json!({ "launchReceipt": direction::launch_receipt(&server, &pane), "pane": pane, "launchState": "starting" })
+                }
+                DirectionCommand::LegacyLaunchWorker { pane, token } => {
+                    direction::legacy_launch_worker(&paths, &server, &pane, token)?;
+                    serde_json::json!({})
+                }
+                DirectionCommand::AddExecutor {
+                    session,
+                    direction: expected,
+                    name,
+                    profile,
+                    request_id,
+                    scene,
+                } => {
+                    let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
+                    let pane = direction::add_executor(
+                        &paths,
+                        &server,
+                        &session,
+                        &expected,
+                        &name,
+                        profile.as_ref(),
+                        request_id,
+                        scene.as_deref(),
+                    )?;
+                    serde_json::json!({ "launchReceipt": direction::launch_receipt(&server, &pane), "pane": pane, "launchState": "starting" })
                 }
                 DirectionCommand::AddSubdirection {
                     session,
@@ -2490,6 +2790,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     name,
                     message,
                     profile,
+                    request_id,
+                    dispatch_tier,
+                    dispatch_reason,
+                    scene,
                 } => {
                     let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
                     let pane = direction::add_subdirection(
@@ -2500,11 +2804,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         &name,
                         message.as_deref(),
                         profile.as_ref(),
+                        request_id,
+                        dispatch_tier,
+                        dispatch_reason.as_deref(),
+                        scene.as_deref(),
                     )?;
                     if let Some(profile) = profile {
                         profile.remember_direction_launch(&paths, true);
                     }
-                    serde_json::json!({ "pane": pane, "launchState": "starting" })
+                    serde_json::json!({ "launchReceipt": direction::launch_receipt(&server, &pane), "pane": pane, "launchState": "starting" })
                 }
                 DirectionCommand::AddHostedSubdirection {
                     owner_node,
@@ -2513,6 +2821,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     message,
                     request_id,
                     profile,
+                    dispatch_tier,
+                    dispatch_reason,
+                    executor_defaults,
+                    scene,
                 } => {
                     let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
                     let pane = direction::add_hosted_subdirection(
@@ -2525,12 +2837,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             message: message.as_deref(),
                             request_id,
                             profile: profile.as_ref(),
+                            scene: scene.as_deref(),
+                            dispatch_tier,
+                            dispatch_reason: dispatch_reason.as_deref(),
+                            executor_defaults: executor_defaults
+                                .as_deref()
+                                .map(serde_json::from_str)
+                                .transpose()?,
                         },
                     )?;
                     if let Some(profile) = profile {
                         profile.remember_direction_launch(&paths, true);
                     }
-                    serde_json::json!({ "pane": pane, "launchState": "starting" })
+                    serde_json::json!({ "launchReceipt": direction::launch_receipt(&server, &pane), "pane": pane, "launchState": "starting" })
                 }
                 DirectionCommand::Assign {
                     pane,
@@ -2664,6 +2983,36 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             println!("{value}");
+        }
+        Command::WebExecutorCloseCandidates { since } => {
+            let candidates = tmux_agent_workbench::kanban::auto_close::candidates(&paths, since)?;
+            println!("{}", serde_json::to_string(&candidates)?);
+        }
+        Command::WebExecutorAutoClose { recover } => {
+            let server = ServerIdentity::discover()?;
+            if recover {
+                tmux_agent_workbench::direction::auto_close::recover(&paths, &server)?;
+            } else {
+                let input: tmux_agent_workbench::direction::auto_close::Request =
+                    serde_json::from_reader(std::io::stdin().lock())?;
+                let result =
+                    tmux_agent_workbench::direction::auto_close::run(&paths, &server, input)?;
+                println!("{result}");
+            }
+        }
+        Command::WebRenameAgent => {
+            use std::io::Read;
+            let mut input = Vec::new();
+            std::io::stdin().take(16_385).read_to_end(&mut input)?;
+            if input.len() > 16_384 {
+                return Err("Agent rename request is too large".into());
+            }
+            let request = serde_json::from_slice(&input)?;
+            let server = ServerIdentity::discover()?;
+            println!(
+                "{}",
+                tmux_agent_workbench::task_title::rename_direction_agent(&paths, &server, request)?
+            );
         }
         Command::CloseTarget {
             pane,
@@ -2950,18 +3299,26 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tmux_socket,
                 session_id,
                 pane_id,
-            } => tmux_agent_workbench::relay::focus_click(
-                &paths,
-                &remote_id,
-                &tmux_socket,
-                &session_id,
-                &pane_id,
-            )?,
+            } => {
+                if Config::load(&paths.config_file())?.notifications.enabled {
+                    tmux_agent_workbench::relay::focus_click(
+                        &paths,
+                        &remote_id,
+                        &tmux_socket,
+                        &session_id,
+                        &pane_id,
+                    )?;
+                }
+            }
             RelayCommand::FocusTarget {
                 tmux_socket,
                 session_id,
                 pane_id,
-            } => tmux_agent_workbench::relay::focus_target(&tmux_socket, &session_id, &pane_id)?,
+            } => {
+                if Config::load(&paths.config_file())?.notifications.enabled {
+                    tmux_agent_workbench::relay::focus_target(&tmux_socket, &session_id, &pane_id)?;
+                }
+            }
             RelayCommand::Probe { endpoint } => tmux_agent_workbench::relay::probe(&endpoint)?,
         },
         Command::Agent {
@@ -3028,20 +3385,25 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         Command::Focus {
+            notification,
             client,
             session,
             window,
             pane,
             source_pane,
             responsive,
-        } => focus_target(
-            &session,
-            window.as_deref(),
-            pane.as_deref(),
-            source_pane.as_deref(),
-            responsive,
-            client.as_deref(),
-        )?,
+        } => {
+            if !notification || Config::load(&paths.config_file())?.notifications.enabled {
+                focus_target(
+                    &session,
+                    window.as_deref(),
+                    pane.as_deref(),
+                    source_pane.as_deref(),
+                    responsive,
+                    client.as_deref(),
+                )?;
+            }
+        }
         Command::SidebarControl {
             action,
             target,
@@ -3558,7 +3920,11 @@ fn ensure_server_runtime(
         let runtime_revision = response
             .result
             .as_ref()
-            .and_then(|value| value.get("runtime_revision"))
+            .and_then(|value| {
+                value
+                    .get("implementation_runtime_revision")
+                    .or_else(|| value.get("runtime_revision"))
+            })
             .and_then(|value| value.as_u64());
         // Attaching a client or opening an Agent switcher must not replace a
         // compatible daemon (and its live sidebars) during a rolling upgrade.
@@ -3582,13 +3948,11 @@ fn ensure_server_runtime(
             && runtime_revision == Some(u64::from(tmux_agent_workbench::DAEMON_RUNTIME_REVISION))
             && daemon_pid.is_some_and(running_executable_matches)
         {
-            let pid = daemon_pid
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "unknown".into());
+            let pid = daemon_pid.expect("verified daemon PID");
+            tmux_agent_workbench::layout::handoff_sidebars(paths, server, pid)?;
             if announce {
                 println!("daemon already running (pid {pid})");
             }
-            tmux_agent_workbench::layout::handoff_sidebars(paths, server)?;
             return Ok(());
         }
         let _ = exchange(
@@ -3601,12 +3965,12 @@ fn ensure_server_runtime(
             },
             Duration::from_millis(500),
         );
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while socket.exists() && Instant::now() < deadline {
             tmux_agent_workbench::compat::sleep(Duration::from_millis(25));
         }
         if socket.exists() {
-            return Err("old daemon did not exit during upgrade handoff".into());
+            return Err("old daemon did not exit within 30 seconds during upgrade handoff; inspect its PID before retrying".into());
         }
     }
 
@@ -3624,23 +3988,31 @@ fn ensure_server_runtime(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
-    command.spawn()?;
+    let daemon_pid = command.spawn()?.id();
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Ok(value) = call(
             &socket,
             &Request::new("daemon.status", serde_json::Value::Null),
             Duration::from_millis(250),
         ) {
-            if announce {
-                println!("daemon running (pid {})", value["pid"]);
+            if value["pid"].as_u64() == Some(u64::from(daemon_pid))
+                && value
+                    .get("implementation_runtime_revision")
+                    .or_else(|| value.get("runtime_revision"))
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(tmux_agent_workbench::DAEMON_RUNTIME_REVISION))
+            {
+                tmux_agent_workbench::layout::handoff_sidebars(paths, server, daemon_pid)?;
+                if announce {
+                    println!("daemon running (pid {daemon_pid})");
+                }
+                return Ok(());
             }
-            tmux_agent_workbench::layout::handoff_sidebars(paths, server)?;
-            return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err("daemon did not become ready within 3 seconds".into());
+            return Err("daemon did not become ready within 15 seconds".into());
         }
         tmux_agent_workbench::compat::sleep(Duration::from_millis(25));
     }

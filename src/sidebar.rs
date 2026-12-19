@@ -727,9 +727,10 @@ fn worker_display(agent: &AgentSnapshot, member: &TeamMember) -> WorkerDisplay {
         .as_deref()
         .map(str::trim)
         .filter(|s| meaningful_topic(s));
-    let title = member
-        .assignment
+    let title = agent
+        .direction_manual_title
         .clone()
+        .or_else(|| member.assignment.clone())
         .or_else(|| thread.and_then(task_title))
         .or_else(|| member.brief.as_deref().and_then(task_title))
         .unwrap_or_else(|| member.name.clone());
@@ -4639,7 +4640,10 @@ fn direction_title_line(
     let disclosure = team.workers > 0 && width >= 5;
     let mut line = icon_title_line_with_palette(
         glyph(agent.display_state),
-        &agent.target.session_name,
+        agent
+            .direction_manual_title
+            .as_deref()
+            .unwrap_or(&agent.target.session_name),
         width - 2 * u16::from(disclosure),
         Style::default().fg(state_color_with_palette(agent.display_state, palette)),
         Style::default()
@@ -4831,6 +4835,9 @@ pub(crate) fn agent_kind_name(kind: crate::model::AgentKind) -> &'static str {
 }
 
 pub(crate) fn agent_topic(agent: &AgentSnapshot) -> &str {
+    if let Some(name) = agent.direction_manual_title.as_deref() {
+        return name;
+    }
     if let Some(name) = agent
         .thread_name
         .as_deref()
@@ -5423,7 +5430,13 @@ fn show_pinned_menu(
         {
             continue;
         }
-        let title = if card.window.fixed_rank.is_some() {
+        let title = if let Some(manual) = card
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.direction_manual_title.as_deref())
+        {
+            manual
+        } else if card.window.fixed_rank.is_some() {
             &card.window.session_name
         } else if card.window.assistant {
             crate::ui_language::text("Personal assistant", "个人助理")

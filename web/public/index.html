@@ -17,12 +17,15 @@
   <link rel="manifest" id="app-manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon-192.png?v=WORKBENCH_CACHE_VERSION">
   <link rel="stylesheet" href="/reset.css?v=WORKBENCH_CACHE_VERSION">
+  <link rel="stylesheet" href="/vendor/katex.css?v=WORKBENCH_CACHE_VERSION">
   <link rel="stylesheet" href="/style.css?v=WORKBENCH_CACHE_VERSION">
   <style id="palette-overrides"></style>
   <link rel="stylesheet" href="/vendor/xterm.css?v=WORKBENCH_CACHE_VERSION">
   <script src="/vendor/passkeys.js?v=WORKBENCH_CACHE_VERSION" defer></script>
   <script src="/vendor/xterm.js?v=WORKBENCH_CACHE_VERSION" defer></script>
   <script src="/vendor/fit.js?v=WORKBENCH_CACHE_VERSION" defer></script>
+  <script src="/vendor/terminal-unicode.js?v=WORKBENCH_CACHE_VERSION" defer></script>
+  <script src="/vendor/katex.js?v=WORKBENCH_CACHE_VERSION" defer></script>
   <script src="/vendor/markdown-it.js?v=WORKBENCH_CACHE_VERSION" defer></script>
   <script src="/vendor/readability.js?v=WORKBENCH_CACHE_VERSION" defer></script>
   <script src="/vendor/highlight.js?v=WORKBENCH_CACHE_VERSION" defer></script>
@@ -40,6 +43,7 @@
     <symbol id="icon-machines" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01m4-10h6m-6 10h6"/></symbol>
     <symbol id="icon-sessions" viewBox="0 0 24 24"><path d="M3 8V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8Z"/><path d="M7 11h10m-10 4h6"/></symbol>
     <symbol id="icon-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="m7.5 9 3 3-3 3m6 0h3"/></symbol>
+    <symbol id="icon-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h6"/></symbol>
     <symbol id="icon-back" viewBox="0 0 24 24"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></symbol>
     <symbol id="icon-next" viewBox="0 0 24 24"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></symbol>
     <symbol id="icon-down" viewBox="0 0 24 24"><path d="m5.5 9.5 6.5 6.5 6.5-6.5"/></symbol>
@@ -61,10 +65,13 @@
     <symbol id="icon-priority-sort" viewBox="0 0 24 24"><path d="m12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9L12 3Z"/></symbol>
     <symbol id="icon-preview-panel" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M14 5v14"/></symbol>
     <symbol id="icon-external" viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-9 9m8 0v4H6V6h4"/></symbol>
+    <symbol id="icon-terminal-chain-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+    <symbol id="icon-link" viewBox="0 0 24 24"><path d="M10 13.5l4-4m-6 6-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m2 9a3.5 3.5 0 0 0 5 0l4-4a3.5 3.5 0 0 0-5-5l-1 1"/></symbol>
     <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="icon-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
     <symbol id="icon-fit-diagram" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/><rect x="8" y="9" width="8" height="6" rx="1"/></symbol>
     <symbol id="icon-expand-diagram" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6-6 6m-4 10H4v-6m0 6 6-6"/></symbol>
+    <symbol id="icon-collapse-diagram" viewBox="0 0 24 24"><path d="m20 4-6 6m0-5v5h5M4 20l6-6m0 5v-5H5"/></symbol>
     <symbol id="icon-send" viewBox="0 0 24 24"><path d="M5 19 19 5m-9 0h9v9"/></symbol>
     <symbol id="icon-attach" viewBox="0 0 24 24"><path d="m9 14.5 6.5-6.5a2 2 0 0 1 2.8 2.8l-8 8a3.75 3.75 0 0 1-5.3-5.3l8-8"/></symbol>
     <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></symbol>
@@ -150,13 +157,14 @@
                 <button id="detail-direction" class="direction-switch" type="button" aria-haspopup="dialog" aria-controls="overlay" hidden>
                   <span></span><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
                 </button>
+                <button id="detail-session-pane" class="direction-switch" type="button" aria-haspopup="dialog" aria-controls="picker-dialog" hidden></button>
               </div>
             </div>
             <button class="row-action chat-activity-trigger" id="chat-activity" type="button" aria-label="{{chatActivity}}" data-tooltip="{{chatActivity}}"
                     aria-haspopup="dialog" aria-controls="overlay" aria-expanded="false" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-queue"></use></svg><span aria-hidden="true"></span>
             </button>
-            <button class="row-action" id="chat-header-terminal" type="button" aria-label="{{openTerminal}}" data-tooltip="{{openTerminal}}" hidden>
+            <button class="row-action" id="chat-header-terminal" type="button" aria-label="{{sideShellOpen}}" data-tooltip="{{sideShellOpen}}" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-terminal"></use></svg>
             </button>
             <button class="row-action" id="chat-menu" type="button" aria-label="{{moreActions}}" data-tooltip="{{moreActions}}" aria-haspopup="dialog" aria-expanded="false" hidden>
@@ -176,7 +184,7 @@
             <button class="row-action preview-toggle" id="toggle-link-panel" type="button" aria-controls="link-panel" aria-expanded="false" aria-label="{{openRightPanel}}" data-tooltip="{{openRightPanel}}" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-preview-panel"></use></svg>
             </button>
-            <button class="secondary" id="new-shell" type="button" hidden><svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>{{newTerminal}}</button>
+            <div id="detail-terminal-actions" hidden></div>
           </header>
           <div class="panel" id="chat" aria-label="{{conversation}}" hidden>
             <div class="scroll-edges">
@@ -197,17 +205,6 @@
             <div class="composer-wrap">
               <div class="composer-inner">
                 <div id="chat-question" hidden></div>
-                <div id="chat-delivery-error" class="chat-delivery-error" hidden>
-                  <span id="chat-error" class="message-error" role="status"></span>
-                  <button id="chat-draft-terminal" type="button" class="chat-error-action" hidden>{{openTerminal}}</button>
-                </div>
-                <div id="chat-status-error" class="notice chat-blocked chat-status-error" hidden>
-                  <span id="chat-status-error-message" role="status" class="message-error"></span>
-                  <div class="chat-blocked-actions">
-                    <button id="chat-status-terminal" type="button" class="secondary">{{openTerminal}}</button>
-                    <button id="chat-status-retry" type="button" class="secondary">{{retrySend}}</button>
-                  </div>
-                </div>
                 <div id="chat-blocked" class="notice chat-blocked" hidden>
                   <span id="chat-blocked-message" role="status">{{agentBlocked}}</span>
                   <div class="chat-blocked-actions">
@@ -218,7 +215,7 @@
                 <div class="command-result scrollable" id="command-result" hidden>
                   <pre class="scrollable" id="command-result-text" role="status"></pre>
                   <div class="command-result-actions">
-                    <button class="plain" id="command-open-pane" type="button">{{openTerminal}}</button>
+                    <button class="plain" id="command-open-pane" type="button">{{agentTerminal}}</button>
                     <button class="plain" id="command-dismiss" type="button">{{close}}</button>
                   </div>
                 </div>
@@ -275,20 +272,29 @@
             </div>
           </div>
           <div class="panel terminal-panel" id="term" aria-label="{{terminal}}" hidden>
+            <div class="terminal-actions" role="group" aria-label="{{terminal}}">
+              <button class="row-action terminal-copy" type="button" data-terminal-copy aria-label="{{terminalCopy}}" data-tooltip="{{terminalCopy}}" hidden>
+                <svg class="glyph" aria-hidden="true"><use href="#icon-copy"></use></svg>
+              </button>
+              <button class="row-action terminal-fit" type="button" data-terminal-fit aria-label="{{terminalFit}}" data-tooltip="{{terminalFit}}" hidden>
+                <svg class="glyph" aria-hidden="true"><use href="#icon-fit-diagram"></use></svg>
+              </button>
+              <button class="row-action terminal-fullscreen" type="button" data-terminal-fullscreen aria-label="{{terminalFullscreen}}" aria-pressed="false" data-tooltip="{{terminalFullscreen}}">
+                <svg class="glyph" aria-hidden="true"><use href="#icon-expand-diagram"></use></svg>
+              </button>
+              <button class="terminal-input-toggle" id="control" type="button" data-terminal-control disabled aria-pressed="false">
+                <span class="state-dot" aria-hidden="true"></span><span id="term-state" data-terminal-state aria-live="polite">{{connecting}}</span>
+              </button>
+            </div>
             <div class="terminal">
-              <div class="terminal-bar">
-                <button class="picker-button" id="terminal-pane" type="button" aria-label="{{sessionPanes}}"></button><span id="term-state" class="terminal-state" data-terminal-state>{{connecting}}</span>
-              </div>
-              <div class="terminal-screen" id="term-screen" data-terminal-screen aria-label="{{paneOutput}}"></div>
+              <div class="terminal-screen scrollable" id="term-screen" data-terminal-screen aria-label="{{paneOutput}}"></div>
             </div>
             <div class="keys" role="group" aria-label="{{terminalShortcuts}}" hidden></div>
-            <div class="terminal-input-row">
+            <div class="terminal-input-row" hidden>
               <form class="term-entry" id="term-form" data-terminal-form hidden>
                 <input id="term-input" autocomplete="off" enterkeyhint="send" aria-label="{{terminalText}}" placeholder="{{terminalCommand}}">
                 <button class="primary" type="submit">{{send}}</button>
               </form>
-              <button type="button" class="secondary terminal-input-toggle" id="control" data-terminal-control
-                      aria-pressed="false" disabled>{{enableInput}}</button>
             </div>
           </div>
           <div class="detail-empty" id="detail-empty" hidden></div>
@@ -325,6 +331,7 @@
                 </section>
               </dialog>
             </div>
+            <div id="link-tab-actions" hidden></div>
             <a class="row-action" id="open-link-browser" target="_blank" rel="noopener noreferrer" aria-label="{{openInBrowser}}" data-tooltip="{{openInBrowser}}" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-external"></use></svg>
             </a>
@@ -393,10 +400,12 @@
               <input id="brand-name" maxlength="60" autocomplete="off" required>
             </label>
             <div class="brand-profiles" id="brand-profiles" role="group" aria-label="{{brandIconColor}}"></div>
-            <label class="preference-row brand-custom-color"><span>{{brandCustomColor}}</span>
-              <input id="brand-color" type="color" aria-label="{{brandCustomColor}}">
-            </label>
-            <button class="secondary brand-save" id="brand-save" type="button">{{brandSave}}</button>
+            <div class="preference-row settings-action-row">
+              <label class="preference-row brand-custom-color"><span>{{brandCustomColor}}</span>
+                <input id="brand-color" type="color" aria-label="{{brandCustomColor}}">
+              </label>
+              <button class="secondary" id="brand-save" type="button">{{brandSave}}</button>
+            </div>
             <p class="quota-note" id="brand-status" role="status"></p>
             <p class="quota-note">{{brandInstalledUpdate}}</p>
           </section>
@@ -439,8 +448,11 @@
               <h3 id="usage-heading">{{usage}} <span class="usage-provider">Codex</span></h3>
               <button class="plain" type="button" id="usage-refresh">{{refresh}}</button>
             </div>
-            <div id="usage-windows"></div>
+            <p class="quota-note">{{usageLocalAccount}}</p>
+            <p class="quota-legend">{{usageLegend}}</p>
+            <div id="usage-windows" class="quota-grid"></div>
             <p class="quota-note" id="usage-note"></p>
+            <div id="usage-providers"></div>
           </section>
         </div>
       </section>
@@ -554,12 +566,18 @@
     </dialog>
     <div class="notification-toast" id="toast" hidden>
       <span class="notification-icon" id="notification-icon" aria-hidden="true"></span>
-      <span class="notification-title" id="notification-title" role="status"></span>
-      <button type="button" class="plain notification-action" id="notification-action" hidden></button>
+      <div class="notification-copy">
+        <span class="notification-context" id="notification-context" hidden></span>
+        <span class="notification-title" id="notification-title"></span>
+      </div>
+      <button type="button" class="plain notification-action" id="notification-action" aria-describedby="notification-context" hidden></button>
+      <button type="button" class="plain notification-action" id="notification-secondary" aria-describedby="notification-context" hidden></button>
+      <button type="button" class="plain notification-action" id="notification-issues" aria-controls="notification-center" aria-haspopup="dialog" hidden></button>
       <button type="button" class="row-action" id="notification-dismiss" aria-label="{{dismissNotification}}" data-tooltip="{{dismissNotification}}">
         <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
       </button>
     </div>
+    <div class="sr-only" id="notification-announcement" role="status" aria-atomic="true"></div>
   </main>
   <section class="connection-overlay" id="connection-overlay" hidden>
     <div class="connection-notice" role="alert">

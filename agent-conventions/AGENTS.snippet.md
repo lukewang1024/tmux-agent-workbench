@@ -156,9 +156,16 @@ bounded changes and quick checks directly in the conversation. Keep discussion
 and status questions there too. For work that needs separate execution or
 acceptance, look for a matching card first and use the original for follow-ups.
 Inbox creates and assigns cards to direction Owners for requests it receives
-directly. An Owner who receives card-worthy work in their direction reuses its
-card or runs `kanban create`. The direction Owner defines the outcome and
-assigns an Executor before execution begins. Use `kanban dispatch-policy`
+directly. An Owner who receives card-worthy work in their direction starts with
+`kanban intake --title 'Topic' --description 'Goal and acceptance' --request-id UUID`.
+Review matching titles, descriptions, and task history before opening a card.
+Continue a clear match with
+`kanban intake --task ID --revision REV --description 'New work only' --request-id UUID`.
+The same request first checks the original Executor and can reopen its session.
+Use `kanban search 'keywords'` when the original wording differs. Keep the request
+ID across retries. When intake finds no suitable card, use its new card or
+select `--separate` after reviewing candidates. The direction Owner defines the
+outcome and assigns an Executor before execution begins. Use `kanban dispatch-policy`
 to read the profile defaults, then preview and confirm with `kanban route`.
 Choose Luna for fixed read-only procedures, Terra for bounded engineering
 that requires judgment, and Sol for open-ended or high-impact decisions.

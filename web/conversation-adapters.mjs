@@ -90,7 +90,7 @@ function imageDraft(screen, prompt) {
   return [...value.matchAll(/\[Image #(\d+)\]/gu)].length;
 }
 
-function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls,
+function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls, slash,
   ownedImageDraft, inputBlock, runningComposer, send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
   operations = {}, features = {} } = {}) {
   return Object.freeze({
@@ -107,6 +107,7 @@ function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, im
     ...(imagePrompt && { imageCount: (screen) => imageDraft(screen, imagePrompt) }),
     ...(ownedImageDraft && { ownedImageDraft }),
     ...(inputBlock && { inputBlock }),
+    ...(slash && { slash }),
     ...(runningComposer && { runningComposer }),
     send,
     settings: (node, entry, args) => node.readTerminalSettings(entry, args),
@@ -156,6 +157,56 @@ function traeModelMenu(screen) {
     return match ? [{ model: match[2], label: match[3].toLowerCase(), selected: Boolean(match[1]) }] : [];
   });
   return { models: numberedOptions(rows), variants };
+}
+
+function traeModelArguments(screen) {
+  const rows = screenRows(screen);
+  return terminalCommandDraft(screen, '/model') && rows.slice(screen.cursor + 1, screen.cursor + 5).some((line) =>
+    /^\s*❯\s+\/model \[model\] \[options\]\s{2,}set model[, …]/u.test(line));
+}
+
+function traeModelDraft(screen, command) {
+  const rows = screenRows(screen);
+  const box = frame({ rows, cursor: screen.cursor }, ...traeBorders)
+    || frame({ rows, cursor: screen.cursor }, traeTop, border);
+  if (!traeFooter(box) || screen.cursorVisible === false || screen.cursor !== box.after - 1
+    || !box.lines.slice(1).every((line) => line.startsWith('  '))) return false;
+  const last = rows[screen.cursor].trimEnd();
+  return screen.x === last.length && box.lines.map((line) => line.slice(2).trimEnd()).join(' ') === command;
+}
+
+function traeModelErrors(screen) {
+  const rows = screenRows(screen);
+  const box = frame({ rows, cursor: screen.cursor }, ...traeBorders)
+    || frame({ rows, cursor: screen.cursor }, traeTop, border);
+  if (!traeFooter(box)) return [];
+  return rows.slice(0, box.before).map((line) => line.trim()).filter((line) =>
+    /^■ (?:Model .+ is unavailable\.|Reasoning level .+ is unavailable for |Context window .+ is unavailable for )/u.test(line));
+}
+
+function traeSessionModelMenu(screen) {
+  const rows = traeMenu(screen, 'Select Model')?.filter((line) => line.trim());
+  if (rows?.[0]?.trim().replace(/\s+/g, ' ') !== 'Session Review Plan') return;
+  return rows.slice(2).flatMap((line) => {
+    const match = /^(❯ |  )(\S.*?)\s{2,}\S/u.exec(line);
+    return match ? [{ selected: match[1] === '❯ ', label: match[2] }] : [];
+  });
+}
+
+function traeSelectedContextWindow(screen, matches) {
+  const rows = screenRows(screen);
+  const footer = rows.findLastIndex((line) => line.trim());
+  if (!/^\s*↑\/↓ move.+←\/→ adjust.+esc go back\s*$/u.test(rows[footer] || '')) return;
+  const start = rows.slice(0, footer).findLastIndex((line) =>
+    line.trim().endsWith(' (current)') && matches(line.trim().slice(0, -10)));
+  if (start < 0) return;
+  const context = rows.findIndex((line, index) => index > start && index < footer
+    && /^\s*(?:❯ )?Context Window\s+\d+[KMG]\b/u.test(line));
+  if (context < 0) return;
+  const values = rows[context].match(/\b\d+[KMG]\b/g);
+  const selected = /\x1b\[(?:0;)?1m(\d+[KMG])\b/u.exec(screen.text.split('\n')[context])?.[1];
+  if (values[0] === selected) return 'standard';
+  if (values[1] && values[1] === selected) return 'max';
 }
 
 const traePermissionOptions = Object.freeze([
@@ -238,10 +289,53 @@ const traeControls = Object.freeze({
     return { ...visible, model, effort, permission: visible?.permission || permission };
   },
   matchesModel: (option, model) => [option.id, option.label].some((name) => name?.toLowerCase() === model.toLowerCase()),
-  async changeModel(menu, { id, label, effortLabelKey }, effort) {
-    const picker = await menu.open('/model', traeModelMenu);
-    if (picker.variants.length) throw new Failure(409, 'The Agent is already choosing a model mode.');
+  async changeModel(menu, { id, label, effortLabelKey, efforts }, effort) {
     const matches = (name) => [id, label].some((value) => value.toLowerCase() === name.toLowerCase());
+    const modelMode = effortLabelKey === 'modelMode';
+    const argument = id + (modelMode ? ' --context-window=' : ' --reasoning=') + effort;
+    const applied = (screen) => {
+      const status = traeStatus(screen);
+      return status.model && matches(status.model)
+        && (effortLabelKey === 'modelMode' ? status.variant : status.effort) === effort;
+    };
+    // The newer native command applies to this session. Confirming its picker
+    // with Enter can also change the user's default.
+    const picker = await menu.open('/model', traeModelMenu, {
+      supported: traeModelArguments,
+      argument,
+      matchDraft: traeModelDraft,
+    });
+    if (picker.direct) {
+      const errors = traeModelErrors(picker.before);
+      const timeout = new Failure(504, 'TraeX did not confirm the new model and setting in time.', 'trae_settings_unconfirmed');
+      await menu.wait((screen) => {
+        if (traeModelDraft(screen, '/model ' + argument)) return false;
+        const current = traeModelErrors(screen);
+        const reason = current.findLast((line) => current.filter((entry) => entry === line).length
+          > errors.filter((entry) => entry === line).length);
+        if (reason) {
+          if (reason.startsWith('■ Model ')) {
+            throw new Failure(409, 'This model is unavailable in the running TraeX session.', 'trae_model_unavailable');
+          }
+          throw new Failure(409, 'This setting is unavailable for the selected model in TraeX.', 'trae_model_effort_unavailable');
+        }
+        const status = traeStatus(screen);
+        return status.model && matches(status.model) && (modelMode || status.effort === effort);
+      }, timeout);
+      if (modelMode && efforts.length > 1) {
+        // Recent TraeX footers omit the context preset. Read it from the
+        // current session's picker and back out without applying defaults.
+        const context = (screen) => traeSelectedContextWindow(screen, matches);
+        await menu.open('/model', traeSessionModelMenu);
+        await menu.choose(traeSessionModelMenu, ({ label }) =>
+          label.endsWith(' (current)') && matches(label.slice(0, -10)));
+        const observed = await menu.follow(context, timeout);
+        await menu.back(traeSessionModelMenu);
+        if (observed !== effort) throw timeout;
+      }
+      return;
+    }
+    if (picker.variants.length) throw new Failure(409, 'The Agent is already choosing a model mode.');
     await menu.type(id);
     await menu.choose((screen) => traeModelMenu(screen)?.models, ({ label }) => matches(label));
     const modes = (screen) => {
@@ -271,11 +365,7 @@ const traeControls = Object.freeze({
     } else {
       await menu.choose(legacy, (option) => matches(option.model) && option.label === effort);
     }
-    return menu.wait((screen) => {
-      const status = traeStatus(screen);
-      return status.model && matches(status.model)
-        && (effortLabelKey === 'modelMode' ? status.variant : status.effort) === effort;
-    });
+    return menu.wait(applied);
   },
 });
 
@@ -394,7 +484,8 @@ const claudeControls = Object.freeze({
   },
 });
 const traeAdapter = terminal(trae, { history: 'trae', ownedImageDraft: traeImageDraft,
-  inputBlock: (screen) => traeSignIn.test(screenRows(screen).join('\n')) ? 'trae_sign_in' : null,
+  slash: (screen, command) => command === '/model' && traeModelArguments(screen) || terminalSlash(screen, command),
+  inputBlock: (screen) => traeSignIn.test(screenRows({ text: screen.joinedText ?? screen.text }).join('\n')) ? 'trae_sign_in' : null,
   imageCount: (screen) => {
     const draft = traeImageDraft(screen);
     return draft && !draft.literal ? draft.labels.length : null;

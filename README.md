@@ -306,8 +306,8 @@ agent_sort = "grouped" # grouped or prioritized
 # strategy = "semantic"
 
 [notifications]
-enabled = true
-sound = true
+enabled = true # native desktop alerts and their click actions
+sound = true # Workbench/OpenPeon sound on the rendering host
 style = "overlay" # overlay or system; Linux uses notify-send
 volume = 1.0
 no_repeat = true
@@ -322,6 +322,28 @@ mute_request = false
 bind = "127.0.0.1"
 port = 19999
 ```
+
+For a Web-only workflow, set both `enabled = false` and `sound = false` in
+`[notifications]`. Run `tmux-agent-workbench config check` and
+`tmux-agent-workbench reload` on each tmux server where you want the daemon to
+apply it. Restore the previous values and reload to turn native alerts back
+on. Both settings default to `true` when omitted.
+
+`enabled = false` stops the daemon from showing or forwarding desktop alerts
+through the SSH client or legacy notification relay. The receiving client or
+relay also reads its own machine's config at delivery time, including on a live
+connection from an older host. Use `sound = false` on each host that plays
+Workbench sounds, including a relay receiver when alerts remain enabled.
+The current SSH client, macOS overlay, Linux desktop action, and relay handlers
+check the setting when clicked. Toasts already posted by the Windows companion
+or older builds may still have their original actions. If both ends of a
+connection predate the checks, update the sender or receiver to apply the
+preference there.
+
+Workbench Web completion notifications and push subscriptions have their own
+settings. Agent hooks, attention, Kanban tasks, confirmations, and message
+delivery remain available with native alerts off. Standalone notification
+tools such as Peon Ping use their own configuration.
 
 Sidebars share one core-maintained inventory, including team information,
 session branches, visibility and appearance. Routine inventory queries are
@@ -867,6 +889,50 @@ command checks the revision it was given. A Workbench administrator can use
 **Adjust status** in Web task details. The new state and reason are recorded
 in the card's history and its Owner and Executor assignments are retained.
 
+#### Continue work from an earlier task
+
+Owners start a new request with
+`kanban intake --title 'Topic' --description 'Goal and acceptance' --request-id UUID`.
+Intake checks titles, descriptions, and historical notes on visible current
+and completed cards before creating a task. It ranks candidates by shared
+terms and shows the matching fields, keywords, and an excerpt. A unique
+exact title match includes the original Executor's availability. Matching
+uses terms in the title and goal. Check alternate keywords when the same
+work used different wording. Inspect the candidate
+with `kanban show ID` and choose a clear match with
+`kanban intake --task ID --revision REV --request-id UUID --description 'New scope and acceptance'`.
+If none of the candidates fit, explicitly open a separate card with
+`--separate`. Use `kanban search 'service or task title'` to check other terms,
+or `kanban continue ID --revision REV --preview` for an exact card.
+`starting` means Workbench opened a recovery pane and is waiting for the
+original session to verify. Workbench can finish that request in the background
+for two minutes. If the terminal still needs attention, inspect it and retry
+with the original request ID and revision. Codex and TraeX reopen by exact session ID.
+An AGY Workbench terminal uses its original ACP conversation and appends to
+the existing Workbench history. The task becomes active again only after
+Workbench verifies the Executor and records the new instruction. A
+`delivery-pending` response means the instruction is recorded and the
+transport has yet to acknowledge it. Keep the original request ID and verify
+an uncertain delivery before submitting any additional instruction.
+
+When a named Codex conversation has no lifecycle binding yet, Workbench can
+verify the resumed thread from its terminal title. Use Codex's `/title` picker
+to include **Thread ID** as the last item after the app name and status.
+
+When the original is busy, ambiguous, or its node is offline, inspect that
+session before continuing. A recovery that exits leaves its pane available
+for diagnosis. After fixing credentials or CLI support, close that failed
+recovery pane and rerun the same request. If the preview explicitly returns
+`unavailable`, launch a new Executor using the normal dispatch flow, verify
+that it is idle, and add `--fallback-pane %PANE --fallback-thread UUID`.
+Workbench records the replacement and the reason on the same card.
+
+If `deliveryPending` persists, inspect the Executor's terminal and queue
+before sending additional instructions. The Workbench message uses a single
+delivery ID. An acknowledged retry returns the existing receipt. If a send
+was attempted and its outcome is unknown, Workbench keeps the result pending
+and suppresses automatic resubmission.
+
 #### Executor dispatch tiers
 
 Choose the tier for the card's next stage. Inbox can suggest a tier during
@@ -880,11 +946,53 @@ routing the task.
 | Sol | `gpt-6.2-sol` / high / Standard | Open-ended or cross-system decisions, architecture, and high-impact production, permission, security, or persistent-data changes. |
 
 On the card, **Route task** checks the target Executor and lets the Owner
-override the profile with a reason. For a new Executor, the launch form and
-`direction spawn --owner --name NAME --dispatch-tier terra` can start a
-session on the selected tier. Wait until the Executor is idle before routing
+override the profile with a reason. For a new Executor, select a tier in the
+launch form or run `direction spawn --owner --name NAME --dispatch-tier terra --dispatch-reason REASON --request-id UUID`.
+The launch receipt records the recommendation and selection. Codex also verifies
+its live configuration before the first instruction; if startup needs input,
+resolve it in the retained Executor and run `direction finish-launch --pane PANE`.
+Claude uses a startup reader when available to hold known expired logins for
+`finish-launch`; unknown settings remain unverified. If the reader is unavailable,
+Claude retains its existing launch path. TraeX 0.221.0 and AGY 1.5.29 use a
+verified empty session and live readback before the first instruction when the
+matching Workbench reader is available. A known disagreement retains the launch;
+fields the CLI does not expose remain unknown. Unknown versions and older or
+missing readers retain the existing launch path and mark its first turn unverified.
+If a supported CLI's current screen cannot be recognized safely, inspect its
+retained terminal and use `finish-launch` after resolving the startup issue.
+Other supported CLIs retain their existing
+launch path and Workbench attempts to read their status after launch; their
+first-turn configuration is unverified.
+Unknown or unavailable fields are not inferred from the selected arguments.
+Reuse the request ID when retrying the same launch. Wait until the Executor is idle before routing
 the task. In a direction Owner pane, preview and confirm with the same card
 revision and target thread.
+
+When a launch includes a task but no tier, Workbench uses an isolated, tool-free
+Luna medium Standard call to recommend one. This adds a model call and startup
+latency. If grading is unavailable or the task lacks enough detail, choose a tier
+explicitly and retry. Launches without a task use Terra until work is assigned.
+
+For an older Web gateway that cannot provide a request ID, launch requests are
+accepted into a retained starting pane while preparation runs in the background.
+Identical requests for the same direction, node, name, task, role, and settings
+reuse the launch while it is starting and for 30 seconds after delivery is
+recorded complete. After that window, an identical request creates another
+Executor. The old protocol cannot distinguish a retry from an intentional new
+launch: an intentional repeat during the window reuses the earlier Executor,
+while a later retry can create another. Inspect the original pane if the
+response was lost. A request with an
+uncertain delivery remains protected and requires inspection. If preparation
+failed before Agent startup, fix its cause and retry the same request to reuse
+the retained pane. For an uncertain startup, inspect its private
+`legacy-launch.json` and `pending-launch.json`; after confirming nothing was
+sent, use a new request ID or a different name. A starting pane is not proof
+that its task has run. If it needs login or startup input, resolve it and run
+`direction finish-launch --pane PANE`.
+On older Web clients, open **Sessions** and select `Recovery PANE` for the
+retained Executor's instructions. The recovery window does not send a task.
+If the window cannot be created or its identity is uncertain, inspect the
+original pane and launch record before retrying.
 
 ```sh
 tmux-agent-workbench kanban route ID --revision REV --pane %123 \
@@ -938,6 +1046,20 @@ measure token consumption separately.
 Graded routing requires a capable Core and Connector on paired machines.
 This version verifies Codex Executors. Legacy clients can continue using
 `kanban delegate` and `kanban create --executor` for initial assignments.
+
+#### Related tasks
+
+Open a task card in Workbench Web to see its related tasks and jump to either
+card. A Web Owner can search by title or task number, then add or remove a
+relation from either card. Completed tasks can still be linked. If a related
+card is deleted, its link becomes an unavailable entry that you can remove.
+
+From the CLI, run `kanban relate ID TARGET` or add `--remove` to unlink an
+existing pair. Both cards must be visible to your CLI role, and you must be
+allowed to edit relations on the source card. Use `kanban show ID` to read
+the relations. On a shared board, the gateway stores them even when a task's
+assigned machine is offline. Updating the gateway enables Web editing.
+Update a connector's CLI to edit relations from that machine.
 
 #### Shared Tasks across paired machines
 
@@ -1544,3 +1666,9 @@ to the lead. Send `/close` in the corresponding topic to disconnect while
 preserving the local agent. No global daemon stop is offered in the menu.
 Botmux scans the default tmux server; custom sockets are rejected explicitly.
 Pane identity and agent ancestry are checked before preparing the command.
+
+A direction Owner can run `tmux-agent-workbench direction executor-defaults show`
+to inspect the configuration, `executor-defaults set --revision REV --defaults JSON`
+to update it, and `executor-defaults clear --revision REV` to inherit Agent
+Team's global settings. Pass `--scene NAME` to `direction spawn` or `kanban route`
+to select a scene. A one-time `--profile` or route override takes precedence.

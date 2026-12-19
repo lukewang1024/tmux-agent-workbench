@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import { Auth } from '../auth.mjs';
@@ -220,6 +221,7 @@ test('gateway and connector bind paired identity, discover targets and deliver o
         case 'directions': return { directions: [{ direction: 'remote-id', name: 'Peer', node: 'spoofed' }] };
         case 'executors': return { executors: [{ direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', pane: '%3' }] };
         case 'owner': return { direction: input.direction, name: 'Peer', node: 'spoofed' };
+        case 'dispatch-owner': return { thread: 'owner-thread', executorDefaults: { revision: 0, defaults: null } };
         case 'executor': return { direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', node: 'spoofed' };
         case 'queue':
           if (queueFailures-- > 0) throw new Failure(409, 'Target is temporarily unavailable.');
@@ -232,7 +234,7 @@ test('gateway and connector bind paired identity, discover targets and deliver o
     local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin: 'http://localhost',
   });
   config.gateway = 'http://127.0.0.1:' + server.address.port;
-  const actor = { role: 'owner', title: 'Fixture owner', direction: 'remote-id', node: 'spoofed' };
+  const actor = { role: 'owner', title: 'Fixture owner', thread: 'owner-thread', direction: 'remote-id', node: 'spoofed' };
   const run = (socket, command, fields = {}) => socketRequest(socket, JSON.stringify({ mode: 'run', actor, command, ...fields }) + '\n');
   const post = (input, extraHeaders = {}) => fetch(config.gateway + '/node/tasks', {
     method: 'POST',
@@ -287,7 +289,7 @@ test('gateway and connector bind paired identity, discover targets and deliver o
     assert.deepEqual(calls.at(-1).owner, { direction: 'remote-id', name: 'Peer', node: 'other' });
     assert.equal(calls.at(-1).executor, undefined);
     assert.deepEqual(await run(connectorPath, { ...own, executor: '%3' }), { result: { accepted: true } });
-    assert.deepEqual(remoteCalls.at(-1), { mode: 'executor', pane: '%3', direction: 'remote-id' });
+    assert.deepEqual(remoteCalls.findLast(({ mode }) => mode === 'executor'), { mode: 'executor', pane: '%3', direction: 'remote-id' });
     assert.deepEqual(calls.at(-1).executor, { direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', node: 'other' });
 
     const sameNode = await run(connectorPath, { command: 'delegate', pane: '%3', direction: 'ignored' });
@@ -329,9 +331,30 @@ test('hosted subdirections validate the exact Owner and are included in its clos
   const launches = [];
   const boot = (name) => ({ socket: join(path, name + '.sock'), marker: join(path, name + '.json') });
   let capable = false;
+  let ownerSettings = { revision: 0, defaults: null };
+  let sceneCatalog = true;
+  const families = { gemini: { published: [], catalogs: [] } };
+  const resolutions = [];
   const local = {
-    cleanup() {}, close() {}, kanbanBridgeInfo: () => boot('gateway'), kanbanCall: () => ({ deliveries: [] }),
-    request(method) {
+    cleanup() {}, close() {}, kanbanBridgeInfo: () => boot('gateway'), kanbanCall: (args) => args.mode === 'dispatch-owner'
+      ? { thread: randomUUID(), executorDefaults: ownerSettings }
+      : { deliveries: [] },
+    request(method, args) {
+      if (method === 'kanban-call') return this.kanbanCall(args);
+      if (method === 'launch-options') {
+        assert.equal(args.target, 'executor-defaults');
+        return sceneCatalog ? { directionExecutorDefaults: true, agentTeamDispatch: { version: 1,
+          scenes: [{ id: 'prescribed', label: '预设', label_en: 'Catalog preset' }],
+          modelDial: { stale: true, scenes: { prescribed: [{ cli: 'antigravity', measured_pairs: 1 }] },
+            families,
+            unavailable_scenes: { prescribed: { code: 'desktop_evidence_insufficient' } } },
+        } } : {};
+      }
+      if (method === 'executor-selection') {
+        resolutions.push(args);
+        if (args.scene === 'prescribed') throw new Failure(409, 'The selected scene has no current benchmark recommendation');
+        return { profile: { cli: 'codex', model: 'resolved', effort: 'high', speed: 'fast' }, source: 'global' };
+      }
       assert.equal(method, 'catalog');
       return { snapshotAvailable: true, agents: [owner] };
     },
@@ -341,7 +364,7 @@ test('hosted subdirections validate the exact Owner and are included in its clos
     request(method, args) {
       if (method === 'catalog') return { hostedSubdirectionCreation: capable, snapshotAvailable: true,
         agents: launches.length ? [executor] : [] };
-      if (method === 'launch-options') return { providers: [{ id: 'codex', managed: true }] };
+      if (method === 'launch-options') return { executorLaunchProfile: true, directionExecutorDefaults: true, providers: [{ id: 'codex', managed: true }] };
       assert.equal(method, 'add-subdirection');
       launches.push(args);
       return { pane: hostedPane, paneId: hostedPane.pane };
@@ -370,10 +393,48 @@ test('hosted subdirections validate the exact Owner and are included in its clos
     assert.equal((await post('/api/subdirections', payload, peerOnly)).status, 403);
     assert.equal((await post('/api/subdirections', { ...payload, owner: { ...payload.owner, pane: '5.6.7.8' } })).status, 409);
     assert.deepEqual(launches, []);
+    const settingsPath = '/api/direction-executor-defaults?node=local&direction=' + direction;
+    assert.equal((await fetch(origin + settingsPath, { headers: { cookie: peerOnly } })).status, 403);
+    assert.equal((await post('/api/direction-executor-defaults', { node: 'local', direction,
+      revision: 0, defaults: null }, peerOnly)).status, 403);
+    assert.deepEqual(await (await fetch(origin + settingsPath, { headers: { cookie: user } })).json(),
+      { revision: 0, defaults: null });
+    const overviewPath = settingsPath + '&role=executor&tier=sol';
+    const get = (route, principal = user) => fetch(origin + route, { headers: { cookie: principal } });
+    assert.equal((await get(overviewPath, peerOnly)).status, 403);
+    assert.equal((await get(settingsPath + '&role=executor')).status, 400);
+    assert.equal((await get(overviewPath.replace('node=local', 'node=peer'))).status, 409);
+    ownerSettings = { revision: 5, defaults: { roles: { subdirection: { scenes: {
+      'saved-review': { default: { cli: 'traex', model: 'saved' } },
+    } } } } };
+    const overview = await (await get(overviewPath)).json();
+    assert.equal(overview.sceneCatalogAvailable, true);
+    assert.deepEqual(overview.modelDialFamilies, families);
+    assert.equal(overview.modelDialStale, true);
+    assert.equal(overview.revision, 5);
+    assert.deepEqual(overview.scenes.map(({ id }) => id), ['', 'prescribed', 'saved-review']);
+    assert.deepEqual(overview.scenes[0].effective.profile, {
+      cli: 'codex', model: 'resolved', effort: 'high', speed: 'fast',
+    });
+    assert.equal(overview.scenes[1].label_en, 'Catalog preset');
+    assert.deepEqual(overview.scenes[1].modelDial, [{ cli: 'antigravity', measured_pairs: 1 }]);
+    assert.equal(overview.scenes[1].modelDialStale, true);
+    assert.equal(overview.scenes[1].modelDialIssue, 'desktop_evidence_insufficient');
+    assert.match(overview.scenes[1].issue, /no current benchmark/);
+    assert.equal(overview.scenes[2].saved, true);
+    assert.deepEqual(resolutions, [undefined, 'prescribed', 'saved-review'].map((scene) => ({
+      direction, role: 'executor', tier: 'sol', scene, settings: ownerSettings,
+    })));
+    sceneCatalog = false;
+    const legacy = await (await get(overviewPath)).json();
+    assert.deepEqual(legacy, { ...ownerSettings, sceneCatalogAvailable: false,
+      scenes: [{ id: '' }, { id: 'saved-review', saved: true }] });
+    ownerSettings = { revision: 0, defaults: null };
     const created = await post('/api/subdirections', payload);
-    assert.equal(created.status, 201);
-    assert.deepEqual((await created.json()).pane, hostedPane);
-    assert.deepEqual(launches, [{ direction, name: 'Hosted', requestId: payload.requestId, hostOwner: 'local' }]);
+    const response = await created.json();
+    assert.equal(created.status, 201, JSON.stringify(response));
+    assert.deepEqual(response.pane, hostedPane);
+    assert.deepEqual(launches, [{ direction, name: 'Hosted', requestId: payload.requestId, hostOwner: 'local', executorDefaults: { revision: 0, defaults: null } }]);
     const preview = await post('/api/close', { node: 'local', scope: 'agent', agent: owner.id,
       pane: ownerPane.key, previewDirection: true });
     assert.equal(preview.status, 200);
@@ -384,67 +445,63 @@ test('hosted subdirections validate the exact Owner and are included in its clos
   }
 });
 
-test('automatic close archives only verified completed Executors until they are dismissed', { timeout: 15_000 }, async (t) => {
+test('protected close requires acceptance, preserves browser input, and retains archived history', { timeout: 15_000 }, async (t) => {
   const path = await scratch(t);
   const store = new Store(join(path, 'web'));
-  const roster = () => readJson(join(store.directory, 'direction-roster.json'), []);
+  const since = Date.now() - 120_000;
+  await writeFile(join(store.directory, 'executor-auto-close.json'),
+    JSON.stringify({ version: 1, since, legacy: {}, views: {}, cases: {} }), { mode: 0o600 });
   const webOrigin = 'https://workbench.example';
   store.writeKeys([{ id: 'owner' }]);
   const cookie = new Auth(store, new URL(webOrigin)).issueSession('owner').split(';')[0];
+  const direction = randomUUID();
   const member = (index, title, options = {}) => ({
     id: 'agent-' + String(index).padStart(24, '0'), thread: randomUUID(), title, kind: 'codex',
-    direction: 'direction', state: 'done', canClose: true,
+    direction, state: 'done', canClose: true, instanceStartedAt: since + 1000,
     pane: { key: '1.2.' + index + '.4', pane: '%' + index }, ...options,
   });
   const owner = member(1, 'Owner', { expert: true });
-  const other = member(2, 'Other Owner', { expert: true, direction: 'other' });
-  const first = member(3, 'First Executor');
-  const second = member(4, 'Second Executor', { state: 'idle',
-    pane: { key: '1.2.4.4', pane: '%4', directionSubowner: true, directionComplete: true } });
-  const manual = member(5, 'Manual close');
-  const otherExecutor = member(6, 'Other Executor', { direction: 'other' });
-  const parent = member(7, 'Parent', { pane: { key: '1.2.7.4', pane: '%7', directionSubowner: true } });
-  const child = member(8, 'Running child', { state: 'working',
-    pane: { key: '1.2.8.4', pane: '%8', directionParent: parent.pane.pane } });
-  const idle = member(9, 'Idle Executor', { state: 'idle' });
-  const agents = new Map([owner, other, first, second, manual, otherExecutor, parent, child, idle]
-    .map((agent) => [agent.id, agent]));
-  const cards = [{ id: 150, state: 'review', executor: { thread: first.thread } }];
-  const closed = [];
-  const endedAt = 2000;
-  let kanbanAvailable = true;
-  let changeOnBoardRead;
-  let pendingBoard;
+  const executor = member(2, 'Original Executor');
+  const legacy = member(3, 'Older Executor', { instanceStartedAt: since - 1000 });
+  const otherCli = member(4, 'Other CLI', { kind: 'claude' });
+  const legacyBrowser = member(5, 'Legacy browser draft');
+  const agents = new Map([owner, executor, legacy, otherCli, legacyBrowser].map((agent) => [agent.id, agent]));
+  const accept = (agent, task) => ({
+    task, revision: 3, acceptedAt: Date.now(), owner: { direction }, executor: { thread: agent.thread, direction },
+  });
+  const candidates = [accept(legacy, 2), accept(otherCli, 3), accept(legacyBrowser, 4)];
+  const stopped = [];
+  let active = false;
+  let paused;
   const local = {
-    cleanup() {}, close() {}, directionAssignments: async () => [],
+    cleanup() {}, close() {}, recoverExecutorClose() {},
+    executorCloseCandidates: async () => candidates,
+    directionAssignments: async () => candidates.map((card) => ({
+      ownerNode: 'local', ownerDirection: direction, executorNode: 'local', executorThread: card.executor.thread, active,
+    })),
     kanbanBridgeInfo: () => ({ socket: join(path, 'gateway.sock'), marker: join(path, 'gateway.json') }),
     kanbanCall: () => ({ deliveries: [] }),
-    request(method, { agent, pane, thread, archivedKind } = {}) {
+    async autoCloseExecutor({ agent, key, task, thread }) {
+      assert.equal(agent, executor.id);
+      assert.equal(key, executor.pane.key);
+      assert.equal(task, 1);
+      assert.equal(thread, executor.thread);
+      const records = readJson(join(store.directory, 'direction-roster.json'), []);
+      assert.ok(records.find(({ id }) => id === agent && thread === executor.thread));
+      stopped.push(agent);
+      agents.delete(agent);
+      return { exited: true };
+    },
+    async request(method, args = {}) {
       switch (method) {
         case 'catalog': return { snapshotAvailable: true, agents: [...agents.values()] };
-        case 'kanban':
-          if (!kanbanAvailable) throw new Error('Task board unavailable');
-          if (changeOnBoardRead) agents.set(first.id, changeOnBoardRead);
-          if (pendingBoard) {
-            pendingBoard.started.resolve();
-            return pendingBoard.reply.promise;
-          }
-          return { tasks: cards };
-        case 'close-target': {
-          const record = agents.get(agent);
-          assert.equal(pane, record.pane.key);
-          closed.push(agent);
-          if (agent === first.id) {
-            const saved = roster().find(({ id }) => id === agent);
-            assert.equal(saved?.thread, first.thread);
-            assert.equal(saved.terminatedAt, undefined);
-            agents.delete(agent);
-          } else agents.set(agent, { ...record, exited: true, terminatedAt: endedAt });
-          return {};
-        }
         case 'history':
-          assert.equal(archivedKind, 'codex');
-          assert.equal(thread, first.thread);
+          assert.equal(args.archivedKind, 'codex');
+          assert.equal(args.thread, executor.thread);
+          if (paused) {
+            paused.started.resolve();
+            await paused.reply.promise;
+          }
           return { messages: [{ role: 'assistant', id: 1, text: 'Recorded result' }] };
         case 'open': return { watch: 1, seq: 0, initial: '' };
         case 'read': return { seq: 0 };
@@ -453,104 +510,78 @@ test('automatic close archives only verified completed Executors until they are 
       }
     },
   };
-  const server = await startServer({ local, localName: 'Fixture', store, sharedTasks: true,
+  const server = await startServer({ local, localName: 'Fixture', store, sharedTasks: true, executorAutoClose: false,
     listen: '127.0.0.1:0', origin: webOrigin });
   t.after(() => server.close());
   const origin = 'http://127.0.0.1:' + server.address.port;
-  const get = (route) => fetch(origin + route, { headers: { cookie } });
+  const get = (route, guarded = true) => fetch(origin + route, { headers: { cookie,
+    ...(guarded && { 'x-workbench-executor-views': '1' }) } });
   const post = (route, body) => fetch(origin + route, {
     method: 'POST', headers: { origin: webOrigin, cookie, 'content-type': 'application/json' },
     body: JSON.stringify({ node: 'local', ...body }),
   });
-  const workspace = async () => {
-    const reply = await get('/api/workspace');
-    const result = await reply.json();
-    assert.equal(reply.status, 200, result.error);
-    return result.nodes;
+  const close = ({ id: agent, pane }) => post('/api/close', { scope: 'agent', agent, pane: pane.key, inactiveOnly: true });
+  const reason = async (agent, pattern) => {
+    const reply = await close(agent);
+    assert.equal(reply.status, 409, agent.title);
+    assert.match((await reply.json()).error, pattern);
   };
-  const close = ({ id: agent, pane }, options = { inactiveOnly: true }) =>
-    post('/api/close', { scope: 'agent', agent, pane: pane.key, ...options });
-  const history = ({ thread, terminatedAt }) => get('/api/history?' + new URLSearchParams({
-    agent: thread, thread, terminatedAt: String(terminatedAt),
-  }));
-  for (const agent of [owner, child, idle, first, { ...first, pane: second.pane }]) {
-    assert.equal((await close(agent)).status, 409, agent.title);
-  }
-  kanbanAvailable = false;
-  assert.equal((await close(second)).status, 503);
-  kanbanAvailable = true;
-  cards[0].state = 'done';
-  for (const changed of [
-    { ...first, state: 'working' },
-    { ...first, pane: { ...first.pane, directionParent: parent.pane.pane } },
-  ]) {
-    changeOnBoardRead = changed;
-    assert.equal((await close(first)).status, 409);
-    agents.set(first.id, first);
-  }
-  changeOnBoardRead = undefined;
+  await reason(owner, /acceptance/);
+  await reason(executor, /acceptance/);
+  await reason(legacy, /predates/);
+  await reason(otherCli, /live queue and input draft/);
+  agents.delete(executor.id);
+  await get('/api/workspace', false);
+  agents.set(executor.id, executor);
+  await reason(legacyBrowser, /browser that cannot verify/);
+  candidates.push(accept(executor, 1));
+  active = true;
+  await reason(executor, /unfinished work/);
+  active = false;
+  const view = { agent: executor.id, pane: executor.pane.key, view: randomUUID() };
+  assert.equal((await post('/api/executor-view', { ...view, hold: true })).status, 200);
+  await reason(executor, /browser is viewing.*draft/);
+  assert.deepEqual(stopped, []);
+  assert.equal((await post('/api/executor-view', { ...view, hold: false })).status, 200);
 
-  const socket = new WebSocket(origin.replace('http:', 'ws:') + '/api/terminal?pane=' + first.pane.key,
+  const socket = new WebSocket(origin.replace('http:', 'ws:') + '/api/terminal?pane=' + executor.pane.key,
     { origin: webOrigin, headers: { cookie } });
   try {
     await once(socket, 'message');
-    const input = async (type) => {
-      const reply = once(socket, 'message');
-      socket.send(JSON.stringify({ type }));
-      return JSON.parse((await reply)[0]);
-    };
-    assert.deepEqual(await input('take'), { writable: true });
-    assert.equal((await close(first)).status, 409);
-    assert.deepEqual(await input('release'), { writable: false });
-
-    pendingBoard = { started: Promise.withResolvers(), reply: Promise.withResolvers() };
-    const automatic = close(first);
-    await pendingBoard.started.promise;
-    assert.match((await input('take')).error, /already closing/);
-    assert.deepEqual(closed, []);
-    assert.deepEqual(roster(), []);
-    pendingBoard.reply.resolve({ tasks: cards });
-    pendingBoard = undefined;
-    assert.equal((await automatic).status, 200);
+    await reason(executor, /terminal is being viewed/);
   } finally {
-    pendingBoard?.reply.resolve({ tasks: cards });
+    const closed = once(socket, 'close');
     socket.terminate();
+    await closed;
   }
+  await eventually(async () => {
+    const reply = await get('/api/workspace');
+    const { nodes } = await reply.json();
+    return nodes[0]?.agents.some(({ id, executorViewGuard }) => id === executor.id && executorViewGuard);
+  });
+  paused = { started: Promise.withResolvers(), reply: Promise.withResolvers() };
+  const automatic = close(executor);
+  try {
+    await paused.started.promise;
+    const late = await post('/api/executor-view', { ...view, hold: true });
+    assert.equal(late.status, 409);
+    assert.deepEqual(stopped, []);
+  } finally { paused.reply.resolve(); }
+  const result = await automatic;
+  assert.equal(result.status, 200, JSON.stringify(await result.json()));
+  assert.deepEqual(stopped, [executor.id]);
+  assert.equal((await close(executor)).status, 409);
+  paused = null;
 
-  const firstObservation = await workspace();
-  assert.ok(!firstObservation[0].terminatedAgents.some(({ id }) => id === first.id));
-  await delay(2100);
-  const verified = await workspace();
-  assert.ok(verified[0].terminatedAgents.some(({ id }) => id === first.id));
-  assert.equal((await close(parent)).status, 409, parent.title);
-
-  assert.equal((await close(second)).status, 200);
-  assert.equal((await close(otherExecutor)).status, 200);
-  const review = await (await close(manual, { previewAgent: true })).json();
-  assert.equal((await close(manual, { agentConfirmation: review.token })).status, 200);
-  assert.equal((await close(first)).status, 409);
-  assert.deepEqual(closed, [first.id, second.id, otherExecutor.id, manual.id]);
-  const nodes = await workspace();
-  assert.deepEqual(nodes[0].endedDirectionCounts, { [owner.id]: 2, [other.id]: 1 });
-  const tree = directionForest(nodes, [], () => false);
-  const ownerChildren = tree.find(({ agent }) => agent.id === owner.id).children;
-  assert.deepEqual(ownerChildren.filter(({ agent }) => agent.terminatedAt).map(({ agent }) => agent.id).sort(),
-    [first.id, second.id]);
-  assert.equal(ownerChildren.find(({ agent }) => agent.id === parent.id).children[0].agent.id, child.id);
-  const archivedFirst = ownerChildren.find(({ agent }) => agent.id === first.id).agent;
-  const archiveReply = await history(archivedFirst);
-  const archive = await archiveReply.json();
-  assert.equal(archiveReply.status, 200, archive.error);
+  const { nodes } = await (await get('/api/workspace')).json();
+  assert.equal(nodes[0].endedDirectionCounts[owner.id], 1);
+  const archived = directionForest(nodes, [], () => false)[0].children.find(({ agent }) => agent.id === executor.id).agent;
+  const archive = await (await get('/api/history?' + new URLSearchParams({
+    agent: archived.thread, thread: archived.thread, terminatedAt: String(archived.terminatedAt),
+  }))).json();
   assert.equal(archive.messages[0].text, 'Recorded result');
-
-  assert.equal((await post('/api/direction-roster/dismiss', { agent: first.thread, terminatedAt: archivedFirst.terminatedAt })).status, 200);
-  assert.equal((await workspace())[0].endedDirectionCounts[owner.id], 1);
-  const dismissAll = () => post('/api/direction-roster/dismiss-ended', { agent: owner.id }).then((reply) => reply.json());
-  assert.deepEqual(await dismissAll(), { dismissed: 1, skipped: 0 });
-  assert.deepEqual(await dismissAll(), { dismissed: 0, skipped: 0 });
-  const [after] = await workspace();
-  assert.deepEqual(after.endedDirectionCounts, { [other.id]: 1 });
-  assert.ok(after.agents.some(({ id, exited }) => id === child.id && !exited));
+  assert.equal((await post('/api/direction-roster/dismiss', { agent: archived.thread, terminatedAt: archived.terminatedAt })).status, 200);
+  assert.equal((await get('/healthz')).status, 200);
 });
 
 test('bulk dismissal rechecks Owner scope and exits without modifying tasks or retrying completed removals', async (t) => {
@@ -875,6 +906,7 @@ test('graded routing checks the task ACL and obtains settings from the target co
       assert.equal(method, 'kanban-call');
       requirePeerTaskCall(input, node);
       calls.push([node, input]);
+      if (input.mode === 'dispatch-owner') return { thread, executorDefaults: { revision: 0, defaults: null } };
       if (old) throw new Failure(400, 'Unsupported peer task operation.');
       return observation;
     },
@@ -896,7 +928,7 @@ test('graded routing checks the task ACL and obtains settings from the target co
   assert.deepEqual(result.dispatch, observation);
   assert.equal(result.actor.node, 'source');
   assert.deepEqual(calls.splice(0).map(([node, call]) => [node, call.mode]), [
-    ['local', 'dispatch-authorize'], ['next', 'dispatch-target'], ['local', 'run'],
+    ['local', 'dispatch-authorize'], ['source', 'dispatch-owner'], ['next', 'dispatch-target'], ['local', 'run'],
   ]);
   recorded = true;
   const retry = await gateway.run(input, 'source');
@@ -907,4 +939,346 @@ test('graded routing checks the task ACL and obtains settings from the target co
   const beforeResume = pumps;
   await gateway.run({ ...input, command: { ...command, action: 'resume' } }, 'source');
   assert.equal(pumps, beforeResume);
+});
+
+test('historical follow-ups resolve the original node before considering any replacement', async (t) => {
+  const directory = await scratch(t);
+  const direction = randomUUID();
+  const original = { thread: randomUUID(), node: 'executor-node', direction };
+  const replacement = { thread: randomUUID(), direction, title: 'Fresh executor' };
+  const command = { command: 'continue', id: 42, revision: 3, note: 'New work',
+    requestId: randomUUID(), fallbackPane: '%31', fallbackThread: replacement.thread };
+  const actor = { role: 'owner', title: 'Owner', direction, thread: randomUUID() };
+  let recorded = false;
+  let authorized = true;
+  let online = true;
+  let observation = { status: 'starting', pane: '%28' };
+  const operations = [];
+  const local = {
+    async kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries: [] };
+      operations.push({ node: 'local', ...input });
+      if (input.mode === 'continue-authorize') {
+        if (!authorized) throw new Failure(403, 'Owner required');
+        return { recorded, executor: original, owner: { direction }, executorDirection: direction };
+      }
+      if (input.mode === 'continue-fallback') return replacement;
+      return input.continuation ?? {};
+    },
+  };
+  const shared = new SharedTasks(local, (node) => ({
+    async request(method, input) {
+      assert.equal(method, 'kanban-call');
+      requirePeerTaskCall(input, node);
+      operations.push({ node, ...input });
+      if (!online) throw new Failure(503, 'Original executor node is offline.');
+      if (input.mode === 'confirmations') return { items: [] };
+      assert.deepEqual(input, { mode: 'continue-target', executor: original, direction, launch: true, hostOwner: 'local' });
+      return observation;
+    },
+  }), () => online ? ['executor-node'] : [], directory);
+  t.after(() => shared.stop());
+  const request = { mode: 'run', actor, command };
+  authorized = false;
+  await assert.rejects(shared.run(request), /Owner required/);
+  assert.equal(operations.length, 1);
+  authorized = true;
+  online = false;
+  await assert.rejects(shared.run(request), /offline/);
+  assert.equal(operations.at(-1).mode, 'confirmations');
+  online = true;
+  assert.deepEqual(await shared.run(request), { original: observation, replacement: undefined });
+  assert.ok(!operations.some(({ mode }) => mode === 'continue-fallback'));
+  observation = { status: 'unavailable', reason: 'Missing session' };
+  assert.deepEqual(await shared.run(request), { original: observation, replacement });
+  assert.equal(operations.at(-2).mode, 'continue-fallback');
+  recorded = true;
+  operations.length = 0;
+  await shared.run(request);
+  assert.deepEqual(operations.map(({ mode }) => mode), ['continue-authorize', 'run']);
+});
+
+test('the gateway settles a pending recovery only on its recorded pane and without launching another', async (t) => {
+  const directory = await scratch(t);
+  const direction = randomUUID();
+  const actor = { role: 'owner', title: 'Owner', direction, thread: randomUUID() };
+  const original = { thread: randomUUID(), node: 'executor-node', direction };
+  const job = { task: 42, revision: 3, actor, pane: '%28', expiresAt: Date.now() + 10_000,
+    choice: { note: 'New work', requestId: randomUUID(), fallbackPane: '%31', fallbackThread: randomUUID() } };
+  let observed = { status: 'ready', pane: '%29', resumed: true };
+  let expireDuringObservation = false;
+  let resumed = Promise.withResolvers();
+  const applied = [];
+  const settled = Promise.withResolvers();
+  const shared = new SharedTasks({
+    async kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries: [], continuations: [job] };
+      if (input.mode === 'continue-authorize') {
+        return { executor: original, owner: { direction }, executorDirection: direction };
+      }
+      applied.push(input);
+      settled.resolve();
+      return {};
+    },
+  }, () => ({
+    async request(method, input) {
+      assert.equal(method, 'kanban-call');
+      if (input.mode === 'confirmations') return { items: [] };
+      assert.equal(input.mode, 'continue-target');
+      assert.equal(input.launch, false);
+      if (expireDuringObservation) job.expiresAt = Date.now() - 1;
+      resumed.resolve();
+      return observed;
+    },
+  }), () => ['executor-node'], directory);
+  t.after(() => shared.stop());
+  shared.schedule();
+  await resumed.promise;
+  await delay(0);
+  assert.deepEqual(applied, []);
+
+  observed = { status: 'ready', pane: '%28', resumed: false };
+  resumed = Promise.withResolvers();
+  shared.schedule();
+  await resumed.promise;
+  await delay(0);
+  assert.deepEqual(applied, []);
+
+  observed = { status: 'ready', pane: '%28', resumed: true };
+  expireDuringObservation = true;
+  resumed = Promise.withResolvers();
+  shared.schedule();
+  await resumed.promise;
+  await delay(0);
+  assert.deepEqual(applied, []);
+
+  expireDuringObservation = false;
+  job.expiresAt = Date.now() + 10_000;
+  resumed = Promise.withResolvers();
+  shared.schedule();
+  await settled.promise;
+  assert.equal(applied.length, 1);
+  assert.deepEqual(applied[0].continuation.original, observed);
+  assert.equal(applied[0].command.requestId, job.choice.requestId);
+});
+
+test('a slow paired recovery leaves the task outbox available on subsequent polls', { timeout: 2500 }, async (t) => {
+  const direction = randomUUID();
+  const actor = { role: 'owner', title: 'Owner', direction, thread: randomUUID() };
+  const executor = { thread: randomUUID(), node: 'executor-node', direction };
+  const job = { task: 42, revision: 3, actor, pane: '%28', expiresAt: Date.now() + 10_000,
+    choice: { note: 'New work', requestId: randomUUID() } };
+  const notice = { node: 'local', task: 51, key: randomUUID() };
+  const started = Promise.withResolvers();
+  const recovery = Promise.withResolvers();
+  const delivered = Promise.withResolvers();
+  let observations = 0;
+  let deliveries = [];
+  const shared = new SharedTasks({
+    async kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries, continuations: [job] };
+      if (input.mode === 'continue-authorize') return { executor, owner: { direction }, executorDirection: direction };
+      assert.deepEqual(input, { mode: 'retry-local', task: notice.task, key: notice.key });
+      delivered.resolve();
+      return {};
+    },
+  }, () => ({
+    async request(method, input) {
+      assert.equal(method, 'kanban-call');
+      if (input.mode === 'confirmations') return { items: [] };
+      assert.equal(input.mode, 'continue-target');
+      observations += 1;
+      started.resolve();
+      return recovery.promise;
+    },
+  }), () => ['executor-node'], await scratch(t));
+  t.after(() => {
+    shared.stop();
+    recovery.resolve({ status: 'starting', pane: '%28' });
+  });
+  shared.schedule();
+  await started.promise;
+  deliveries = [notice];
+  shared.schedule();
+  await delivered.promise;
+  assert.equal(observations, 1);
+});
+
+test('paired follow-ups retain their pane fence across connector upgrades', { timeout: 2500 }, async (t) => {
+  const notice = { node: 'executor-node', task: 42, key: randomUUID(), follow_up: true, follow_up_pane: '%28' };
+  const attempts = [];
+  const acknowledged = [];
+  let legacy = true;
+  const shared = new SharedTasks({
+    async kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries: acknowledged.length ? [] : [notice] };
+      acknowledged.push(input);
+      return {};
+    },
+  }, (node) => ({
+    async request(method, input) {
+      assert.equal(method, 'kanban-call');
+      requirePeerTaskCall(input, node);
+      attempts.push(input);
+      if (legacy && input.mode !== 'queue') throw new Failure(400, 'Unsupported peer task operation.');
+      return { queued: true };
+    },
+  }), () => [notice.node], await scratch(t));
+  t.after(() => shared.stop());
+  assert.throws(() => requirePeerTaskCall({ mode: 'queue-follow-up', notice }, 'another-node'), /another node/);
+  shared.schedule();
+  await eventually(() => attempts.length > 0);
+  assert.deepEqual(acknowledged, []);
+
+  legacy = false;
+  shared.schedule();
+  await eventually(() => acknowledged.length > 0);
+  const request = { mode: 'queue-follow-up', notice };
+  assert.deepEqual(attempts, [request, request]);
+  assert.deepEqual(acknowledged, [{ mode: 'ack', task: notice.task, key: notice.key }]);
+});
+
+test('the default intake forwards the verified paired Owner when a new card may be opened', async (t) => {
+  const directory = await scratch(t);
+  const direction = randomUUID();
+  const actor = { role: 'owner', title: 'Owner', direction, thread: randomUUID() };
+  const calls = [];
+  const peer = [];
+  const shared = new SharedTasks({
+    async kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries: [] };
+      calls.push(input);
+      return { status: 'review-history' };
+    },
+  }, (node) => ({
+    async request(method, input) {
+      peer.push({ node, method, input });
+      return { direction, name: 'Verified Owner' };
+    },
+  }), () => ['owner-node'], directory);
+  t.after(() => shared.stop());
+  const command = { command: 'intake', title: 'Related task', description: 'New instructions',
+    requestId: randomUUID(), preview: true };
+  await shared.run({ mode: 'run', actor, command }, 'owner-node');
+  assert.equal(peer.length, 0);
+  assert.equal(calls.at(-1).actor.node, 'owner-node');
+  assert.equal(calls.at(-1).owner, undefined);
+  await shared.run({ mode: 'run', actor, command: { ...command, preview: false } }, 'owner-node');
+  assert.deepEqual(peer, [{ node: 'owner-node', method: 'kanban-call', input: { mode: 'owner', direction } }]);
+  assert.deepEqual(calls.at(-1).owner, { direction, name: 'Verified Owner', node: 'owner-node' });
+});
+
+test('relations remain on the authoritative board across real connector versions', {
+  skip: !process.env.WORKBENCH_TEST_CORE || !process.env.WORKBENCH_TEST_LEGACY_CORE || !process.env.WORKBENCH_TEST_LEGACY_WEB,
+  timeout: 30_000,
+}, async (t) => {
+  const path = await scratch(t);
+  const core = process.env.WORKBENCH_TEST_CORE;
+  const legacy = process.env.WORKBENCH_TEST_LEGACY_CORE;
+  const { runConnector: oldConnector } = await import(pathToFileURL(process.env.WORKBENCH_TEST_LEGACY_WEB));
+  async function node(id, core) {
+    const local = new LocalNode({ core, socket: join(path, id + '.tmux.sock') });
+    local.env.XDG_STATE_HOME = join(path, id, 'state');
+    local.env.XDG_RUNTIME_DIR = join(path, id, 'runtime');
+    local.env.XDG_CONFIG_HOME = join(path, id, 'config');
+    await mkdir(local.env.XDG_RUNTIME_DIR, { recursive: true, mode: 0o700 });
+    return local;
+  }
+  const local = await node('gateway', core);
+  const legacyLocal = await node('gateway', legacy);
+  const peer = await node('peer', core);
+  const legacyPeer = await node('peer', legacy);
+  const direction = randomUUID();
+  const actor = { role: 'owner', direction, thread: randomUUID(), title: 'Peer Owner' };
+  const task = (id, title, state, owner = null) => ({
+    id, title, state, owner, revision: 1, description: 'Existing card', source: null,
+    executor: null, history: [], delivery: null,
+  });
+  const owner = { direction, name: 'Peer Owner', session: '$2', node: 'peer' };
+  const tasks = [
+    task(1, 'Local source card', 'backlog'),
+    task(2, 'Peer historical card', 'done', owner),
+    task(3, 'Peer active card', 'todo', owner),
+  ];
+  const boardPath = join(local.env.XDG_STATE_HOME, 'tmux-agent-workbench', 'kanban');
+  await mkdir(boardPath, { recursive: true, mode: 0o700 });
+  await writeFile(join(boardPath, 'tasks.json'), JSON.stringify({
+    tasks: Object.fromEntries(tasks.map((task) => [task.id, task])), retrospectives: [],
+  }));
+  const store = new Store(join(path, 'web'));
+  const config = store.enroll(store.issue('node', 'peer'));
+  const origin = 'https://workbench.example';
+  store.writeKeys([
+    { id: 'owner' },
+    { id: 'local', grant: { role: 'operator', nodes: ['local'] } },
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['peer'] } },
+  ]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = new Map(store.keys().map(({ id }) => [id, auth.issueSession(id).split(';')[0]]));
+  const server = await startServer({ local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin });
+  config.gateway = 'http://127.0.0.1:' + server.address.port;
+  const request = (path, principal = 'owner', method = 'GET', requestOrigin = origin) =>
+    fetch(config.gateway + '/api/kanban' + path, {
+      method, headers: { Cookie: cookies.get(principal), ...(requestOrigin && { Origin: requestOrigin }) },
+    });
+  const related = async (id, principal) => {
+    const response = await request('/' + id, principal);
+    assert.equal(response.status, 200);
+    return (await response.json()).relatedTasks;
+  };
+  const startPeer = (run, node) => {
+    const controller = new AbortController();
+    const connection = run(config, node, controller.signal, { sharedTasks: true });
+    return async () => { controller.abort(); await connection; };
+  };
+  let stopPeer = startPeer(oldConnector, legacyPeer);
+  try {
+    assert.equal((await request('/1/relations/1', 'owner', 'POST')).status, 400);
+    assert.equal((await request('/1/relations/999', 'owner', 'POST')).status, 404);
+    assert.equal((await request('/1/relations/2', 'local', 'POST')).status, 403);
+    assert.equal((await request('/2/relations/1', 'viewer', 'DELETE')).status, 403);
+    assert.equal((await request('/1/relations/2', 'owner', 'POST', null)).status, 403);
+    assert.equal((await request('/1/relations/2', 'owner', 'POST')).status, 200);
+    await eventually(async () => (await related(1))[0]?.offline !== true);
+    assert.deepEqual(await related(1), [{ id: 2, title: 'Peer historical card', state: 'done' }]);
+    assert.deepEqual(await related(1, 'local'), []);
+    assert.deepEqual(await related(2, 'viewer'), []);
+    assert.equal((await request('/2', 'local')).status, 403);
+    const { socket: legacySocket } = await legacyPeer.kanbanBridgeInfo();
+    const oldView = await socketRequest(legacySocket, JSON.stringify({
+      mode: 'run', actor: { role: 'observer', title: 'Legacy operator' }, command: { command: 'show', id: 2 },
+    }) + '\n');
+    assert.equal(oldView.result.title, 'Peer historical card');
+    const oldRead = await legacyLocal.kanban({ id: 1 });
+    assert.equal(oldRead.relatedTasks, undefined);
+
+    // Rewrite the old board concurrently with a new relation. The old write
+    // still applies, and the independently stored relation remains visible.
+    const updateStatus = legacyLocal.kanbanCall({
+      mode: 'set-status', task: 3, revision: 1, state: 'in-progress', actor: 'Old Core', note: 'Continue work',
+    });
+    const change = request('/2/relations/3', 'owner', 'POST');
+    assert.equal((await updateStatus).state, 'in-progress');
+    assert.equal((await change).status, 200);
+    assert.deepEqual(await related(2, 'viewer'), [{ id: 3, title: 'Peer active card', state: 'in-progress' }]);
+    await stopPeer();
+    assert.deepEqual(await related(1), [{ id: 2, title: 'Peer historical card', state: 'done', offline: true }]);
+
+    stopPeer = startPeer(runConnector, peer);
+    const { socket } = await peer.kanbanBridgeInfo();
+    await eventually(() => stat(socket).catch(() => null));
+    const run = (command) => socketRequest(socket, JSON.stringify({ mode: 'run', actor, command }) + '\n');
+    assert.deepEqual((await run({ command: 'relate', id: 3, target: 2 })).result, { changed: false });
+    assert.match((await run({ command: 'relate', id: 3, target: 1 })).error, /related task not found/);
+    assert.deepEqual((await run({ command: 'relate', id: 3, target: 2, remove: true })).result, { changed: true });
+    assert.deepEqual(await related(2, 'viewer'), []);
+
+    await legacyLocal.coreCommand(['web-task-delete', '2'], { useTmux: false });
+    assert.deepEqual(await related(1), [{ id: 2, missing: true }]);
+    assert.equal((await request('/1/relations/2', 'owner', 'DELETE')).status, 200);
+    assert.deepEqual(await related(1), []);
+  } finally {
+    try { await stopPeer(); }
+    finally { await server.close(); }
+  }
 });

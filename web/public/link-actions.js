@@ -2,6 +2,7 @@ import { openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { favoriteNameLimit, favoriteURL, validFavoriteFile } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
+import { menuAction } from './menu-order.js?v=WORKBENCH_CACHE_VERSION';
 
 function linkAddress(link) {
   const href = link.getAttribute('href') || '';
@@ -39,6 +40,7 @@ export function createLinkActions({ t, showMenu, closeMenu, notify, favorites, t
       }
     });
     copy.append(glyph('copy'), make('span', 'choice', t('copyLink')));
+    menuAction(copy, 'access');
     const actions = [copy];
     if (address.browser) {
       const browser = make('a', 'sheet-row');
@@ -46,6 +48,7 @@ export function createLinkActions({ t, showMenu, closeMenu, notify, favorites, t
       browser.target = '_blank';
       browser.rel = 'noopener noreferrer';
       browser.append(glyph('external'), make('span', 'choice', t('openInBrowser')));
+      menuAction(browser, 'access');
       browser.addEventListener('click', () => setTimeout(closeMenu, 0));
       actions.push(browser);
     }
@@ -73,6 +76,7 @@ export function createLinkActions({ t, showMenu, closeMenu, notify, favorites, t
         void favorites.save(item, title.trim().replace(/\s+/g, ' ').slice(0, favoriteNameLimit));
       });
       save.append(glyph('priority-sort'), make('span', 'choice', t('favoriteSaveLink')));
+      menuAction(save, 'pin');
       actions.push(save);
     }
     return actions;
@@ -95,6 +99,7 @@ export function createLinkActions({ t, showMenu, closeMenu, notify, favorites, t
           action();
         });
         row.append(glyph(label === 'refresh' ? 'refresh' : 'close'), make('span', 'choice', t(label)));
+        menuAction(row, label === 'refresh' ? 'access' : 'close');
         items.push(row);
       }
       if (tab.url) items.push(...linkItems({ text: tab.url.href, browser: tab.url.href }, tab.label));

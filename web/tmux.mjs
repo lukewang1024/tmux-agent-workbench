@@ -1,3 +1,4 @@
+import { ProviderUsage } from './usage-providers.mjs';
 import { DirectionMemberKind, LaunchRole, directionMemberKind, isDirectionOwner } from './public/agent-roles.js';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -32,6 +33,15 @@ import { tmuxPalette } from './theme.mjs';
 import { codexCommands, codexComposer, codexInputBlock, codexInputScreen, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
   codexFullAccessConfirmation, readPermissionChoices, readPermissions, readSkills } from './codex.mjs';
 
+// Quote a generated tmux command argument (this is tmux syntax, not shell syntax).
+const tmuxArg = (value) => '"' + String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('$', '\\$') + '"';
+// tmux 3.3 introduced per-window control-client sizes. Older servers keep
+// their existing read-only viewport rather than resizing unrelated windows.
+function tmuxVersionAtLeast(version, major, minor) {
+  const match = /^(\d+)\.(\d+)/.exec(version);
+  return Boolean(match && (Number(match[1]) > major || (Number(match[1]) === major && Number(match[2]) >= minor)));
+}
+export function supportsTerminalClientVersion(version) { return tmuxVersionAtLeast(version, 3, 3); }
 const run = promisify(execFile);
 const webSession = '__workbench_web';
 const paneFormat = [
@@ -41,14 +51,18 @@ const paneFormat = [
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
   '@workbench_direction_subowner', '@workbench_direction_complete',
   '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for',
-  '@workbench_direction_host_owner', 'pane_mode', 'window_name',
+  '@workbench_direction_host_owner', 'pane_mode', '@workbench_direction_launch_state',
+  '@workbench_sidebar_shell_for', '@workbench_direction_rename_revision', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Ordinary clients can determine the size of any window in their session.
 // Workbench's control-mode observers opt out with ignore-size.
 const sizeObserver = '#{&&:#{client_control_mode},#{m:*ignore-size*,#{client_flags}}}';
 const panelClients = '#{L:#{?#{==:#{client_session},#{session_name}},#{?' + sizeObserver + ',o,c},}}';
 // Require an observer so tmux builds without the client loop fail closed.
-const panelResizeAllowed = '#{&&:#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}},#{m/r:^o+$,' + panelClients + '}}';
+const panelResizeAllowed = '#{&&:#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}},#{m/r:^o$,' + panelClients + '}}';
+const terminalFlags = ['alternate_on', 'cursor_flag', 'keypad_cursor_flag', 'bracket_paste_flag',
+  'mouse_standard_flag', 'mouse_button_flag', 'mouse_all_flag', 'mouse_sgr_flag'];
+const terminalFlagsFormat = terminalFlags.map((flag) => '#{' + flag + '}').join('|');
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
   .map((field) => '#{' + field + '}').join('|');
@@ -154,6 +168,12 @@ function matchesThread(agent, thread) {
   return agent.thread === (thread ?? null) || Boolean(agent.threadAlias && agent.threadAlias === thread);
 }
 
+function requireIdleTraeTerminal(entry) {
+  if (entry.kind === 'trae' && (entry.state === 'working' || entry.pane.inMode)) {
+    throw new Failure(409, 'Wait for TraeX to be idle and leave terminal copy mode before changing settings.', 'agent_terminal_busy');
+  }
+}
+
 function promptFingerprint(text, images, settings, queueTurnId) {
   // Labels belong to the browser's presentation. These are the settings the node can apply.
   const { model, effort, permission } = settings ?? {};
@@ -167,7 +187,7 @@ const traeComposerCanStop = (composer) => composer === 'empty' || composer === '
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
-    directionHostOwner, paneMode, ...windowName] = line.split('|');
+    directionHostOwner, paneMode, launchState, sidebarShellFor, renameRevision, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || (!includeDead && dead === '1')) return null;
   const sidebar = role === 'sidebar';
@@ -180,11 +200,14 @@ function paneFrom(line, includeDead = false) {
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
     owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: Number(mode) > 0,
     ...(terminalModes.has(paneMode) && { terminalMode: paneMode }),
+    ...(launchState && launchState !== 'complete' && { launchPending: true }),
     sidebar,
     ...(role === 'tool' && /^\d+(?:\.\d+){3}$/.test(toolFor) && { toolFor }),
+    ...(role === 'tool' && sidebarShellFor === toolFor && toolFor && { sidebarShellFor }),
     ...(dead === '1' && { dead: true }),
     ...((team || teamRole) && { teamPane: true }),
     ...(linked === '1' && { linked: true }),
+    ...(hasThread(renameRevision) && { renameRevision }),
     ...(hasThread(direction) && {
       direction,
       directionExpert: expert === direction,
@@ -218,6 +241,8 @@ function terminalBytes(value) {
   }
   return decoded.subarray(0, length);
 }
+
+export const validDispatchScene = (scene) => typeof scene === 'string' && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(scene);
 
 function launchProfileArgs(profile) {
   if (profile === undefined) return [];
@@ -299,9 +324,11 @@ export class LocalNode {
   commandLists = new Map();
   coreCapabilities = new CoreCapabilities((args, options) => this.coreCommand(args, options));
   confirmationRead = null;
+  providerUsage = new ProviderUsage();
   refreshingUsage = null;
   refreshedUsage = null;
   usageRefreshFailed = false;
+  usageFailureReason = null;
   nextUsageRefresh = 0;
   history = new History();
 
@@ -314,6 +341,7 @@ export class LocalNode {
     this.usageCommand = usage;
     this.observeSnapshot = observeSnapshot;
     this.sharedTasks = sharedTasks;
+    this.sidebarShellRequests = new Map();
     this.env = { ...process.env };
     this.launchCatalog = loadLaunchCatalog(this.env, () => this.models());
     delete this.env.TMUX;
@@ -335,7 +363,7 @@ export class LocalNode {
     return this.socket || (await this.tmux(['display-message', '-p', '#{socket_path}'])).trim();
   }
 
-  async coreCommand(args, { useTmux = true, optionalTmux = false, input } = {}) {
+  async coreCommand(args, { useTmux = true, optionalTmux = false, input, timeout = 8000 } = {}) {
     const socket = useTmux && await this.socketPath().catch((error) => {
       if (!optionalTmux) throw error;
     });
@@ -346,7 +374,7 @@ export class LocalNode {
       TMUX_AGENT_WORKBENCH_NODE: process.execPath,
     };
     const command = run(this.core, args, {
-      env, timeout: 8000, maxBuffer: 4 * 1024 * 1024,
+      env, timeout, maxBuffer: 4 * 1024 * 1024,
     });
     const stdin = command.child.stdin;
     stdin.on('error', () => {});
@@ -367,6 +395,12 @@ export class LocalNode {
     } catch (error) {
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
       if (input.mode === 'answer-confirmation') throw taskConfirmationFailure(reason);
+      if (input.mode === 'set-relation') {
+        if (/^(?:related )?task not found$/.test(reason || '')) throw new Failure(404, 'Task not found.');
+        if (/unknown variant.*set-relation/i.test(reason || '')) {
+          throw new Failure(409, 'Update Workbench on the task board host to edit relations.');
+        }
+      }
       if (input.mode === 'set-status' && reason?.includes('current revision')) {
         throw new Failure(409, 'The task changed. Refresh and try again.');
       }
@@ -445,7 +479,7 @@ export class LocalNode {
   }
 
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose, executorHandoff, hostedSubdirections] = await Promise.allSettled([
+    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose, executorHandoff, hostedSubdirections, renameAgent] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(true),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
@@ -455,7 +489,9 @@ export class LocalNode {
       this.supportsGroupClose(),
       this.supportsExecutorHandoff(),
       this.coreCapabilities.supports(['direction', 'add-hosted-subdirection']),
+      this.coreCapabilities.supportStatus(['web-rename-agent'], { useTmux: false }),
     ]);
+    const renameSupport = renameAgent.status === 'fulfilled' ? renameAgent.value : null;
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
     const inventory = panes.status === 'fulfilled' ? panes.value : [];
     const live = inventory.filter((pane) => !pane.dead);
@@ -494,6 +530,7 @@ export class LocalNode {
       }
     }
     const threadCandidates = [];
+    const recoveryCandidates = [];
     const traeCandidates = [];
     const claudeCandidates = [];
     const sessionCandidates = [];
@@ -504,17 +541,24 @@ export class LocalNode {
       if (!target) continue;
       const adapter = conversationAdapter(agent.kind);
       const hookThread = !agent.exited && !agent.stale && adapter?.hookThread;
-      const thread = hookThread && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
       const observedProcess = Number.isInteger(agent.process?.pid) && agent.process.pid > 0
         && Number.isSafeInteger(agent.process.started_at_ticks) && agent.process.started_at_ticks > 0;
-      if (hookThread && observedProcess) threadCandidates.push(agent);
+      const hooked = hookThread && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
+      const recovered = hookThread && observedProcess && !hooked && hasThread(agent.verified_session_id)
+        ? agent.verified_session_id : null;
+      // A hookless recovery needs the history from its receiving profile.
+      // Wait for that source instead of falling back to the gateway profile.
+      const thread = hooked;
+      if (recovered) recoveryCandidates.push(agent);
+      else if (hookThread && observedProcess) threadCandidates.push(agent);
       const terminalChat = adapter?.mode === 'terminal' && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus;
       if (terminalChat && adapter.history === 'trae') traeCandidates.push(agent);
       if (terminalChat && adapter.history === 'claude') claudeCandidates.push(agent);
       if (terminalChat && adapter.session?.discover) sessionCandidates.push([agent, adapter.session]);
       const direction = location?.direction;
       const expert = direction ? location.directionExpert : experts.has(agent.instance_id);
-      const title = expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind;
+      const manualTitle = direction && agent.direction_manual_title;
+      const title = manualTitle || (expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind);
       const worker = direction && !expert && !agent.exited && !agent.stale
         && (workers.get(agent.instance_id) || (directionSessions.has(location.session)
           && { direction: true, title: agent.thread_name?.trim() || title }));
@@ -523,10 +567,15 @@ export class LocalNode {
       const confirmationThread = taskThread || thread;
       const record = {
         id: agent.instance_id, title,
+        ...(direction && observedProcess && !agent.exited && !agent.stale
+          && { instanceStartedAt: agent.process.started_at_ticks * 1000 }),
         ...(taskThread && { taskThread }),
         ...(direction && { direction }),
         ...(expert && { expert: true }),
-        ...(worker && { worker }),
+        ...(manualTitle && { manualTitle }),
+        ...(worker && { worker: manualTitle ? { ...worker, title: manualTitle } : worker }),
+        ...(direction && { canRename: renameSupport === true && observedProcess && !agent.exited && !agent.stale
+          && !agent.relay_focus && !location.launchPending && location.window === agent.target.window_id }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         ...(!agent.exited && !agent.stale && needsHookReview(agent) ? { blockedReason: 'hook_review' }
           : !agent.exited && !agent.stale && needsTraeSignIn(agent) ? { blockedReason: 'authentication' }
@@ -560,7 +609,7 @@ export class LocalNode {
       if (observedProcess) this.agentProcesses.set(record, agent.process);
       agents.push(record);
     }
-    if (threadCandidates.length || traeCandidates.length || claudeCandidates.length || sessionCandidates.length) {
+    if (threadCandidates.length || recoveryCandidates.length || traeCandidates.length || claudeCandidates.length || sessionCandidates.length) {
       let task = this.recentThreads.get(data);
       if (!task) {
         const profiles = this.readTraeProfiles(traeCandidates);
@@ -574,14 +623,19 @@ export class LocalNode {
             return [agent.instance_id, source];
           })).then((sessions) => new Map(sessions)),
           profiles,
+          Promise.all(recoveryCandidates.map(async (agent) => {
+            const source = await this.history.recoveredCodexSource(agent.verified_session_id, agent.process, this.env)
+              .catch(() => null);
+            return [agent.instance_id, source];
+          })).then((sources) => new Map(sources)),
         ]);
         this.recentThreads.set(data, task);
       }
-      const [threads, rollouts, claude, sessions, profiles] = await task;
+      const [threads, rollouts, claude, sessions, profiles, recovered] = await task;
       for (const agent of agents) {
         const profile = agent.kind === 'trae' && profiles[this.agentProcesses.get(agent)?.pid];
         if (profile) this.agentTraeProfiles.set(agent, profile);
-        const rollout = rollouts.get(agent.id) || claude.get(agent.id) || sessions.get(agent.id);
+        const rollout = recovered.get(agent.id) || rollouts.get(agent.id) || claude.get(agent.id) || sessions.get(agent.id);
         const thread = threads.get(agent.id) || rollout?.id;
         if (!thread) continue;
         if (rollout) this.agentHistories.set(agent, rollout);
@@ -664,6 +718,7 @@ export class LocalNode {
         structured: agent?.structured, chat: agent?.chat, conversation: agent?.conversation, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,
         expert: agent?.expert, canMove: agent?.canMove,
+        canRename: agent?.canRename, manualTitle: agent?.manualTitle,
         confirmationThread: agent?.confirmationThread, confirmationCount: agent?.confirmationCount,
         ...(agent?.taskThread && { taskThread: agent.taskThread }),
         direction: agent?.direction,
@@ -678,6 +733,7 @@ export class LocalNode {
       pinnedAgents: prependFixedPins(fixedPins, pinnedAgents, (agent) => agent.pane?.window || agent.id),
       ...(typeof sidebar?.sharedPinOrder === 'boolean' && { sharedPinOrder: sidebar.sharedPinOrder }),
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
+      agentRename: renameSupport,
       imagePrompts: true, agentSessionCreation: true, terminalSessionCreation: true, chatSpeed: true, chatQueue: true,
       chatInputReadiness: true,
       ...(executorHandoff.status === 'fulfilled' && executorHandoff.value && { executorHandoff: 1 }),
@@ -700,13 +756,16 @@ export class LocalNode {
     return pane;
   }
 
-  async verify(target, location = target.pane, sidePanel = false) {
+  async verify(target, location = target.pane, sidePanel = false, restoreModes = false, viewer = undefined) {
     let current;
     try {
-      const format = sidePanel ? panelResizeAllowed + '|' + paneFormat : paneFormat;
-      const line = (await this.tmux(['display-message', '-p', '-t', location, format])).trimEnd();
-      current = paneFrom(sidePanel ? line.slice(line.indexOf('|') + 1) : line);
-      if (current && sidePanel) current.panelResizable = line.startsWith('1|');
+      const format = [sidePanel && (viewer?.exclusive ? this.exclusivePanelResizeAllowed(viewer) : panelResizeAllowed), restoreModes && terminalFlagsFormat, paneFormat].filter(Boolean).join('|');
+      const fields = (await this.tmux(['display-message', '-p', '-t', location, format])).trimEnd().split('|');
+      const panelResizable = sidePanel && fields.shift() === '1';
+      const flags = restoreModes && fields.splice(0, terminalFlags.length);
+      current = paneFrom(fields.join('|'));
+      if (current && sidePanel) current.panelResizable = panelResizable;
+      if (current && flags) current.terminalFlags = flags;
     } catch {
       throw new Failure(404, 'Pane closed or no longer accessible.');
     }
@@ -736,7 +795,8 @@ export class LocalNode {
       await this.coreCommand(args);
     } catch (error) {
       const reason = (error.stderr || '').trim().replace(/^tmux-agent-workbench: /, '');
-      if (reason === 'Only idle or done agents can be closed.'
+      if (reason === 'The Agent is still running after close. Wait and try again.'
+          || reason === 'Only idle or done agents can be closed.'
           || reason === 'The close target changed. Refresh the list and try again.') {
         throw new Failure(409, reason);
       }
@@ -747,6 +807,70 @@ export class LocalNode {
     return {};
   }
 
+  async executorCloseCandidates(since) {
+    return JSON.parse(await this.coreCommand(['web-executor-close-candidates', '--since', String(since)]));
+  }
+
+  async recoverExecutorClose() {
+    await this.coreCommand(['web-executor-auto-close', '--recover']);
+  }
+
+  async autoCloseExecutor({ pane, ...request }) {
+    if (this.terminalControls.has(request.key) || [...this.watches.values()].some((watch) => watch.pane.key === request.key)) {
+      throw new Failure(409, 'The Executor terminal is being viewed or has input control.');
+    }
+    this.terminalControls.add(request.key);
+    try {
+      return JSON.parse(await this.coreCommand(['web-executor-auto-close'], {
+        input: JSON.stringify({ ...request, pane }), timeout: 14_000,
+      }));
+    } catch (error) {
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench(?:-core)?: /, '');
+      if (!error.killed && typeof error.code === 'number' && reason) {
+        throw new Failure(409, reason.split('\n')[0].slice(0, 220));
+      }
+      throw new Failure(503, 'The close reply was lost. Workbench will verify the original pane before updating history.', 'executor_close_uncertain');
+    } finally {
+      this.terminalControls.delete(request.key);
+      this.recentSnapshot = null;
+    }
+  }
+
+  async renameAgent(input) {
+    const { pane, key, agent, session, window, direction, windowName, revision, title } = input;
+    if (!/^%\d+$/.test(pane) || typeof key !== 'string' || !/^\d+(?:\.\d+){3}$/.test(key)
+        || !/^agent-[0-9a-f]{24}$/.test(agent) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
+        || !hasThread(direction) || (revision != null && !hasThread(revision))
+        || typeof windowName !== 'string' || windowName.length > 4096 || typeof title !== 'string' || title.length > 4096) {
+      throw new Failure(400, 'Invalid Agent rename request.', 'rename_invalid');
+    }
+    const args = ['web-rename-agent'];
+    const unsupported = () => new Failure(503, 'Update Workbench on this Agent’s node to rename it.', 'rename_unsupported');
+    const support = await this.coreCapabilities.supportStatus(args, { useTmux: false });
+    if (support === false) throw unsupported();
+    if (support !== true) {
+      throw new Failure(503, 'Workbench could not verify rename support on this node. Try again shortly.', 'rename_unavailable');
+    }
+    try {
+      const request = { pane, key, agent, session, window, direction, windowName, revision, title };
+      return JSON.parse(await this.coreCommand(args, { input: JSON.stringify(request) }));
+    } catch (error) {
+      if (unknownCoreCommand(error)) {
+        this.coreCapabilities.invalidate(args);
+        throw unsupported();
+      }
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      if (reason === 'The Agent or its name changed. Refresh and reopen Rename.'
+          || reason === 'task title is being checked; retry shortly') throw new Failure(409, reason, 'rename_conflict');
+      if (reason === 'Enter a name of 1–64 characters without controls or tmux formats.') {
+        throw new Failure(400, reason, 'rename_invalid');
+      }
+      throw new Failure(502, 'Could not verify the rename. Check the current name before retrying.', 'rename_failed');
+    } finally {
+      this.recentSnapshot = null;
+    }
+  }
+
   async acknowledgeDone({ pane, agent, event }) {
     if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)
         || typeof agent !== 'string' || !/^agent-[0-9a-f]{24}$/.test(agent)
@@ -755,7 +879,8 @@ export class LocalNode {
     }
     const [target, data] = await Promise.all([this.pane(pane), this.snapshot(true)]);
     const entry = data.agents.find(({ instance_id, target: location }) => instance_id === agent && location.pane_id === target.pane);
-    if (entry?.display_state !== 'done' || entry.attention?.kind !== 'done' || entry.attention.seen || entry.attention.id !== event) return {};
+    if (entry?.display_state !== 'done' || entry.exited || entry.stale
+        || entry.attention?.kind !== 'done' || entry.attention.seen || entry.attention.id !== event) return {};
     try {
       await this.coreCommand(['attention', 'ack', event]);
     } catch {
@@ -810,12 +935,22 @@ export class LocalNode {
   }
 
   async launchOptions({ target }) {
-    return this.launchCatalog(await this.coreLaunchOptions(), target);
+    const options = await this.coreLaunchOptions();
+    if (target === 'executor-defaults') return { directionExecutorDefaults: options.directionExecutorDefaults,
+      agentTeamDispatch: options.agentTeamDispatch };
+    return this.launchCatalog(options, target);
   }
 
   async launchProfile(profile, target, legacyExecutor = false) {
-    profile = nativeLaunchProfile(profile);
-    if (profile === undefined || legacyExecutor) {
+    if (target === 'executor' && (await this.coreLaunchOptions()).executorLaunchProfile !== true) {
+      throw new Failure(409, 'Update Workbench on this machine before creating an Executor.');
+    }
+    const native = nativeLaunchProfile(profile);
+    if (target === 'executor' && native !== profile) {
+      throw new Failure(400, 'The selected CLI is unavailable for new Executors. Choose an available CLI.');
+    }
+    profile = native;
+    if (target !== 'executor' && (profile === undefined || legacyExecutor)) {
       const options = await this.coreLaunchOptions().catch((error) => {
         if (!unknownCoreCommand(error)) throw error;
       });
@@ -837,9 +972,12 @@ export class LocalNode {
     return args;
   }
 
-  async launch({ session, pane, newSession, role, profile }) {
-    const options = await this.launchProfile(profile, role === undefined ? 'agent' : 'managed',
+  async launch({ session, pane, newSession, role, profile, requestId, scene }) {
+    const options = await this.launchProfile(profile, role === undefined ? 'agent' : role === LaunchRole.Executor ? 'executor' : 'managed',
       role === LaunchRole.Executor);
+    if (scene !== undefined && (role !== LaunchRole.Executor || !validDispatchScene(scene))) {
+      throw new Failure(400, 'Choose a valid Executor scene.');
+    }
     if (role === LaunchRole.Direction) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
       return this.launchDirection(['create', '--name', newSessionName(newSession), ...options]);
@@ -859,27 +997,68 @@ export class LocalNode {
     if (!target) throw new Failure(409, 'The target changed. Refresh the list and try again.');
     const live = await this.verify(target.pane);
     if (live.session !== session) throw new Failure(409, 'The target changed. Refresh the list and try again.');
-    if (role === LaunchRole.Executor) return this.launchDirection(['spawn', '--session', session], session);
+    if (role === LaunchRole.Executor) {
+      if (requestId !== undefined && !hasThread(requestId)) throw new Failure(400, 'Invalid Executor launch request.');
+      if (!hasThread(live.direction)) throw new Failure(409, 'Choose a managed Workbench direction.');
+      if (!await this.coreCapabilities.supports(['direction', 'add-executor'])) {
+        throw new Failure(409, 'Update Workbench on this machine before creating an Executor with a launch profile.');
+      }
+      return this.launchDirection(['add-executor', '--session', session, '--direction', live.direction,
+        '--name', 'Executor', ...(requestId ? ['--request-id', requestId] : []), ...(scene ? ['--scene', scene] : []), ...options], session);
+    }
     return this.launchFrom(live, options);
   }
 
   async launchDirection(args, session) {
     let result;
     try {
-      result = JSON.parse(await this.coreCommand(['direction', ...args]));
+      result = JSON.parse(await this.coreCommand(['direction', ...args], { timeout: 95_000 }));
     } catch (error) {
       if (/duplicate session:/m.test(error.stderr || '')) throw new Failure(409, 'A tmux Session with that name already exists.');
-      throw new Failure(502, 'Could not start the Agent. Check the machine before trying again.');
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      throw new Failure(502, reason || 'Could not start the Agent. Check the machine before trying again.');
     } finally {
       this.recentSnapshot = null;
     }
     const pane = (await this.panes().catch(() => [])).find((item) => item.pane === result.pane && (!session || item.session === session));
-    return pane ? { pane } : { pane: null, paneId: result.pane };
+    const receipt = result.launchReceipt == null ? {} : { launchReceipt: result.launchReceipt };
+    return pane ? { pane, ...receipt } : { pane: null, paneId: result.pane, ...receipt };
   }
 
-  async addSubdirection({ session, direction, name, message, profile, hostOwner, requestId }) {
+  async executorSelection({ direction, role, tier, scene, settings }) {
+    if (!hasThread(direction) || !['executor', 'subdirection'].includes(role)
+        || !['luna', 'terra', 'sol'].includes(tier) || (scene !== undefined && !validDispatchScene(scene))
+        || !settings || Buffer.byteLength(JSON.stringify(settings)) > 25_000) {
+      throw new Failure(400, 'Invalid Executor selection.');
+    }
+    try {
+      return JSON.parse(await this.coreCommand(['direction', 'web-executor-selection',
+        '--direction', direction, '--role', role, '--tier', tier, '--defaults=' + JSON.stringify(settings),
+        ...(scene ? ['--scene', scene] : [])]));
+    } catch (error) {
+      throw new Failure(409, error.stderr?.trim().replace(/^tmux-agent-workbench: /, '')
+        || 'Could not resolve the Executor settings on this node.');
+    }
+  }
+
+  async directionExecutorDefaults({ direction, thread, update }) {
+    if (!hasThread(direction) || !hasThread(thread)) throw new Failure(400, 'Choose a verified direction Owner.');
+    const data = JSON.stringify(update);
+    if (!data || Buffer.byteLength(data) > 25_000) throw new Failure(400, 'Invalid direction Executor defaults.');
+    try {
+      return JSON.parse(await this.coreCommand(['direction', 'web-executor-defaults',
+        '--direction', direction, '--owner', thread, '--update=' + data]));
+    } catch (error) {
+      if (unknownCoreCommand(error)) throw new Failure(409, 'Update Workbench on the Owner’s machine.');
+      throw new Failure(409, error.stderr?.trim().replace(/^tmux-agent-workbench: /, '')
+        || 'Could not save the direction Executor defaults.');
+    }
+  }
+
+  async addSubdirection({ session, direction, name, message, profile, hostOwner, requestId, dispatchTier, executorDefaults, scene }) {
     const hosted = hostOwner !== undefined;
-    if (!hasThread(direction) || (hosted ? !hasThread(requestId) : !/^\$\d+$/.test(session || ''))) {
+    if (!hasThread(direction) || (hosted ? !hasThread(requestId) : !/^\$\d+$/.test(session || ''))
+        || (requestId !== undefined && !hasThread(requestId))) {
       throw new Failure(400, 'Choose a Workbench direction.');
     }
     name = typeof name === 'string' ? name.trim() : '';
@@ -901,19 +1080,35 @@ export class LocalNode {
       } else if (hostOwner !== 'local') {
         nodeName(hostOwner);
       }
-      const options = await this.launchProfile(profile, 'managed');
+      const options = await this.launchProfile(profile, 'executor');
       const destination = hosted ? ['add-hosted-subdirection', '--owner-node', hostOwner, '--request-id', requestId]
         : ['add-subdirection', '--session', session];
       const args = ['direction', ...destination, '--direction', direction, '--name', name, ...options];
+      if (scene !== undefined) {
+        if (!validDispatchScene(scene)) throw new Failure(400, 'Choose a valid Executor scene.');
+        args.push('--scene', scene);
+      }
+      if (dispatchTier !== undefined) {
+        if (!['luna', 'terra', 'sol'].includes(dispatchTier)) throw new Failure(400, 'Choose an Executor tier.');
+        args.push('--dispatch-tier', dispatchTier);
+      }
+      if (hosted) {
+        if (!executorDefaults || Buffer.byteLength(JSON.stringify(executorDefaults)) > 25_000) {
+          throw new Failure(409, 'The Owner machine did not verify the direction Executor defaults.');
+        }
+        args.push('--executor-defaults=' + JSON.stringify(executorDefaults));
+      }
+      if (!hosted && requestId) args.push('--request-id', requestId);
       if (message?.trim()) args.push('--message=' + message.trim());
       let result;
       try {
-        result = JSON.parse(await this.coreCommand(args));
+        result = JSON.parse(await this.coreCommand(args, { timeout: 95_000 }));
       } catch (error) {
-        if (/the selected Workbench direction changed|the direction no longer exists|the Executor host belongs|the hosted launch request changed/.test(error.stderr || '')) {
+        if (/the selected Workbench direction changed|the direction no longer exists|the Executor host belongs|the launch request changed/.test(error.stderr || '')) {
           throw new Failure(409, 'The direction changed. Reopen it and try again.');
         }
-        throw new Failure(502, 'Could not add the subdirection. Check the machine before trying again.');
+        const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+        throw new Failure(502, reason || 'Could not add the subdirection. Check the machine before trying again.');
       }
       if (typeof result?.pane !== 'string' || !/^%\d+$/.test(result.pane)) {
         throw new Failure(502, 'Workbench did not return a subdirection pane.');
@@ -922,7 +1117,8 @@ export class LocalNode {
       const pane = panes.find((item) => item.pane === result.pane
         && (hosted ? item.directionHostOwner === hostOwner : item.session === session)
         && item.direction === direction && directionMemberKind(null, item) === DirectionMemberKind.SubdirectionOwner);
-      return { pane: pane || null, paneId: result.pane };
+      return { pane: pane || null, paneId: result.pane,
+        ...(result.launchReceipt == null ? {} : { launchReceipt: result.launchReceipt }) };
     } finally {
       this.recentSnapshot = null;
     }
@@ -1428,6 +1624,7 @@ export class LocalNode {
 
   async deliverPrompt(agentId, thread, text, paneKey, settings, images, bind, queue) {
     const entry = await this.chatAgent(agentId, thread, paneKey);
+    if (entry.pane.launchPending) throw new Failure(409, 'Finish the Executor launch before sending a task.');
     bind?.(entry);
     const adapter = conversationAdapter(entry.kind);
     if (!adapter) throw new Failure(409, 'This Agent cannot receive chat messages.');
@@ -1485,7 +1682,7 @@ export class LocalNode {
     if (entry.kind === 'trae' && entry.state === 'blocked' && entry.blockedReason === 'authentication') throw signIn();
     if (!adapter || !canSend(entry) || this.terminalControls.has(entry.pane.key)) throw unavailable();
     const read = async () => {
-      const screen = await this.agentScreen(entry.pane);
+      const screen = await this.agentScreen(entry.pane, undefined, 0, entry.kind === 'trae');
       if (adapter.inputBlock?.(screen) === 'trae_sign_in') throw signIn();
       const composer = adapter.read(screen);
       if (composer === 'draft') throw draft();
@@ -1748,7 +1945,7 @@ export class LocalNode {
           if (home && isAbsolute(home)) env.TRAE_HOME = home;
           else delete env.TRAE_HOME;
           const after = await this.history.endOffset(thread, live.filename, live.binding).catch(() => undefined);
-          const screen = await this.agentScreen(current.pane).catch(() => null);
+          const screen = await this.agentScreen(current.pane, undefined, 0, true).catch(() => null);
           if (!screen || adapter.inputBlock?.(screen)) throw traeQueueUnavailable();
           const turn = await readTraeCanonical(thread, live.binding, { turn: true }).catch(() => null);
           if (turn?.id !== turnId || turn.state !== 'running') throw traeQueueUnavailable();
@@ -1775,18 +1972,26 @@ export class LocalNode {
     return codexInputScreen(await this.agentScreen(pane, 'Leave tmux copy mode before changing the model.'));
   }
 
-  async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.', scrollback = 0) {
+  async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.', scrollback = 0,
+    joinWrapped = false) {
     const target = await this.verify(pane);
     if (target.inMode) throw new Failure(409, copyModeError);
     const header = '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}|#{cursor_flag}'
       + (scrollback ? '|#{history_size}' : '');
+    const boundary = joinWrapped && 'workbench-' + secret();
+    // Keep physical rows for cursor-based detection and join soft wraps for
+    // text such as the Trae sign-in chooser on a narrow terminal.
     const output = await this.tmux(['display-message', '-p', '-t', target.pane, header,
-      ';', 'capture-pane', '-p', '-e', ...(scrollback ? ['-S', '-' + scrollback] : []), '-t', target.pane]);
+      ';', 'capture-pane', '-p', '-e', ...(scrollback ? ['-S', '-' + scrollback] : []), '-t', target.pane,
+      ...(boundary ? [';', 'display-message', '-p', boundary, ';', 'capture-pane', '-p', '-e', '-J', '-t', target.pane] : [])]);
     const headerEnd = output.indexOf('\n');
     const [cursor, x, cols, bracketed, cursorFlag, history] = output.slice(0, headerEnd).split('|');
-    const rows = output.slice(headerEnd + 1).split('\n');
+    const [physical, joinedText] = boundary ? output.slice(headerEnd + 1).split('\n' + boundary + '\n')
+      : [output.slice(headerEnd + 1)];
+    const rows = physical.split('\n');
     const prior = scrollback ? rows.splice(0, Math.min(scrollback, Number(history))) : undefined;
-    return { text: rows.join('\n'), ...(prior && { scrollback: prior }), cursor: Number(cursor), x: Number(x), cols: Number(cols),
+    return { text: rows.join('\n'), ...(joinedText !== undefined && { joinedText }),
+      ...(prior && { scrollback: prior }), cursor: Number(cursor), x: Number(x), cols: Number(cols),
       bracketed: bracketed === '1', cursorVisible: cursorFlag === '1' ? true : cursorFlag === '0' ? false : undefined };
   }
 
@@ -1835,7 +2040,7 @@ export class LocalNode {
     const nativeAgy = agy && !bound && Boolean(entry.thread);
     const operations = bound ? adapter.operations : adapter.terminalOperations || adapter.operations;
     const [screen, profile] = await Promise.all([
-      this.agentScreen(entry.pane, undefined, nativeAgy ? antigravityStopScrollback : 0).catch(() => null),
+      this.agentScreen(entry.pane, undefined, nativeAgy ? antigravityStopScrollback : 0, entry.kind === 'trae').catch(() => null),
       adapter.controls?.profile?.(this, entry),
     ]);
     const inputBlock = screen ? adapter.inputBlock?.(screen) : undefined;
@@ -2036,33 +2241,41 @@ export class LocalNode {
     const unavailable = () => new Failure(409, 'The Agent terminal did not confirm the requested setting.');
     const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before changing settings.', 'agent_terminal_draft');
     const { pane } = entry;
-    if (this.terminalControls.has(pane.key)) throw unavailable();
+    const trae = entry.kind === 'trae';
+    if (this.terminalControls.has(pane.key)) {
+      if (trae) throw new Failure(409, 'Another operation is using this TraeX terminal.', 'agent_terminal_busy');
+      throw unavailable();
+    }
     this.terminalControls.add(pane.key);
     let readMenu;
     let commandDraft;
+    let ownsDraft = adapter.commandDraft || terminalCommandDraft;
     const registeredSlash = adapter.slash || terminalSlash;
-    const matchesDraft = adapter.commandDraft || terminalCommandDraft;
-    const screen = () => this.agentScreen(pane);
+    const screen = () => this.agentScreen(pane, undefined, 0, trae);
     const verify = async () => {
       const current = await this.chatAgent(entry.id, entry.thread, pane.key);
+      requireIdleTraeTerminal(current);
       if (current.kind !== entry.kind || !(closeStates.includes(current.state) || current.state === 'unknown') || current.pane.inMode) throw unavailable();
     };
-    const wait = async (read) => {
+    const wait = async (read, failure) => {
       const until = Date.now() + 2100;
       do {
         const value = read(await screen());
         if (value) return value;
         await delay(65);
       } while (Date.now() < until);
-      throw unavailable();
+      throw failure || unavailable();
     };
     const keys = (...keys) => this.tmux(['send-keys', '-t', pane.pane, ...keys]);
     const requireEmpty = async (expected) => {
+      if (trae && adapter.inputBlock?.(await screen()) === 'trae_sign_in') {
+        throw new Failure(409, 'Sign in to TraeX in the terminal before changing settings.', 'trae_sign_in');
+      }
       await verify();
       const before = await screen();
       if (!expected(before)) throw unavailable();
       const input = adapter.read(before);
-      if (input === 'draft') throw draft();
+      if (input === 'draft' || (trae && registeredSlash(before, '/model'))) throw draft();
       if (!input) throw unavailable();
       if (input === 'placeholder') {
         await keys(adapter.cursorProbe);
@@ -2072,18 +2285,37 @@ export class LocalNode {
           || !['empty', 'placeholder'].includes(adapter.read(probe))) throw draft();
         if (!expected(probe)) throw unavailable();
       }
+      return before;
     };
     const prepare = async (command, expected = () => true) => {
-      await requireEmpty(expected);
+      const before = await requireEmpty(expected);
       commandDraft = command;
+      ownsDraft = adapter.commandDraft || terminalCommandDraft;
       await keys('-l', command);
       await wait((view) => registeredSlash(view, command));
       await verify();
-      if (!registeredSlash(await screen(), command)) throw unavailable();
+      const staged = await screen();
+      if (!registeredSlash(staged, command)) throw unavailable();
+      return { before, staged };
+    };
+    const submitArgument = async (command, argument, expected, matchDraft = ownsDraft) => {
+      await keys('-l', ' ' + argument);
+      commandDraft = command + ' ' + argument;
+      ownsDraft = matchDraft;
+      await wait((view) => ownsDraft(view, commandDraft));
+      await verify();
+      const view = await screen();
+      if (!ownsDraft(view, commandDraft) || !expected(view)) throw unavailable();
+      await keys('Enter');
+      commandDraft = null;
     };
     const menu = {
-      open: async (command, read) => {
-        await prepare(command);
+      open: async (command, read, direct) => {
+        const { before, staged } = await prepare(command);
+        if (direct?.supported(staged)) {
+          await submitArgument(command, direct.argument, () => true, direct.matchDraft);
+          return { direct: true, before };
+        }
         readMenu = read;
         await keys('Enter');
         commandDraft = null;
@@ -2091,21 +2323,22 @@ export class LocalNode {
       },
       command: async (command, argument, expected = () => true) => {
         await prepare(command, expected);
-        await keys('-l', ' ' + argument);
-        commandDraft = command + ' ' + argument;
-        await wait((view) => matchesDraft(view, commandDraft));
-        await verify();
-        const view = await screen();
-        if (!matchesDraft(view, commandDraft) || !expected(view)) throw unavailable();
-        await keys('Enter');
-        commandDraft = null;
+        await submitArgument(command, argument, expected);
       },
       type: async (text) => {
         await verify();
         if (!readMenu?.(await screen())) throw unavailable();
         await keys('-l', text);
       },
-      follow: async (read) => {
+      follow: async (read, failure) => {
+        const value = await wait(read, failure);
+        readMenu = read;
+        return value;
+      },
+      back: async (read) => {
+        await verify();
+        if (!readMenu?.(await screen())) throw unavailable();
+        await keys('Escape');
         await wait(read);
         readMenu = read;
       },
@@ -2144,6 +2377,7 @@ export class LocalNode {
     };
     try {
       const result = await action(menu);
+      if (trae) await verify();
       this.recentSnapshot = null;
       return result;
     } finally {
@@ -2151,7 +2385,7 @@ export class LocalNode {
         await verify();
         const current = await screen();
         if (readMenu?.(current)) await keys('Escape');
-        else if (commandDraft && matchesDraft(current, commandDraft)) {
+        else if (commandDraft && ownsDraft(current, commandDraft)) {
           await keys(...Array(commandDraft.length).fill('BSpace'));
         }
       } catch {} finally { this.terminalControls.delete(pane.key); }
@@ -2159,7 +2393,22 @@ export class LocalNode {
   }
 
   async changeTerminalSettings(entry, { model, effort }, adapter) {
-    const option = (await adapter.controls.models(this, entry)).find(({ id }) => id === model);
+    requireIdleTraeTerminal(entry);
+    const options = await adapter.controls.models(this, entry);
+    const option = options.find(({ id }) => id === model);
+    if (entry.kind === 'trae' && !option) {
+      if (!options.length) {
+        const screen = await this.agentScreen(entry.pane, undefined, 0, true);
+        if (adapter.inputBlock?.(screen) === 'trae_sign_in') {
+          throw new Failure(409, 'Sign in to TraeX in the terminal before changing settings.', 'trae_sign_in');
+        }
+        throw new Failure(409, 'TraeX model options are unavailable. Check the terminal or reload the model list.', 'trae_model_catalog_unavailable');
+      }
+      throw new Failure(400, 'This model is unavailable in the running TraeX session.', 'trae_model_unavailable');
+    }
+    if (entry.kind === 'trae' && !option.efforts.includes(effort)) {
+      throw new Failure(400, 'This setting is unavailable for the selected model in TraeX.', 'trae_model_effort_unavailable');
+    }
     if (!option || (option.efforts.length ? !option.efforts.includes(effort) : effort != null)) {
       throw new Failure(400, 'Select a model and mode supported by the Agent.');
     }
@@ -2464,11 +2713,11 @@ export class LocalNode {
     return { output };
   }
 
-  async paste(pane, bytes, { bracketed = false, submit = false, check } = {}) {
-    return this.pasteParts(pane, bytes.length ? [bytes] : [], { bracketed, submit, check });
+  async paste(pane, bytes, { bracketed = false, submit = false, check, terminalWatch } = {}) {
+    return this.pasteParts(pane, bytes.length ? [bytes] : [], { bracketed, submit, check, terminalWatch });
   }
 
-  async pasteParts(pane, parts, { bracketed, submit, check }) {
+  async pasteParts(pane, parts, { bracketed, submit, check, terminalWatch }) {
     await this.verify(pane);
     const names = [];
     try {
@@ -2490,7 +2739,10 @@ export class LocalNode {
       // Individual bracketed path pastes let Codex attach each image to the same turn.
       const commands = names.map((name) => ['paste-buffer', '-r', '-d', '-b', name, '-t', pane.pane, ...(bracketed ? ['-p'] : [])]);
       if (submit) commands.push(['send-keys', '-t', pane.pane, 'Enter']);
-      if (commands.length) await this.tmux(commands.flatMap((command, index) => index ? [';', ...command] : command));
+      if (commands.length) {
+        if (terminalWatch?.exclusive) await this.guardedTerminalCommand(terminalWatch, pane, commands.map((command) => command.join(' ')).join(' ; '));
+        else await this.tmux(commands.flatMap((command, index) => index ? [';', ...command] : command));
+      }
     } finally {
       for (const name of names) await this.tmux(['delete-buffer', '-b', name]).catch(() => {});
     }
@@ -2498,6 +2750,53 @@ export class LocalNode {
 
   async createSession(name) {
     return this.create(false, undefined, undefined, newSessionName(name));
+  }
+
+  async sidebarShell({ agent, pane, session }) {
+    const key = String(pane || '');
+    if (!/^\d+(?:\.\d+){3}$/.test(key)) throw new Failure(400, 'Invalid Agent pane.');
+    const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && !item.exited && !item.stale
+      && item.pane?.key === key && item.pane.session === session);
+    if (!entry) throw new Failure(409, 'The Agent changed or is unavailable. Refresh and try again.');
+    if (this.sidebarShellRequests.has(key)) return this.sidebarShellRequests.get(key);
+    const operation = this.openSidebarShell(entry);
+    this.sidebarShellRequests.set(key, operation);
+    try { return await operation; } finally { this.sidebarShellRequests.delete(key); }
+  }
+
+  async openSidebarShell(entry) {
+    const serverSocket = (await this.tmux(['display-message', '-p', '#{socket_path}'])).trim();
+    const socketId = createHash('sha256').update(serverSocket).digest('hex').slice(0, 16);
+    const lock = join(workbenchState, 'sidebar-shell-' + socketId + '-' + entry.pane.key);
+    mkdirSync(workbenchState, { recursive: true, mode: 0o700 });
+    return this.openLockedSidebarShell(entry, serverSocket, lock);
+  }
+
+  async openLockedSidebarShell(entry, serverSocket, lock) {
+    const location = (pane) => pane.session + ':' + pane.window + '.' + pane.pane;
+    const owner = await this.verify(entry.pane, location(entry.pane));
+    if (owner.session !== entry.pane.session || owner.window !== entry.pane.window) {
+      throw new Failure(409, 'The Agent changed sessions. Refresh and try again.');
+    }
+    let result;
+    try {
+      const helper = fileURLToPath(new URL('./sidebar-shell-create.py', import.meta.url));
+      const { stdout } = await run('python3', [helper, serverSocket, lock, owner.key, owner.session, owner.window, owner.pane],
+        { env: this.env, timeout: 30000, maxBuffer: 65536 });
+      result = JSON.parse(stdout);
+    } catch {
+      throw new Failure(503, 'The side terminal is unavailable. Check this machine and try again.');
+    } finally { this.recentSnapshot = null; }
+    if (result.error === 'busy') throw new Failure(409, 'Another side terminal request is in progress. Try again.');
+    if (result.error === 'legacy_lock') throw new Failure(409, 'A previous side terminal request may still be active. Ask an administrator to check its lock.');
+    if (result.error === 'duplicates') throw new Failure(409, 'More than one side terminal exists. Close the extra terminal and retry.');
+    if (result.error === 'changed') throw new Failure(409, 'The Agent changed. Refresh and try again.');
+    if (!/^%\d+$/.test(result.pane || '')) throw new Failure(503, 'The side terminal is unavailable. Check this machine and try again.');
+    const created = (await this.panes()).find((pane) => pane.pane === result.pane && pane.session === owner.session
+      && pane.window === owner.window && pane.sidebarShellFor === owner.key && pane.owned);
+    if (!created) throw new Failure(409, 'The side terminal changed. Reopen it.');
+    const verified = await this.verify(created, location(created));
+    return { ...verified, cwd: (await this.tmux(['display-message', '-p', '-t', verified.pane, '#{pane_current_path}'])).trimEnd() };
   }
 
   async create(split, session, anchor, name) {
@@ -2555,32 +2854,99 @@ export class LocalNode {
     while (watch.bytes > maxBytes && watch.frames.length) watch.bytes -= watch.frames.shift().chunk.length;
   }
 
-  async screen(watch, current) {
-    current ??= await this.verify(watch.pane, undefined, watch.sidePanel);
+  async controlCapture(watch, args) {
+    if (watch.capture || watch.closed) throw new Error('Terminal capture is unavailable.');
+    return new Promise((resolve, reject) => {
+      const capture = { resolve, reject, started: false, chunks: [], size: 0 };
+      capture.timer = setTimeout(() => {
+        if (watch.capture !== capture) return;
+        watch.capture = null;
+        watch.stream.kill();
+        reject(new Error('Terminal capture timed out.'));
+      }, 4000);
+      watch.capture = capture;
+      watch.stream.stdin.write(args.map(tmuxArg).join(' ') + '\n', (error) => {
+        if (!error || watch.capture !== capture) return;
+        clearTimeout(capture.timer);
+        watch.capture = null;
+        reject(error);
+      });
+    });
+  }
+
+  async screen(watch, current, includeHistory = false) {
+    current ??= await this.verify(watch.pane, undefined, true, true, watch);
     const capture = ['capture-pane', '-p', '-e', '-t', current.pane];
     let text;
+    let captureSeq;
+    const readCapture = async (args) => {
+      if (!watch.exclusive) return this.tmux(args, 'buffer');
+      const result = await this.controlCapture(watch, args);
+      captureSeq = result.seq;
+      return result.text;
+    };
     if (current.terminalMode && this.modeCapture !== false) {
       try {
-        text = await this.tmux([...capture, '-M'], 'buffer');
+        text = await readCapture([...capture, '-M']);
       } catch (error) {
         if (/(?:unknown|invalid) (?:flag|option).*M/.test(error.stderr || '')) this.modeCapture = false;
       }
     }
     // Let xterm re-create soft wraps in the preview's initial and resize snapshots.
     // Hard line breaks still arrive as CRLF and cannot join two URL fragments.
-    text ??= await this.tmux(watch.sidePanel ? [...capture, '-J'] : capture, 'buffer');
+    const history = includeHistory && !current.terminalMode && current.terminalFlags[0] !== '1';
+    if (history && !text) {
+      // A paired node has a bounded reply size. Keep the newest history that
+      // fits, and fall back to the visible screen if tmux or the pipe is full.
+      for (const lines of [2000, 500, 100]) {
+        try {
+          const candidate = await readCapture([...capture, '-J', '-S', '-' + lines]);
+          if (candidate.length <= 1024 * 1024) { text = candidate; break; }
+        } catch { /* Retry a smaller history on older or unusually colorful terminals. */ }
+      }
+    }
+    text ??= await readCapture(watch.sidePanel ? [...capture, '-J'] : capture);
     const lines = text.toString('utf8').trimEnd().replaceAll('\n', '\r\n');
-    const cursor = current.terminalMode ? '\x1b[?25l' : '\x1b[' + (current.y + 1) + ';' + (current.x + 1) + 'H';
-    const initial = Buffer.from('\x1b[2J\x1b[H' + lines + '\x1b[0m' + cursor).toString('base64');
+    const [alternate, visible, cursorKeys, bracketed, standard, drag, move, sgr] = current.terminalFlags;
+    const mode = (number, enabled) => enabled === '' ? '' : '\x1b[?' + number + (enabled === '1' ? 'h' : 'l');
+    // capture-pane emits cell text and styles. Applications may already have
+    // enabled mouse tracking or alternate screen before an observer opens.
+    const mouse = current.terminalMode ? '' : [[1000, standard], [1002, drag], [1003, move]]
+      .findLast(([, active]) => active === '1');
+    const modes = mode(1049, alternate) + mode(1, cursorKeys) + mode(2004, bracketed)
+      + '\x1b[?1000;1002;1003;1006l' + (mouse ? mode(mouse[0], '1') + mode(1006, sgr) : '');
+    const cursor = mode(25, current.terminalMode ? '0' : visible)
+      + '\x1b[' + (current.y + 1) + ';' + (current.x + 1) + 'H';
+    const initial = Buffer.from(modes + '\x1b[2J\x1b[H' + lines + '\x1b[0m' + cursor).toString('base64');
     watch.pane = current;
     watch.modeFrame = current.terminalMode ? initial : undefined;
-    return { initial, seq: watch.seq, rows: current.rows, cols: current.cols, resizable: current.resizable,
-      panelResizable: current.panelResizable };
+    return { initial, seq: captureSeq ?? watch.seq, rows: current.rows, cols: current.cols, resizable: current.resizable,
+      panelResizable: current.panelResizable, terminalMode: current.terminalMode || null };
   }
 
-  async watchOpen(key, sidePanel) {
+  async watchOpen(key, sidePanel, exclusive = false) {
     if (this.watches.size >= 20) throw new Failure(429, 'Too many open terminals.');
     const pane = await this.pane(key);
+    let requiresActiveSize = false;
+    if (exclusive) {
+      const version = (await this.tmux(['display-message', '-p', '#{version}'])).trim();
+      if (!tmuxVersionAtLeast(version, 3, 2)) {
+        throw new Failure(409, 'This tmux version cannot attach a safe observer. Update tmux to 3.2 or newer.', 'terminal_version_unsupported');
+      }
+      exclusive = supportsTerminalClientVersion(version);
+      requiresActiveSize = exclusive && !tmuxVersionAtLeast(version, 3, 8);
+    }
+    if (exclusive) {
+      let attached;
+      for (let attempt = 0; attempt < 25; attempt++) {
+        attached = (await this.tmux(['display-message', '-p', '-t', pane.session, '#{session_attached}'])).trim();
+        if (attached === '0') break;
+        await delay(50);
+      }
+      if (attached !== '0') {
+        throw new Failure(409, 'This tmux Session is already being viewed. Close the other terminal view and try again.', 'terminal_view_busy');
+      }
+    }
     const id = secret();
     const stream = spawn('tmux', this.arguments(['-C', 'attach-session', '-f', 'ignore-size', '-t', pane.session]), {
       env: this.env, stdio: ['pipe', 'pipe', 'ignore'],
@@ -2590,8 +2956,17 @@ export class LocalNode {
     this.watches.set(id, watch);
     let remaining = Buffer.alloc(0);
     const prefix = Buffer.from('%output ' + pane.pane + ' ');
-    stream.on('error', () => { watch.closed = true; });
-    stream.on('close', () => { watch.closed = true; });
+    const streamClosed = () => {
+      watch.closed = true;
+      if (watch.capture) {
+        const capture = watch.capture;
+        watch.capture = null;
+        clearTimeout(capture.timer);
+        capture.reject(new Error('Terminal disconnected during capture.'));
+      }
+    };
+    stream.on('error', streamClosed);
+    stream.on('close', streamClosed);
     stream.stdin.on('error', () => {});
     stream.stdout.on('data', (chunk) => {
       remaining = Buffer.concat([remaining, chunk]);
@@ -2599,15 +2974,53 @@ export class LocalNode {
       while ((next = remaining.indexOf(10)) !== -1) {
         const line = remaining.subarray(0, next);
         remaining = remaining.subarray(next + 1);
+        const capture = watch.capture;
+        if (capture) {
+          const value = line.toString();
+          if (!capture.started && /^%begin \d+ \d+ \d+$/.test(value)) {
+            capture.started = true;
+            capture.end = value.slice(7);
+            capture.seq = watch.seq;
+            continue;
+          }
+          if (capture.started) {
+            if (value === '%end ' + capture.end || value === '%error ' + capture.end) {
+              watch.capture = null;
+              clearTimeout(capture.timer);
+              const text = Buffer.concat(capture.chunks);
+              if (capture.overflow || value.startsWith('%error ')) {
+                const error = new Error(capture.overflow ? 'Terminal capture is too large.' : text.toString());
+                error.stderr = text.toString();
+                capture.reject(error);
+              } else capture.resolve({ text, seq: capture.seq });
+            } else {
+              capture.size += line.length + 1;
+              if (capture.size <= 1024 * 1024) capture.chunks.push(line, Buffer.from('\n'));
+              else capture.overflow = true;
+            }
+            continue;
+          }
+        }
         if (line.subarray(0, prefix.length).equals(prefix)) this.append(watch, terminalBytes(line.subarray(prefix.length)));
         if (line.subarray(0, 17).toString() === '%session-changed ') watch.ready = true;
       }
-      if (remaining.length > maxBytes) this.watchClose(id);
+      if (remaining.length > (watch.capture ? 1024 * 1024 : maxBytes)) this.watchClose(id);
     });
     try {
       for (let attempt = 0; attempt < 80 && !watch.ready && !watch.closed; attempt++) await delay(25);
       if (!watch.ready || watch.closed) throw new Failure(502, 'Unable to attach to the tmux session.');
-      return { watch: id, ...await this.screen(watch) };
+      if (exclusive) {
+        const clients = (await this.tmux(['list-clients', '-F', '#{client_pid}|#{client_name}'])).trim().split('\n');
+        const client = clients.map((line) => line.split('|')).find(([pid]) => pid === String(stream.pid));
+        const count = (await this.tmux(['display-message', '-p', '-t', pane.session, '#{session_attached}'])).trim();
+        if (!client || !/^client-\d+$/.test(client[1]) || count !== '1') {
+          throw new Failure(409, 'This tmux Session is already being viewed. Close the other terminal view and try again.', 'terminal_view_busy');
+        }
+        watch.exclusive = true;
+        watch.requiresActiveSize = requiresActiveSize;
+        watch.clientName = client[1];
+      }
+      return { watch: id, ...await this.screen(watch, undefined, true), ...(watch.exclusive && { exclusiveView: true }) };
     } catch (error) {
       this.watchClose(id);
       throw error;
@@ -2623,18 +3036,53 @@ export class LocalNode {
 
   async watchRead(id, after) {
     const watch = this.watchFor(id);
+    if (watch.exclusive && Date.now() - (watch.exclusiveChecked || 0) >= 1200) {
+      watch.exclusiveChecked = Date.now();
+      const owner = (await this.tmux(['display-message', '-p', '-t', watch.pane.pane, this.terminalClientGuard(watch)])).trim();
+      if (owner !== '1') throw new Failure(409, 'Another client attached to this tmux Session. Close it and retry.', 'terminal_view_busy');
+    }
+    if (watch.pendingScreen) {
+      const pending = watch.frames.filter((frame) => frame.seq > after);
+      if (pending.length && after >= (watch.frames[0]?.seq || 0) - 1) {
+        return { seq: pending.at(-1).seq, data: Buffer.concat(pending.map((frame) => frame.chunk)).toString('base64') };
+      }
+      watch.pendingScreen = false;
+      return this.screen(watch);
+    }
+    if (watch.queuedScreen) {
+      const frame = watch.queuedScreen;
+      watch.queuedScreen = null;
+      watch.checked = 0;
+      return frame;
+    }
     let panelResizable;
     if (Date.now() - watch.checked >= 1200) {
       watch.checked = Date.now();
-      const current = await this.verify(watch.pane, undefined, watch.sidePanel);
+      const current = await this.verify(watch.pane, undefined, true, true, watch);
       const changed = current.rows !== watch.pane.rows || current.cols !== watch.pane.cols
         || current.terminalMode !== watch.pane.terminalMode;
       if (current.panelResizable !== watch.pane.panelResizable) panelResizable = current.panelResizable;
       watch.pane = current;
       if (changed || current.terminalMode) {
+        if (!watch.exclusive && changed && !current.terminalMode) {
+          const pending = watch.frames.filter((frame) => frame.seq > after);
+          if (pending.length && after >= (watch.frames[0]?.seq || 0) - 1) {
+            watch.pendingScreen = true;
+            return { seq: pending.at(-1).seq, data: Buffer.concat(pending.map((frame) => frame.chunk)).toString('base64'),
+              panelResizable, geometry: { cols: current.cols, rows: current.rows } };
+          }
+        }
         const previous = watch.modeFrame;
         const frame = await this.screen(watch, current);
-        if (changed || frame.initial !== previous) return frame;
+        if (changed || frame.initial !== previous) {
+          const pending = watch.frames.filter((item) => item.seq > after && item.seq <= frame.seq);
+          if (watch.exclusive && pending.length && after >= (watch.frames[0]?.seq || 0) - 1) {
+            watch.queuedScreen = frame;
+            return { seq: pending.at(-1).seq, data: Buffer.concat(pending.map((item) => item.chunk)).toString('base64'),
+              panelResizable, ...(changed && { geometry: { cols: current.cols, rows: current.rows } }) };
+          }
+          return frame;
+        }
       }
     }
     if (watch.pane.terminalMode) return { seq: watch.seq, data: '', panelResizable };
@@ -2659,11 +3107,33 @@ export class LocalNode {
     return {};
   }
 
-  async watchInput(id, data, { bracketed = false, submit = false, literal = false } = {}) {
+  terminalClientGuard(watch) {
+    const [server, start, , process] = watch.pane.key.split('.');
+    const ownClient = `#{&&:#{==:#{session_attached},1},#{==:#{session_attached_list},${watch.clientName}}}`;
+    // Callers target the verified pane ID. Check its server and process without
+    // a literal '%' that display-message can interpret as a time format.
+    const identity = `#{==:#{pid}/#{start_time}/#{pane_pid},${server}/${start}/${process}}`;
+    return `#{&&:${ownClient},${identity}}`;
+  }
+
+  exclusivePanelResizeAllowed(watch) {
+    return `#{&&:#{&&:#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}},#{!=:#{window-size},manual}},${this.terminalClientGuard(watch)}}`;
+  }
+
+  async guardedTerminalCommand(watch, pane, command) {
+    const result = await this.tmux(['if-shell', '-F', '-t', pane.pane, this.terminalClientGuard(watch),
+      `${command} ; display-message -p WORKBENCH_INPUT_OK`, 'display-message -p WORKBENCH_INPUT_BUSY']);
+    if (!result.includes('WORKBENCH_INPUT_OK')) throw new Failure(409, 'Another client attached or this terminal changed. Reopen it.', 'terminal_view_busy');
+  }
+
+  async watchInput(id, data, { bracketed = false, submit = false, literal = false, binary = false } = {}) {
     if (typeof data !== 'string' || (!data.length && !submit) || Buffer.byteLength(data) > 12_288) {
       throw new Failure(400, 'Terminal input exceeds the supported size.');
     }
     const watch = this.watchFor(id);
+    if (binary && (bracketed || submit || literal || data.length !== 6 || !/^\x1b\[M[\x20-\xff]{3}$/.test(data))) {
+      throw new Failure(400, 'Invalid terminal mouse report.');
+    }
     const paneKey = watch.pane.key;
     if (this.terminalControls.has(paneKey)) throw new Failure(409, 'The Agent terminal is already in use.');
     this.terminalControls.add(paneKey);
@@ -2673,25 +3143,163 @@ export class LocalNode {
       const control = keypress && /[\x00-\x1f\x7f]/.test(data);
       if (key || control) {
         const target = await this.verify(watch.pane);
-        if (key === 'Escape' && target.terminalMode) await this.cancelPaneMode(target, target.terminalMode);
-        else {
+        if (key === 'Escape' && target.terminalMode) {
+          if (watch.exclusive) {
+            const mode = `#{==:#{pane_mode},${target.terminalMode}}`;
+            await this.guardedTerminalCommand(watch, target, `if-shell -F -t ${target.pane} ${mode} ${tmuxArg('send-keys -t ' + target.pane + ' -X cancel')}`);
+          } else await this.cancelPaneMode(target, target.terminalMode);
+        } else {
           // Native input preserves every byte of a sequence. Paste quotes control characters.
-          const args = key ? [key] : ['-H', ...Array.from(Buffer.from(data), (byte) => byte.toString(16).padStart(2, '0'))];
-          await this.tmux(['send-keys', '-t', target.pane, ...args]);
+          const args = key ? [key] : ['-H', ...Array.from(Buffer.from(data, binary ? 'latin1' : 'utf8'), (byte) => byte.toString(16).padStart(2, '0'))];
+          if (watch.exclusive) await this.guardedTerminalCommand(watch, target, ['send-keys', '-t', target.pane, ...args].join(' '));
+          else await this.tmux(['send-keys', '-t', target.pane, ...args]);
         }
         if (target.terminalMode) watch.checked = 0;
-      } else await this.paste(watch.pane, Buffer.from(data), { bracketed: bracketed || submit, submit });
+      } else await this.paste(watch.pane, Buffer.from(data), { bracketed: bracketed || submit, submit, terminalWatch: watch });
       return {};
     } finally { this.terminalControls.delete(paneKey); }
   }
 
+  async prepareTerminalClient(watch, pane) {
+    if (watch.restoreHook) return true;
+    const pid = watch.stream.pid;
+    if (!Number.isSafeInteger(pid) || pid < 1 || !/^client-\d+$/.test(watch.clientName || '')) {
+      throw new Failure(409, 'The terminal client identity could not be verified. Reopen it.');
+    }
+    const index = 1_000_000_000 + pid % 1_000_000_000;
+    const hookName = `client-detached[${index}]`;
+    const ownerOption = '@workbench_web_view_owner';
+    const sizeOption = '@workbench_web_view_size';
+    const token = secret();
+    const policy = (await this.tmux(['show-options', '-wqv', '-t', pane.window, 'window-size'])).trim();
+    const effective = policy || (await this.tmux(['show-options', '-gv', 'window-size'])).trim();
+    const originalSize = (await this.tmux(['display-message', '-p', '-t', pane.pane, '#{window_width}x#{window_height}'])).trim();
+    if (!/^\d+x\d+$/.test(originalSize)) throw new Failure(409, 'The original tmux window size could not be verified.');
+    const [originalWidth, originalHeight] = originalSize.split('x').map(Number);
+    if (!['largest', 'smallest', 'manual', 'latest'].includes(effective)) throw new Failure(409, 'The tmux window size policy is unavailable.');
+    if (effective === 'manual') { watch.checked = 0; return false; }
+    const restorePolicy = policy ? `set-option -w -t ${pane.window} window-size ${policy}` : `set-option -wu -t ${pane.window} window-size`;
+    const unchanged = `#{&&:#{==:#{${ownerOption}},${token}},#{&&:#{==:#{window_width}x#{window_height},#{${sizeOption}}},#{&&:#{==:#{session_attached},0},#{==:#{window-size},${effective}}}}}`;
+    const restore = `resize-window -t ${pane.window} -x ${originalWidth} -y ${originalHeight} ; ${restorePolicy}`;
+    const cleanup = `set-hook -u -t ${tmuxArg(pane.session)} ${hookName} ; if-shell -F -t ${pane.pane} ${tmuxArg(unchanged)} ${tmuxArg(restore)} ; set-option -pqu -t ${pane.pane} ${ownerOption} ; set-option -pqu -t ${pane.pane} ${sizeOption}`;
+    const hook = `if-shell -F ${tmuxArg(`#{==:#{hook_client},${watch.clientName}}}`)} ${tmuxArg(cleanup)}`;
+    const guard = `#{&&:${panelResizeAllowed},#{&&:${this.terminalClientGuard(watch)},#{&&:#{==:#{${ownerOption}},},#{&&:#{==:#{${hookName}},},#{&&:#{==:#{window_width}x#{window_height},${originalSize}},#{==:#{window-size},${effective}}}}}}}`;
+    const install = `set-hook -t ${tmuxArg(pane.session)} ${hookName} ${tmuxArg(hook)} ; set-option -p -t ${pane.pane} ${ownerOption} ${token} ; set-option -p -t ${pane.pane} ${sizeOption} ${originalSize}`;
+    await this.tmux(['if-shell', '-F', '-t', pane.pane, guard, install]);
+    const owner = (await this.tmux(['show-options', '-pqv', '-t', pane.pane, ownerOption])).trim();
+    if (owner !== token) {
+      const own = (await this.tmux(['display-message', '-p', '-t', pane.pane, this.terminalClientGuard(watch)])).trim();
+      const current = await this.verify(watch.pane, undefined, true, true, watch);
+      if (own === '1' && !current.panelResizable) { watch.checked = 0; return false; }
+      throw new Failure(409, 'The tmux Session is in use or its size cannot be safely restored.', 'terminal_view_busy');
+    }
+    watch.restoreHook = { token, ownerOption, sizeOption, hookName };
+    return true;
+  }
+
+  async resizeTerminalClient(watch, pane, cols, rows) {
+    if (!await this.prepareTerminalClient(watch, pane) || watch.closed) return;
+    const windowFormat = '#{W:#{window_id}/#{window_width}/#{window_height}/#{window_active};}';
+    const snapshot = (await this.tmux(['display-message', '-p', '-t', pane.session, windowFormat])).trim();
+    // The session may inherit its default from the global option. The tmux
+    // format resolves both local and inherited values, just like the guard below.
+    const defaultSize = (await this.tmux(['display-message', '-p', '-t', pane.session, '#{default-size}'])).trim();
+    if (!/^\d+x\d+$/.test(defaultSize)) throw new Failure(409, 'The tmux default size could not be verified.');
+    const windows = snapshot.split(';').filter(Boolean).map((entry) => {
+      const [window, width, height, active] = entry.split('/');
+      if (!/^@\d+$/.test(window) || !/^\d+$/.test(width) || !/^\d+$/.test(height) || !/^[01]$/.test(active)) {
+        throw new Failure(409, 'The tmux window sizes could not be verified.');
+      }
+      return { window, width, height, active: active === '1' };
+    });
+    if (!windows.length || !windows.some((window) => window.active) || !windows.some((window) => window.window === pane.window)) {
+      throw new Failure(409, 'The tmux Session changed. Reopen the terminal.');
+    }
+    const target = windows.find((window) => window.window === pane.window);
+    const extraWidth = Number(target.width) - pane.cols;
+    const extraHeight = Number(target.height) - pane.rows;
+    if (extraWidth < 0 || extraWidth > 10 || extraHeight < 0 || extraHeight > 10) {
+      throw new Failure(409, 'The tmux window layout changed. Reopen the terminal.');
+    }
+    const windowCols = cols + extraWidth;
+    const windowRows = rows + extraHeight;
+    windows.sort((a, b) => Number(b.active) - Number(a.active));
+    const guard = `#{&&:${this.exclusivePanelResizeAllowed(watch)},#{&&:#{==:#{${watch.restoreHook.ownerOption}},${watch.restoreHook.token}},#{&&:#{==:#{pane_width}x#{pane_height},${pane.cols}x${pane.rows}},#{&&:#{==:${windowFormat},${snapshot}},#{==:#{default-size},${defaultSize}}}}}}`;
+    const preserve = windows.map(({ window, width, height }) => `refresh-client -t ${watch.clientName} -C ${window}:${width}x${height}`);
+    const resize = `set-option -p -t ${pane.pane} ${watch.restoreHook.sizeOption} ${windowCols}x${windowRows} ; refresh-client -t ${watch.clientName} -C ${pane.window}:${windowCols}x${windowRows}`;
+    const ok = 'WORKBENCH_VIEW_RESIZED';
+    const commands = [...preserve, `refresh-client -t ${watch.clientName} -C ${defaultSize}`,
+      ...(watch.requiresActiveSize ? [`refresh-client -t ${watch.clientName} -f !ignore-size`] : []), resize, `display-message -p ${ok}`].join(' ; ');
+    const result = await this.tmux(['if-shell', '-F', '-t', pane.pane, guard, commands, 'display-message -p WORKBENCH_VIEW_BUSY']);
+    if (!result.includes(ok)) {
+      // A split or linked window can appear after the initial check. Keep the
+      // view open if this client still owns the session; the next read will
+      // report that fitting is unavailable. Other clients remain a conflict.
+      const own = (await this.tmux(['display-message', '-p', '-t', pane.pane, this.terminalClientGuard(watch)])).trim();
+      const current = await this.verify(watch.pane, undefined, true, true, watch);
+      if (own === '1' && !current.panelResizable) { watch.checked = 0; return; }
+      throw new Failure(409, 'The tmux Session changed or another client attached. Reopen the terminal.', 'terminal_view_busy');
+    }
+    watch.checked = 0;
+  }
+
+  async watchScroll(id, direction, steps, x, y) {
+    const watch = this.watchFor(id);
+    if (!watch.exclusive || !['up', 'down'].includes(direction) || !Number.isInteger(steps) || steps < 1 || steps > 4
+        || !Number.isInteger(x) || !Number.isInteger(y)) throw new Failure(400, 'Invalid terminal scroll.');
+    if (this.terminalControls.has(watch.pane.key)) throw new Failure(409, 'The Agent terminal is already in use.');
+    this.terminalControls.add(watch.pane.key);
+    try {
+      const target = await this.verify(watch.pane, undefined, true, true);
+      if (x < 0 || y < 0 || x >= target.cols || y >= target.rows) throw new Failure(400, 'Invalid terminal scroll position.');
+      const [alternate, , , , standard, drag, move, sgr] = target.terminalFlags;
+      let command;
+      if (target.terminalMode) {
+        command = `send-keys -t ${target.pane} -X ${direction === 'up' ? 'scroll-up' : 'scroll-down'}`;
+      } else if ([standard, drag, move].includes('1')) {
+        const code = direction === 'up' ? 64 : 65;
+        const bytes = sgr === '1' ? Buffer.from(`\x1b[<${code};${x + 1};${y + 1}M`)
+          : (x < 223 && y < 223 ? Buffer.from([27, 91, 77, code + 32, x + 33, y + 33]) : null);
+        if (!bytes) throw new Failure(409, 'This terminal mouse mode cannot scroll at this position.');
+        command = `send-keys -t ${target.pane} -H ${[...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join(' ')}`;
+      } else if (alternate === '1') {
+        command = `send-keys -t ${target.pane} ${direction === 'up' ? 'Up' : 'Down'}`;
+      } else throw new Failure(409, 'This screen does not support interactive scrolling.');
+      const modes = `#{==:#{alternate_on}/#{mouse_standard_flag}/#{mouse_button_flag}/#{mouse_all_flag}/#{mouse_sgr_flag}/${target.terminalMode || ''},${alternate}/${standard}/${drag}/${move}/${sgr}/#{pane_mode}}`;
+      const guard = `#{&&:${this.terminalClientGuard(watch)},${modes}}`;
+      const result = await this.tmux(['if-shell', '-F', '-t', target.pane, guard,
+        [...Array(steps).fill(command), 'display-message -p WORKBENCH_SCROLL_OK'].join(' ; '), 'display-message -p WORKBENCH_SCROLL_BUSY']);
+      if (!result.includes('WORKBENCH_SCROLL_OK')) {
+        // The user or application may leave copy/mouse mode while a touch
+        // packet is queued. Drop that stale scroll without disconnecting the
+        // sole viewer; an actual client or identity change remains a conflict.
+        const own = (await this.tmux(['display-message', '-p', '-t', target.pane, this.terminalClientGuard(watch)])).trim();
+        if (own !== '1') throw new Failure(409, 'The terminal changed or another client attached. Reopen it.', 'terminal_view_busy');
+        watch.checked = 0;
+        return {};
+      }
+      if (target.terminalMode) watch.checked = 0;
+      return {};
+    } finally { this.terminalControls.delete(watch.pane.key); }
+  }
+
   async watchResize(id, cols, rows) {
     const watch = this.watchFor(id);
-    const pane = await this.verify(watch.pane, undefined, watch.sidePanel);
+    const pane = await this.verify(watch.pane, undefined, true, false, watch);
     if (!Number.isInteger(cols) || !Number.isInteger(rows)
          || cols < 24 || cols > 360 || rows < 6 || rows > 160) return {};
+    if (watch.exclusive) {
+      if (!pane.panelResizable) {
+        const own = (await this.tmux(['display-message', '-p', '-t', pane.pane, this.terminalClientGuard(watch)])).trim();
+        if (own !== '1') throw new Failure(409, 'Another client attached or this terminal changed. Reopen it.', 'terminal_view_busy');
+        watch.checked = 0;
+        return {};
+      }
+      if (pane.cols !== cols || pane.rows !== rows) await this.resizeTerminalClient(watch, pane, cols, rows);
+      return {};
+    }
     const resize = ['resize-window', '-t', pane.window, '-x', String(cols), '-y', String(rows)];
-    if (watch.sidePanel) {
+    {
       if (!pane.panelResizable || (pane.cols === cols && pane.rows === rows)) return {};
       // resize-window switches tmux to manual sizing. Reapply the prior policy
       // so a client that later attaches can size the window normally.
@@ -2704,7 +3312,7 @@ export class LocalNode {
       // window was split while the browser's resize was in flight.
       await this.tmux(['if-shell', '-F', '-t', pane.pane, panelResizeAllowed, [...resize, ';', ...restore].join(' ')]);
       watch.checked = 0;
-    } else if (pane.resizable) await this.tmux(resize);
+    }
     return {};
   }
 
@@ -2730,7 +3338,6 @@ export class LocalNode {
   async usage(refresh, automatic) {
     const cached = this.refreshedUsage = latestUsage(this.refreshedUsage);
     const now = Date.now();
-    let attempted = false;
     if (refresh && this.usageCommand) {
       const due = now >= this.nextUsageRefresh
         && (!cached || now - cached.updated_at * 1_000 >= usageRefreshInterval);
@@ -2742,24 +3349,35 @@ export class LocalNode {
             const previous = this.refreshedUsage;
             this.refreshedUsage = await saveUsage(previous?.updated_at >= snapshot.updated_at ? previous : snapshot);
           }).then(
-            () => { this.usageRefreshFailed = false; },
-            () => { this.usageRefreshFailed = true; },
+            () => { this.usageRefreshFailed = false; this.usageFailureReason = null; },
+            (error) => {
+              this.usageRefreshFailed = true;
+              const detail = String(error?.stderr || '');
+              this.usageFailureReason = error?.killed ? 'timeout'
+                : error?.code === 'ENOENT' || /can't open file|No such file or directory/i.test(detail) ? 'sampler_unavailable'
+                : /No Codex account quota|No valid quota windows/i.test(detail) ? 'no_quota'
+                : /timed out/i.test(detail) ? 'timeout'
+                : error?.message === 'Codex returned no quota snapshot.' || error instanceof SyntaxError ? 'invalid_response'
+                : 'authentication_or_upstream';
+            },
           ).finally(() => {
             this.nextUsageRefresh = Date.now() + usageRefreshInterval;
             this.refreshingUsage = null;
           });
       }
       if (this.refreshingUsage) {
-        attempted = true;
         await this.refreshingUsage;
       }
     }
     const latest = this.refreshedUsage = latestUsage(this.refreshedUsage);
-    if (!latest) return null;
+    if (!latest) return (this.usageRefreshFailed || !this.usageCommand) ? { refresh_failed: true, failure_reason: this.usageFailureReason || 'sampler_unavailable' } : null;
     const age = Date.now() - latest.updated_at * 1_000;
-    const stale = (refresh && (!this.usageCommand || (this.usageRefreshFailed && (attempted || age >= usageRefreshInterval))))
-      || age > usageMaxAge * 1_000;
-    return { ...latest, stale };
+    const refreshFailed = !this.usageCommand || this.usageRefreshFailed;
+    const limits = latest.payload.rate_limits;
+    const resetExpired = [limits.primary, limits.secondary, limits.individual_limit].some((window) =>
+      Number.isFinite(window?.resets_at) && window.resets_at > 0 && Date.now() > (window.resets_at + 60) * 1_000);
+    const stale = refreshFailed || resetExpired || age > usageMaxAge * 1_000;
+    return { ...latest, stale, ...(resetExpired ? { reset_expired: true } : {}), ...(refreshFailed ? { refresh_failed: true, failure_reason: this.usageFailureReason || 'sampler_unavailable' } : {}) };
   }
 
   request(method, args) {
@@ -2772,8 +3390,11 @@ export class LocalNode {
       case 'pin': return this.pin(args);
       case 'acknowledge-done': return this.acknowledgeDone(args);
       case 'close-target': return this.closeTarget(args);
+      case 'rename-agent': return this.renameAgent(args);
       case 'sidebar-sort': return this.setSort(args.sort);
       case 'launch-options': return this.launchOptions(args);
+      case 'direction-executor-defaults': return this.directionExecutorDefaults(args);
+      case 'executor-selection': return this.executorSelection(args);
       case 'kanban-call': return this.kanbanCall(args);
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
@@ -2825,17 +3446,20 @@ export class LocalNode {
       case 'slash-command': return this.slashCommand(args);
       case 'exit-terminal-mode': return this.exitTerminalMode(args);
       case 'create': return this.create(args.split, args.session, args.anchor);
+      case 'sidebar-shell': return this.sidebarShell(args);
       case 'create-session': return this.createSession(args.name);
-      case 'open': return this.watchOpen(args.pane, args.sidePanel === true);
+      case 'open': return this.watchOpen(args.pane, args.sidePanel === true, args.exclusive === true);
       case 'read': return this.watchRead(args.watch, args.after);
       case 'input': {
         const submit = args.submit === true && typeof args.data === 'string' && args.data.endsWith('\r');
         const data = submit ? args.data.slice(0, -1) : args.data;
-        return this.watchInput(args.watch, data, { bracketed: args.bracketed === true, submit, literal: args.literal === true });
+        return this.watchInput(args.watch, data, { bracketed: args.bracketed === true, submit,
+          literal: args.literal === true, binary: args.binary === true });
       }
       case 'resize': return this.watchResize(args.watch, args.cols, args.rows);
+      case 'scroll': return this.watchScroll(args.watch, args.direction, args.steps, args.x, args.y);
       case 'close': return this.watchClose(args.watch);
-      case 'usage': return this.usage(args.refresh, args.automatic);
+      case 'usage': return args.provider ? this.providerUsage.read(args.provider, args.refresh, this.env) : this.usage(args.refresh, args.automatic);
       default: throw unsupportedNodeOperation();
     }
   }

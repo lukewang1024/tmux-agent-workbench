@@ -1,5 +1,13 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
+function recordStateBadge(label) {
+  const badge = make('span', 'record-state');
+  badge.setAttribute('aria-hidden', 'true');
+  if (label) badge.dataset.tooltip = label;
+  badge.append(make('span', 'state-dot'));
+  return badge;
+}
+
 // A list can replace its rows while the user has focus in an action menu.
 // Capture the stable control key before removing the old invoker.
 export function preserveRecordListFocus(root, dismissMenu, fallback) {
@@ -7,7 +15,7 @@ export function preserveRecordListFocus(root, dismissMenu, fallback) {
   const focused = invoker || document.activeElement;
   const key = root.contains(focused) ? focused.dataset.listItemFocus : undefined;
   return () => {
-    if (!key || focused.isConnected) return;
+    if (!key) return;
     const active = document.activeElement;
     if (active && active !== document.body && active !== document.documentElement) return;
     const control = root.querySelector('[data-list-item-focus="' + CSS.escape(key) + '"]') || fallback;
@@ -17,7 +25,7 @@ export function preserveRecordListFocus(root, dismissMenu, fallback) {
 
 export function recordListItem({
   className = '', openClass = '', title, subtitle, detail, icon, open, href, current,
-  state, grip, menu, disclosure, expanded, focusId,
+  state, grip, menu, disclosure, expanded, focusId, menuChoice,
 }) {
   const row = make('div', 'record-row ' + className);
   const primary = href ? make('a', 'record-open ' + openClass) : button('', 'record-open ' + openClass, open);
@@ -25,14 +33,14 @@ export function recordListItem({
     primary.href = href;
     primary.addEventListener('click', (event) => {
       if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-      event.preventDefault();
-      open(event);
+      if (open(event) !== false) event.preventDefault();
     });
   }
   if (current) primary.setAttribute('aria-current', 'true');
+  if (menuChoice) primary.dataset.menuChoice = '';
   if (typeof expanded === 'boolean') primary.setAttribute('aria-expanded', String(expanded));
   if (focusId) primary.dataset.listItemFocus = focusId;
-  primary.dataset.tooltipOverflow = '.record-copy b, .agent-meta';
+  primary.dataset.tooltipOverflow = '.record-copy b, .agent-meta, .agent-meta-context';
   const copy = make('span', 'record-copy');
   copy.append(make('b', '', title));
   if (subtitle) copy.append(typeof subtitle === 'string' ? make('span', 'agent-meta', subtitle) : subtitle);
@@ -51,20 +59,16 @@ export function recordListItem({
       handle.type = 'button';
       handle.setAttribute('aria-label', grip.label);
       handle.setAttribute('aria-description', grip.description);
+      handle.setAttribute('aria-haspopup', 'dialog');
+      handle.setAttribute('aria-expanded', 'false');
       handle.append(glyph('grip'));
       actions.append(handle);
       if (focusId) handle.dataset.listItemFocus = focusId + '/grip';
     }
     if (state) {
       row.style.setProperty('--state-color', state.color);
-      const badge = make('span', 'record-state');
-      badge.setAttribute('aria-hidden', 'true');
-      badge.append(make('span', 'state-dot'));
-      actions.append(badge);
-      if (state.label) {
-        badge.dataset.tooltip = state.label;
-        primary.append(make('span', 'sr-only', state.label));
-      }
+      actions.append(recordStateBadge(state.label));
+      if (state.label) primary.append(make('span', 'sr-only', state.label));
     }
     row.append(actions);
     menu?.(row, actions);

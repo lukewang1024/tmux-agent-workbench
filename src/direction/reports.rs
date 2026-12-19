@@ -29,6 +29,18 @@ fn path(paths: &Paths, server: &ServerIdentity) -> PathBuf {
         .join(format!("{}.json", server.key))
 }
 
+pub(super) fn pending_for(
+    paths: &Paths,
+    server: &ServerIdentity,
+    thread: Uuid,
+    pane: &str,
+) -> Result<bool, String> {
+    let reports: Pending = state_file::read(&path(paths, server))?;
+    Ok(reports
+        .values()
+        .any(|report| report.thread == Some(thread) || report.pane == pane))
+}
+
 pub fn stage_report(paths: &Paths, server: &ServerIdentity, message: &str) -> Result<(), String> {
     validate_message(message)?;
     let caller = require_caller(paths, server)?;

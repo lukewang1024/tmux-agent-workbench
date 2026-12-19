@@ -11,7 +11,7 @@ const readerOrigins = ['https://web.dev', 'https://' + webDevMirror];
 const githubSections = new Set(['apps', 'collections', 'features', 'marketplace', 'orgs', 'settings', 'topics']);
 
 // Browser-only rules apply to the domain and all of its subdomains.
-const browserOnlyDomains = ['feishu.cn', 'larkoffice.com', 'larksuite.com'];
+const browserOnlyDomains = ['feishu.cn', 'feishuapp.cn', 'larkoffice.com', 'larksuite.com', 'cloud.bytedance.net'];
 const previewAllowlist = new Map([
   [githubOrigin, githubSource],
   [githubDocsOrigin, githubDocsSource],

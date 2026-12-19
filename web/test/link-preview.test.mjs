@@ -86,6 +86,9 @@ test('browser-only domains and their subdomains bypass previews in every mode', 
   for (const address of [
     'https://team.larkoffice.com/wiki/example?from=chat#heading',
     'https://team.feishu.cn/docx/example',
+    'https://bytedance.feishuapp.cn/baseapp/example',
+    'https://cloud.bytedance.net/goofy/channel/example',
+    'https://nested.cloud.bytedance.net/',
     'https://team.larksuite.com/docs/example',
     'https://larkoffice.com/',
     'https://nested.team.feishu.cn/sheets/example',
@@ -98,6 +101,8 @@ test('browser-only domains and their subdomains bypass previews in every mode', 
   for (const address of [
     'https://team.larkoffice.com.example/wiki/example',
     'https://otherlarkoffice.com/wiki/example',
+    'https://feishuapp.cn.example/',
+    'https://notcloud.bytedance.net/',
     'https://example.org/wiki/example',
   ]) {
     assert.deepEqual(linkPreviewSource(new URL(address), 'iframe'), { kind: 'iframe' });
