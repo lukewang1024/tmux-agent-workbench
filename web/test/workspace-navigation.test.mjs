@@ -5534,20 +5534,30 @@ test('the main Terminal keeps a wrapped history line through resize snapshots', 
       return buffer?.getLine(buffer.baseY)?.translateToString(true) === label;
     }, 'Repaint ' + count);
     await waitForRepaint(1);
+    await page.waitForFunction(() => !document.querySelector('#term-screen').hasAttribute('data-resize-pending'));
+    await settleTerminalLayout(page);
     terminalSocket.send(JSON.stringify({ data: base64('\x1b[2J\x1b[H' + output.join('\r\n') + '\r\nHistory ready') }));
     await page.waitForFunction(() => {
       const buffer = window.testTerminal.buffer.active;
       return buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true) === 'History ready';
     });
     await settleTerminalLayout(page);
-    await page.waitForFunction(() => {
-      const terminal = window.testTerminal;
-      if (terminal.buffer.active.viewportY === 80) return true;
-      terminal.scrollToLine(80);
-    });
-    await settleTerminalLayout(page);
-    const anchor = (await screen.evaluate(lastVisibleTerminalRow))?.match(/row-\d{3}/)?.[0];
-    assert.match(anchor, /^row-\d{3}$/);
+    await screen.hover();
+    await page.mouse.wheel(0, -120);
+    const anchor = await t.waitFor(async () => {
+      await page.evaluate(() => {
+        const terminal = window.testTerminal;
+        terminal.scrollToLine(Math.floor(terminal.buffer.active.baseY / 2));
+      });
+      await settleTerminalLayout(page);
+      assert.ok(await page.evaluate(() => {
+        const buffer = window.testTerminal.buffer.active;
+        return buffer.viewportY < buffer.baseY - 40;
+      }), 'expected a viewport well above the live grid');
+      const row = await screen.evaluate(lastVisibleTerminalRow);
+      assert.match(row || '', /row-\d{3}/);
+      return row.match(/row-\d{3}/)[0];
+    }, { timeout: 4000, interval: 50 });
     for (const dimensions of [{ width: 920, height: 680 }, { width: 1600, height: 930 }]) {
       const nextRepaint = resizeCount + 1;
       await page.setViewportSize(dimensions);
