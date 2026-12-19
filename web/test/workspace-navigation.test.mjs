@@ -2327,9 +2327,13 @@ for (const mobile of [false, true]) {
       assert.equal(await input.inputValue(), '  ' + message + '  ');
       assert.deepEqual(writes, []);
       if (mobile) {
-        const nativeEdit = await input.evaluate((element) => element.dispatchEvent(new InputEvent('beforeinput', {
-          inputType: 'insertLineBreak', cancelable: true,
-        })));
+        const nativeEdit = await input.evaluate(async (element) => {
+          // Model a separate phone keyboard action after the Shift+Enter task.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          return element.dispatchEvent(new InputEvent('beforeinput', {
+            inputType: 'insertLineBreak', cancelable: true,
+          }));
+        });
         assert.equal(nativeEdit, false);
       }
       else await input.press('Enter');
