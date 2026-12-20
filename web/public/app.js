@@ -1104,13 +1104,9 @@ function themeColor(value) {
 
 function stateColor(state, machine) {
   const palette = machine?.palette;
-  if (!palette) return themeColor(machine?.sidebar?.colors?.[state]);
-  const role = palette.roles?.[stateRoles[state]];
-  if (palette.appearance === appearance() || Number.isInteger(role)) {
-    const color = themeColor(role);
-    if (color) return color;
-  }
-  return palette.full ? themeColor(stateAnsi[state]) : '';
+  if (!palette || palette.appearance !== appearance()) return themeColor(stateAnsi[state]);
+  const color = themeColor(palette.roles?.[stateRoles[state]]);
+  return color || (palette.full ? themeColor(stateAnsi[state]) : '');
 }
 
 function paintPalette() {
