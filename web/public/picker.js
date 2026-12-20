@@ -12,7 +12,8 @@ export function mountPicker(dialog, { root, choice }) {
   const title = dialog.querySelector('#picker-title');
   const list = dialog.querySelector('#picker-options');
 
-  function setPicker(trigger, label, options, value, update, { selectFirst = true, placeholder = label } = {}) {
+  function setPicker(trigger, label, options, value, update, { selectFirst = true, placeholder = label, wrap = false } = {}) {
+    if (!options.length && sheet.invoker === trigger) sheet.close();
     const selected = options.find((option) => option.value === value) ?? (selectFirst ? options[0] : undefined);
     const text = selected?.label ?? placeholder;
     trigger.type = 'button';
@@ -20,6 +21,7 @@ export function mountPicker(dialog, { root, choice }) {
     trigger.disabled = !options.length;
     trigger.setAttribute('aria-haspopup', 'dialog');
     trigger.setAttribute('aria-controls', dialog.id);
+    if (!trigger.hasAttribute('aria-expanded')) trigger.setAttribute('aria-expanded', 'false');
     trigger.setAttribute('aria-label', text === label ? label : label + ' · ' + text);
     trigger.dataset.tooltipOverflow = '.picker-value';
     if (trigger.textContent !== text) {
@@ -34,11 +36,14 @@ export function mountPicker(dialog, { root, choice }) {
         if (option.group && option.group !== group) list.append(make('h3', 'subheading', option.group));
         group = option.group;
         const row = choice(option.label, option.detail || '', () => {
+          if (option.disabled || trigger.disabled) return;
           sheet.close();
           if (option.value === trigger.value) return;
-          setPicker(trigger, label, options, option.value, update, { selectFirst, placeholder });
+          setPicker(trigger, label, options, option.value, update, { selectFirst, placeholder, wrap });
           update?.(option.value);
         });
+        row.disabled = Boolean(option.disabled);
+        row.toggleAttribute('data-wrap', wrap);
         row.setAttribute('aria-current', String(option.value === trigger.value));
         list.append(row);
       }

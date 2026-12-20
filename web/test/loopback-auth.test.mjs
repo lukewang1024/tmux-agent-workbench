@@ -29,6 +29,7 @@ async function fixture(t, origin, listen = '127.0.0.1:0', options = {}) {
       return { revision: args.revision + 1, state: args.state };
     },
     cleanup() {}, close() {}, request(method, args) {
+      if (method === 'launch-options') return { executorLaunchProfile: true };
       requests.push({ method, args });
       if (method === 'open') return { watch: 'fixture', initial: 'QQ==', seq: 0, rows: 24, cols: 80 };
       if (method === 'read') return { seq: args.after };
@@ -400,9 +401,14 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   assert.equal((await post('/api/usage?automatic=1', view, {})).status, 403);
   assert.equal((await http(port, '/api/usage', { headers: operate })).status, 403);
   assert.equal((await post('/api/usage?automatic=1', { Cookie: cookies['local-operator-key'], Origin: origin }, {})).status, 200);
+  assert.equal((await post('/api/usage?provider=agy', view, {})).status, 403);
+  assert.equal((await post('/api/usage?provider=traex', operate, {})).status, 403);
+  assert.equal((await post('/api/usage?provider=unknown', { Cookie: cookies['local-operator-key'], Origin: origin }, {})).status, 400);
+  assert.equal((await post('/api/usage?provider=agy&node=paired-1&automatic=1', { Cookie: cookies['local-operator-key'], Origin: origin }, {})).status, 200);
   assert.deepEqual(requests.filter(({ method }) => method === 'usage'), [
     { method: 'usage', args: { refresh: false } },
     { method: 'usage', args: { refresh: true, automatic: true } },
+    { method: 'usage', args: { refresh: true, automatic: true, provider: 'agy' } },
   ]);
   const sensitive = 'private test data';
   const correction = { revision: 3, state: 'done', note: 'Verified the result' };
@@ -436,13 +442,38 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
 
   const denied = await upgrade(port, terminalPath + '&node=paired-1', { origin, headers: view });
   assert.equal(denied, 403);
-  const terminal = await upgrade(port, terminalPath, { origin, headers: view });
-  t.after(() => terminal.ws.terminate());
+  const controller = await upgrade(port, terminalPath, { origin, headers: administrator });
+  const terminal = await upgrade(port, terminalPath + '&control=1', { origin, headers: view });
+  t.after(() => { controller.ws.terminate(); terminal.ws.terminate(); });
   assert.ok(terminal.ws instanceof WebSocket);
-  await terminal.initial;
+  const initial = JSON.parse(await terminal.initial);
+  assert.equal(initial.canControl, false);
+  assert.equal(initial.control, null);
+  const occupied = once(terminal.ws, 'message', { signal: AbortSignal.timeout(2000) });
+  await useTerminal(controller);
+  const { control } = JSON.parse((await occupied)[0]);
+  assert.match(control, /^[0-9a-f-]{36}$/);
   const receipt = once(terminal.ws, 'message', { signal: AbortSignal.timeout(2000) });
-  terminal.ws.send(JSON.stringify({ type: 'take' }));
+  terminal.ws.send(JSON.stringify({ type: 'take', takeover: control }));
   assert.match(JSON.parse((await receipt)[0]).error, /passkey/);
+
+  const operator = await upgrade(port, terminalPath + '&control=1', {
+    origin, headers: { Cookie: cookies['local-operator-key'], Origin: origin },
+  });
+  t.after(() => operator.ws.terminate());
+  assert.equal(JSON.parse(await operator.initial).control, control);
+  async function take(fields) {
+    const response = once(operator.ws, 'message', { signal: AbortSignal.timeout(2000) });
+    operator.ws.send(JSON.stringify({ type: 'take', ...fields }));
+    return JSON.parse((await response)[0]);
+  }
+  assert.equal((await take({})).code, 'terminal_input_busy');
+  assert.equal((await take({ takeover: 'stale control' })).code, 'terminal_control_changed');
+  const revoked = once(controller.ws, 'message', { signal: AbortSignal.timeout(2000) });
+  const next = await take({ takeover: control });
+  assert.equal(next.writable, true);
+  assert.notEqual(next.control, control);
+  assert.deepEqual(JSON.parse((await revoked)[0]), { writable: false });
 
   const closed = once(terminal.ws, 'close', { signal: AbortSignal.timeout(2000) });
   const result = await post('/api/passkeys/access', { Cookie: cookie, Origin: origin }, {

@@ -62,7 +62,7 @@ pub enum Tool {
     Dsh,
 }
 impl Tool {
-    fn native_replacement(self) -> Option<Self> {
+    pub(crate) fn native_replacement(self) -> Option<Self> {
         match self {
             Self::ClaudeTrae => Some(Self::Claude),
             Self::OpencodeTrae => Some(Self::Opencode),
@@ -71,7 +71,7 @@ impl Tool {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
@@ -118,13 +118,13 @@ impl Tool {
         )
     }
 
-    fn efforts(self) -> &'static [&'static str] {
+    pub(crate) fn efforts(self) -> &'static [&'static str] {
         match self {
             Self::Codex | Self::Traex => &[
                 "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
             ],
             Self::Claude => &["low", "medium", "high", "xhigh", "max"],
-            Self::Antigravity => &["low", "medium", "high"],
+            Self::Antigravity => &["none", "low", "medium", "high", "xhigh", "max"],
             Self::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
             Self::ClaudeTrae | Self::Opencode | Self::OpencodeTrae | Self::PiTrae | Self::Dsh => {
                 &[]
@@ -257,6 +257,10 @@ pub struct MenuOptions {
     pub model: Option<String>,
     #[arg(long, hide = true)]
     pub effort: Option<String>,
+    #[arg(long, hide = true, value_enum)]
+    dispatch_tier: Option<crate::kanban::DispatchTier>,
+    #[arg(long, hide = true)]
+    dispatch_auto: bool,
     #[arg(long, hide = true, value_enum, default_value = "agent")]
     launch_target: LaunchTarget,
     #[arg(long, hide = true, value_parser = decode_callback_text)]
@@ -314,6 +318,15 @@ impl MenuOptions {
         }
         if let Some(effort) = &self.effort {
             route.push_str(&format!(" --effort={}", shell_quote(effort)));
+        }
+        if let Some(tier) = self.dispatch_tier {
+            route.push_str(&format!(
+                " --dispatch-tier {}",
+                tier.to_possible_value().unwrap().get_name()
+            ));
+        }
+        if self.dispatch_auto {
+            route.push_str(" --dispatch-auto");
         }
         if self.from_menu {
             route.push_str(" --from-menu");
@@ -391,6 +404,12 @@ pub struct LaunchSettings {
     panes: bool,
     #[serde(skip_serializing_if = "is_false")]
     show_model_status: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch_tier: Option<crate::kanban::DispatchTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch_reason: Option<String>,
+    #[serde(skip)]
+    executor_selection: Option<crate::direction::executor_defaults::Selection>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -469,7 +488,11 @@ impl LaunchSettings {
                 || (options.tool == Tool::Codex && options.yolo))
                 .then_some(options.yolo),
             panes: options.preset.is_team() && options.panes,
-            show_model_status: false,
+            show_model_status: options.launch_target == LaunchTarget::Executor
+                && options.tool == Tool::Codex,
+            dispatch_tier: options.dispatch_tier,
+            dispatch_reason: None,
+            executor_selection: None,
         }
     }
 
@@ -481,6 +504,7 @@ impl LaunchSettings {
             recommendation: self.recommendation.clone(),
             model: self.model.clone(),
             effort: self.effort.clone(),
+            dispatch_tier: self.dispatch_tier,
             no_fast: self.no_fast,
             speed: self.speed,
             yolo: self.yolo.unwrap_or(false),
@@ -561,6 +585,138 @@ impl LaunchSettings {
 
     pub(crate) fn uses_codex(&self) -> bool {
         self.tool == Tool::Codex
+    }
+
+    pub(crate) fn executor_codex_profile(&self) -> Option<crate::kanban::routing::Profile> {
+        if self.tool != Tool::Codex {
+            return None;
+        }
+        Some(crate::kanban::routing::Profile {
+            cli: "codex".into(),
+            model: self.model.clone()?,
+            effort: self.effort.clone()?,
+            speed: self
+                .speed
+                .map(|speed| speed.name())
+                .unwrap_or("standard")
+                .into(),
+        })
+    }
+
+    pub(crate) fn executor_live_profile(&self) -> Option<crate::kanban::routing::Profile> {
+        if !matches!(
+            self.tool,
+            Tool::Traex | Tool::Claude | Tool::Antigravity | Tool::Dsh | Tool::Pi | Tool::Opencode
+        ) {
+            return None;
+        }
+        Some(crate::kanban::routing::Profile {
+            cli: self.tool.name().into(),
+            model: self.model.clone().unwrap_or_default(),
+            effort: self.effort.clone().unwrap_or_default(),
+            speed: String::new(),
+        })
+    }
+
+    pub(crate) fn executor_live_runtime_available() -> bool {
+        let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());
+        executable(&node)
+    }
+
+    pub(crate) fn executor_live_permission(&self) -> Option<&'static str> {
+        (self.tool == Tool::Traex && self.yolo == Some(true)).then_some("full-access")
+    }
+
+    pub(crate) fn with_executor_status(mut self) -> Self {
+        if self.tool == Tool::Codex {
+            self.show_model_status = true;
+        }
+        self
+    }
+
+    pub(crate) fn with_executor_selection(
+        mut self,
+        selection: crate::direction::executor_defaults::Selection,
+    ) -> Self {
+        self.executor_selection = Some(selection);
+        self
+    }
+
+    pub(crate) fn executor_selection(
+        &self,
+    ) -> Option<&crate::direction::executor_defaults::Selection> {
+        self.executor_selection.as_ref()
+    }
+
+    pub(crate) fn with_dispatch_context(
+        mut self,
+        tier: crate::kanban::DispatchTier,
+        reason: Option<&str>,
+    ) -> Self {
+        self.dispatch_tier = Some(tier);
+        self.dispatch_reason = reason.map(str::to_owned);
+        self
+    }
+
+    pub(crate) fn dispatch_context(&self) -> (crate::kanban::DispatchTier, &str) {
+        let tier = self
+            .dispatch_tier
+            .unwrap_or(crate::kanban::DispatchTier::Terra);
+        let reason = self
+            .dispatch_reason
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(if self.dispatch_tier.is_some() {
+                "Tier selected at launch"
+            } else {
+                "Default recommendation for ordinary engineering"
+            });
+        (tier, reason)
+    }
+
+    pub(crate) fn explicit_dispatch_tier(&self) -> Option<crate::kanban::DispatchTier> {
+        self.dispatch_tier
+    }
+
+    pub(crate) fn validate_executor_launch(&self) -> std::result::Result<(), String> {
+        if self.dispatch_reason.as_ref().is_some_and(|reason| {
+            reason.trim().is_empty() || reason.len() > 1000 || reason.chars().any(char::is_control)
+        }) {
+            return Err(
+                "Enter a dispatch reason of up to 1000 bytes without control characters".into(),
+            );
+        }
+        if self.tool.native_replacement().is_some() {
+            return Err(
+                "The selected CLI is unavailable for new Executors; choose an available CLI".into(),
+            );
+        }
+        self.direction_available()
+            .map_err(|error| error.to_string())?;
+        self.direction_argv("", "")
+            .map_err(|error| error.to_string())?;
+        if self.tool != Tool::Codex {
+            return Ok(());
+        }
+        let model = self
+            .model
+            .as_ref()
+            .ok_or("Choose a Codex model for the Executor")?;
+        let effort = self
+            .effort
+            .as_ref()
+            .ok_or("Choose a thinking level for the Executor")?;
+        let speed = self.speed.map(|speed| speed.name()).unwrap_or("standard");
+        if self.speed.is_none() && !self.no_fast {
+            return Err("Choose an explicit Codex speed for the Executor".into());
+        }
+        crate::kanban::routing::validate_launch_profile(&crate::kanban::routing::Profile {
+            cli: "codex".into(),
+            model: model.clone(),
+            effort: effort.clone(),
+            speed: speed.into(),
+        })?;
+        Ok(())
     }
 
     pub(crate) fn direction_argv(&self, thread: &str, prompt: &str) -> Result<Vec<String>> {
@@ -684,6 +840,38 @@ impl LaunchSettings {
         Ok(())
     }
 
+    pub(crate) fn antigravity_continuation(
+        paths: &Paths,
+        workbench_id: &str,
+        native_id: &str,
+    ) -> Result<Vec<String>> {
+        let directory = paths.state_dir.join("agy-acp");
+        install_terminal_helper(
+            &directory,
+            "acp-session.mjs",
+            include_bytes!("../web/acp-session.mjs"),
+        )?;
+        let terminal = install_terminal_helper(
+            &directory,
+            "terminal.mjs",
+            include_bytes!("../web/acp-workbench-terminal.mjs"),
+        )?;
+        let options = serde_json::json!({
+            "core": std::env::current_exe()?,
+            "resume": {"workbenchId": workbench_id, "nativeId": native_id},
+        });
+        Ok(vec![
+            "node".into(),
+            terminal
+                .to_str()
+                .ok_or("invalid Workbench ACP helper path")?
+                .into(),
+            "agy".into(),
+            String::new(),
+            options.to_string(),
+        ])
+    }
+
     pub(crate) fn bind_direction_session(
         &self,
         paths: &Paths,
@@ -787,7 +975,26 @@ impl LaunchSettings {
 
     pub(crate) fn for_dispatch(
         profile: &crate::kanban::routing::Profile,
+        tier: crate::kanban::DispatchTier,
     ) -> std::result::Result<Self, String> {
+        let tool = launch_tools()
+            .find(|tool| tool.name() == profile.cli)
+            .ok_or_else(|| format!("Unknown Executor CLI {}. Choose a native CLI.", profile.cli))?;
+        if tool != Tool::Codex {
+            if !profile.speed.is_empty() {
+                return Err(
+                    "The selected Executor CLI does not support Codex speed settings.".into(),
+                );
+            }
+            return Ok(Self {
+                tool,
+                model: (!profile.model.is_empty()).then(|| profile.model.clone()),
+                effort: (!profile.effort.is_empty()).then(|| profile.effort.clone()),
+                yolo: (tool == Tool::Traex).then_some(false),
+                dispatch_tier: Some(tier),
+                ..Self::default()
+            });
+        }
         let speed = match profile.speed.as_str() {
             "standard" => None,
             "fast" => Some(CodexSpeed::Fast),
@@ -805,9 +1012,34 @@ impl LaunchSettings {
             no_fast: speed.is_none(),
             speed,
             show_model_status: true,
+            dispatch_tier: Some(tier),
             yolo: Some(true),
             ..Self::default()
         })
+    }
+
+    pub(crate) fn for_recovery(
+        profile: &crate::kanban::routing::Profile,
+        native_id: &str,
+    ) -> std::result::Result<Vec<String>, String> {
+        let settings = Self::for_dispatch(profile, crate::kanban::DispatchTier::Terra)?;
+        if settings.tool != Tool::Codex {
+            return settings
+                .direction_argv(native_id, "")
+                .map_err(|error| error.to_string());
+        }
+        // Set model controls before resume. Recovery uses the CLI's established
+        // permission settings, independently of Workbench's fresh launch preset.
+        let options = settings.options(&MenuOptions::default());
+        let mut args = vec![
+            "codex".into(),
+            "-c".into(),
+            r#"tui.status_line=["model-with-reasoning"]"#.into(),
+        ];
+        args.extend(configured_model_args(&options).map_err(|error| error.to_string())?);
+        args.extend(codex_speed_config(&options));
+        args.extend(["resume".into(), native_id.into()]);
+        Ok(args)
     }
 
     pub fn remember_direction_launch(&self, paths: &Paths, executor: bool) {
@@ -2074,6 +2306,12 @@ fn actions(
                     kind,
                     MenuOptions {
                         effort: effort.map(str::to_owned),
+                        dispatch_tier: if options.dispatch_auto {
+                            None
+                        } else {
+                            options.dispatch_tier
+                        },
+                        dispatch_auto: false,
                         ..options.at(View::Configure)
                     },
                 ));
@@ -2100,6 +2338,30 @@ fn actions(
                     kind,
                     options.at(View::DirectionTool),
                 ));
+                if options.launch_target == LaunchTarget::Executor {
+                    if options.dispatch_auto && options.dispatch_tier.is_none() {
+                        actions.push(Action::note(tr("Automatic task grading", "自动任务分级")));
+                    }
+                    for (tier, label, key) in [
+                        (crate::kanban::DispatchTier::Luna, "Luna", '1'),
+                        (crate::kanban::DispatchTier::Terra, "Terra", '2'),
+                        (crate::kanban::DispatchTier::Sol, "Sol", '3'),
+                    ] {
+                        let mut next = options.at(View::Configure);
+                        next.dispatch_tier = Some(tier);
+                        next.dispatch_auto = true;
+                        actions.push(nav(
+                            &format!("executor-tier:{label}"),
+                            &choice_label(
+                                label,
+                                options.dispatch_auto && options.dispatch_tier == Some(tier),
+                            ),
+                            key,
+                            kind,
+                            next,
+                        ));
+                    }
+                }
             } else {
                 actions.push(Action::note(&context.cwd));
             }
@@ -2309,6 +2571,12 @@ fn actions(
                     kind,
                     MenuOptions {
                         yolo: !options.yolo,
+                        dispatch_tier: if options.dispatch_auto {
+                            None
+                        } else {
+                            options.dispatch_tier
+                        },
+                        dispatch_auto: false,
                         launch_error: None,
                         ..options.at(View::Configure)
                     },
@@ -2328,6 +2596,12 @@ fn actions(
                         MenuOptions {
                             speed: Some(speed),
                             no_fast: false,
+                            dispatch_tier: if options.dispatch_auto {
+                                None
+                            } else {
+                                options.dispatch_tier
+                            },
+                            dispatch_auto: false,
                             launch_error: None,
                             ..options.at(View::Configure)
                         },
@@ -2345,6 +2619,12 @@ fn actions(
                     kind,
                     MenuOptions {
                         yolo: !options.yolo,
+                        dispatch_tier: if options.dispatch_auto {
+                            None
+                        } else {
+                            options.dispatch_tier
+                        },
+                        dispatch_auto: false,
                         launch_error: None,
                         ..options.at(View::Configure)
                     },
@@ -3316,7 +3596,7 @@ fn summary_lines(config: &serde_json::Value, team: bool) -> Result<Vec<String>> 
     Ok(lines)
 }
 
-fn parse_launch_model(input: &str) -> std::result::Result<String, String> {
+pub(crate) fn parse_launch_model(input: &str) -> std::result::Result<String, String> {
     let model = input.strip_suffix("[1m]").unwrap_or(input);
     if model.is_empty()
         || input.len() > 128
@@ -3523,6 +3803,12 @@ fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, opti
                     recommendation: None,
                     model: None,
                     effort: None,
+                    dispatch_tier: if options.dispatch_auto {
+                        None
+                    } else {
+                        options.dispatch_tier
+                    },
+                    dispatch_auto: false,
                     launch_error: None,
                     ..options.at(View::Configure)
                 }
@@ -3551,6 +3837,8 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
                 "name": tool.label(),
                 "efforts": tool.efforts(),
                 "managed": tool.supports_direction(),
+                "executorVerifiedLaunch": tool == Tool::Codex
+                    || tool == Tool::Antigravity && crate::direction::verified_antigravity_launch(),
                 "team": Preset::Team.available(tool),
                 "scenes": Scene::choices(tool).iter().map(|(scene, _)| scene).collect::<Vec<_>>(),
             });
@@ -3569,6 +3857,10 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
     serde_json::json!({
         "providers": providers,
         "dispatchRouting": true,
+        "executorLaunchProfile": true,
+        "directionExecutorDefaults": true,
+        "agentTeamDispatch": crate::direction::executor_defaults::capabilities(),
+        "dispatchPolicy": crate::kanban::routing::Policy::load(paths).ok(),
         "recommendations": codex_radar_menu_recommendations().into_iter().filter_map(|entry| {
             let id = entry.get("id")?.as_str()?;
             let label = entry.get("label")?.as_str()?;
@@ -4049,41 +4341,60 @@ fn execute_action(
                 LaunchTarget::Direction
             };
             let paths = Paths::discover()?;
-            let settings = LaunchSettings::load_for(&paths, target)?
-                .filter(|saved| saved.direction_available().is_ok())
-                .or_else(|| {
-                    let mut saved = LaunchSettings::load(&paths).ok().flatten()?;
-                    saved.scene = None;
-                    (saved.direction_available().is_ok() && saved.direction_argv("", "").is_ok())
+            let settings = if target == LaunchTarget::Executor {
+                let policy = crate::kanban::routing::Policy::load(&paths)?;
+                LaunchSettings::for_dispatch(
+                    policy.profile(crate::kanban::DispatchTier::Terra),
+                    crate::kanban::DispatchTier::Terra,
+                )?
+            } else {
+                LaunchSettings::load_for(&paths, target)?
+                    .filter(|saved| saved.direction_available().is_ok())
+                    .or_else(|| {
+                        let mut saved = LaunchSettings::load(&paths).ok().flatten()?;
+                        saved.scene = None;
+                        (saved.direction_available().is_ok()
+                            && saved.direction_argv("", "").is_ok())
                         .then_some(saved)
-                })
-                .unwrap_or_else(LaunchSettings::installed_direction_default);
+                    })
+                    .unwrap_or_else(LaunchSettings::installed_direction_default)
+            };
             let settings = if target == LaunchTarget::Executor {
                 settings.for_executor_launch()
             } else {
                 settings
             };
-            let next = settings.options(&MenuOptions {
+            let mut next = settings.options(&MenuOptions {
                 launch_target: target,
                 view: View::Configure,
+                dispatch_auto: target == LaunchTarget::Executor,
                 ..options.clone()
             });
+            if target == LaunchTarget::Executor {
+                next.dispatch_tier = None;
+            }
             return run(kind, &context.pane, client, None, 0, &next);
         }
         ActionCommand::LaunchModelPrompt => {
+            let mut profile = LaunchSettings::from_options(options);
+            if options.dispatch_auto {
+                profile.dispatch_tier = None;
+            }
             return ModelPrompt {
                 pane: context.pane.clone(),
                 client: client.into(),
                 language: crate::ui_language::name().into(),
                 kind,
                 target: options.launch_target,
-                profile: LaunchSettings::from_options(options),
+                profile,
             }
             .show();
         }
         ActionCommand::Launch(settings) => {
             if options.launch_target != LaunchTarget::Agent {
-                settings.direction_argv("", "")?;
+                if !options.dispatch_auto {
+                    settings.direction_argv("", "")?;
+                }
                 let executor = if options.launch_target == LaunchTarget::Executor {
                     Some((
                         context.session.clone(),
@@ -4101,7 +4412,8 @@ fn execute_action(
                     language: crate::ui_language::name().into(),
                     executor,
                     name: None,
-                    profile: Some(settings.clone()),
+                    profile: (!options.dispatch_auto).then(|| settings.clone()),
+                    dispatch_tier: options.dispatch_tier,
                 }
                 .show();
             }
@@ -4145,6 +4457,8 @@ fn message(client: &str, text: &str) -> Result<()> {
 
 #[derive(Deserialize, Serialize)]
 struct DirectionPrompt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch_tier: Option<crate::kanban::DispatchTier>,
     pane: String,
     client: String,
     language: String,
@@ -4279,6 +4593,10 @@ pub fn submit_direction_prompt(paths: &Paths, buffer: &str, request: &str) -> Re
             prompt.name.as_deref().ok_or("missing executor name")?,
             (!input.trim().is_empty()).then_some(input.as_str()),
             prompt.profile.as_ref(),
+            None,
+            prompt.dispatch_tier,
+            None,
+            None,
         ),
         None => crate::direction::create(paths, &server, &input, prompt.profile.as_ref()),
     };
@@ -4505,9 +4823,18 @@ mod tests {
                 "--prompt-interactive=first message"
             ]
         );
+        assert_eq!(
+            launch_argv(&MenuOptions {
+                model: Some("gemini-4-neon-xhigh".into()),
+                effort: Some("xhigh".into()),
+                ..agy.clone()
+            })
+            .unwrap(),
+            ["agy", "--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]
+        );
         assert!(
             launch_argv(&MenuOptions {
-                effort: Some("xhigh".into()),
+                effort: Some("ultra".into()),
                 ..agy.clone()
             })
             .is_err()

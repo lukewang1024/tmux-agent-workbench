@@ -58,6 +58,24 @@ def main():
                     assert identity == first_identity, snapshots
                 first_identity = identity
 
+            watcher = subprocess.Popen(
+                ["tmux", "-S", socket, "-C", "attach-session", "-f", "ignore-size", "-t", "observe"],
+                env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                for _ in range(40):
+                    if str(watcher.pid) in tmux("list-clients", "-F", "#{client_pid}").splitlines():
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError("control connection did not attach")
+                assert all(not agent["visible"] for agent in observe()["agents"]), (
+                    "a pipe-only tmux control client must not mark its pane visible"
+                )
+            finally:
+                watcher.terminate()
+                watcher.wait(timeout=5)
+
             window, session = tmux("display-message", "-p", "-t", first,
                                    "#{window_id} #{session_id}").split()
             tmux("set-option", "-wt", window, "@agent_focus", "1")
@@ -94,6 +112,60 @@ def main():
                 if window is not None:
                     args.extend(["--window", window, "--linked", str(linked).lower()])
                 return subprocess.run(args, env=env, text=True, capture_output=True, timeout=8)
+
+            # Closing the last Agent must remove the window pin, while keeping the
+            # shell and its history. A window with another Agent keeps its pin.
+            pinned = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, "exec /bin/sh -i")
+            tmux("send-keys", "-t", pinned, "-l", shlex.quote(agent))
+            tmux("send-keys", "-t", pinned, "Enter")
+            pin_window = tmux("display-message", "-p", "-t", pinned, "#{window_id}")
+            tmux("set-option", "-wt", pin_window, "@agent_focus", "1")
+            for _ in range(80):
+                row = next((item for item in observe()["agents"] if item["target"]["pane_id"] == pinned), None)
+                if row: break
+                time.sleep(.05)
+            assert row, pinned
+            result = close(pinned, row["instance_id"])
+            assert result.returncode == 0, result.stderr
+            assert tmux("display-message", "-p", "-t", pinned, "#{pane_id}") == pinned
+            assert tmux("show-option", "-wqv", "-t", pin_window, "@agent_focus") == ""
+            assert all(card["window"] != pin_window for card in observe("--sidebar")["sidebar"]["pinnedAgents"])
+
+            shared = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, agent)
+            sibling = tmux("split-window", "-dPF", "#{pane_id}", "-t", shared, agent)
+            shared_window = tmux("display-message", "-p", "-t", shared, "#{window_id}")
+            tmux("set-option", "-wt", shared_window, "@agent_focus", "1")
+            for _ in range(80):
+                rows = {item["target"]["pane_id"]: item for item in observe()["agents"]}
+                if shared in rows and sibling in rows: break
+                time.sleep(.05)
+            assert shared in rows and sibling in rows, rows
+            result = close(shared, rows[shared]["instance_id"])
+            assert result.returncode == 0, result.stderr
+            assert tmux("show-option", "-wqv", "-t", shared_window, "@agent_focus") == "1"
+            assert any(item["target"]["pane_id"] == sibling for item in observe()["agents"])
+            tmux("kill-window", "-t", shared_window)
+            tmux("kill-window", "-t", pin_window)
+
+            # A process that ignores SIGTERM stays live. Do not silently unpin
+            # or claim that a still-live Agent closed successfully.
+            stalled = tmux("new-window", "-dPF", "#{pane_id}", "-t", session,
+                           "/bin/sh", "-c", 'trap "" TERM; exec "$1"', "fixture", agent)
+            stalled_window = tmux("display-message", "-p", "-t", stalled, "#{window_id}")
+            tmux("set-option", "-wt", stalled_window, "@agent_focus", "1")
+            for _ in range(80):
+                stuck = next((item for item in observe()["agents"] if item["target"]["pane_id"] == stalled), None)
+                if stuck: break
+                time.sleep(.05)
+            assert stuck, stalled
+            try:
+                result = close(stalled, stuck["instance_id"])
+                assert result.returncode != 0 and "still running" in result.stderr, result
+                assert tmux("show-option", "-wqv", "-t", stalled_window, "@agent_focus") == "1"
+                assert any(item["target"]["pane_id"] == stalled for item in observe()["agents"])
+            finally:
+                subprocess.run(["tmux", "-S", socket, "kill-window", "-t", stalled_window],
+                               env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
             pane = tmux("split-window", "-dPF", "#{pane_id}", "-t", first, "exec /bin/sh -i")
             tmux("send-keys", "-t", pane, "-l",

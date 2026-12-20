@@ -1,7 +1,7 @@
 import { AgentRole, agentRoleLabel, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { dispatchProfileLabel, dispatchTierLabel } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
+import { dispatchProfileLabel, dispatchSourceLabel, dispatchTierLabel } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
 
 export function taskHref(id) { return id ? '/tasks/' + id : '/tasks'; }
 
@@ -94,9 +94,150 @@ function taskTime(timestamp, formatTime) {
   return time;
 }
 
+function taskRelations({ id, t, href, openTask, listCandidates, write, reload, isCurrent }) {
+  const rows = make('ul', 'kanban-relation-list');
+  const field = make('div', 'kanban-relations');
+  const feedback = make('p', 'kanban-relation-hint');
+  feedback.setAttribute('role', 'status');
+  feedback.hidden = true;
+  const picker = make('div', 'kanban-relation-picker');
+  picker.hidden = true;
+  const search = make('input');
+  search.type = 'search';
+  search.placeholder = t('kanbanSearchRelations');
+  search.setAttribute('aria-label', search.placeholder);
+  const results = make('div', 'kanban-relation-results');
+  const hint = make('p', 'kanban-relation-hint');
+  hint.setAttribute('role', 'status');
+  let related = [];
+  let candidates;
+  let searchRequest;
+  let saving = false;
+  const add = button(t('kanbanAddRelation'), 'plain', () => {
+    picker.hidden = false;
+    add.hidden = true;
+    search.value = '';
+    feedback.hidden = true;
+    search.focus({ preventScroll: true });
+    findCandidates();
+  });
+  const cancel = button(t('cancel'), 'plain', () => closePicker());
+  picker.append(search, hint, results, cancel);
+  field.append(rows, feedback);
+  if (write) field.append(add, picker);
+
+  function closePicker() {
+    picker.hidden = true;
+    add.hidden = false;
+    add.focus({ preventScroll: true });
+  }
+
+  function paintResults() {
+    if (picker.hidden) return;
+    results.replaceChildren();
+    if (!candidates) {
+      hint.textContent = t(searchRequest ? 'kanbanLoading' : 'kanbanRelationsLoadError');
+      if (!searchRequest) results.append(button(t('refresh'), 'plain', findCandidates));
+      return;
+    }
+    const query = search.value.normalize('NFKC').trim().toLowerCase();
+    const matches = candidates.filter((task) => String(task.id) !== String(id)
+      && !related.some((entry) => entry.id === task.id)
+      && (!query || task.title.normalize('NFKC').toLowerCase().includes(query)
+        || String(task.id) === query.replace(/^#/, ''))).slice(0, 12);
+    hint.textContent = matches.length ? '' : t('kanbanNoRelationMatches');
+    for (const task of matches) {
+      const choose = button(task.title, 'search-result', () => save(task, true));
+      choose.append(make('small', '', '#' + task.id + ' · ' + taskStateLabel(t, task.state)));
+      results.append(choose);
+    }
+  }
+
+  function findCandidates() {
+    if (!searchRequest) {
+      candidates = undefined;
+      searchRequest = listCandidates().then((tasks) => { candidates = tasks; })
+        .catch(() => {}).finally(() => {
+          searchRequest = null;
+          paintResults();
+        });
+    }
+    paintResults();
+  }
+
+  async function save(task, linked) {
+    if (saving) return;
+    saving = true;
+    field.setAttribute('aria-busy', 'true');
+    feedback.hidden = true;
+    try {
+      await write(task.id, linked);
+      if (!field.isConnected || !isCurrent()) return;
+      if (linked) closePicker();
+      else if (rows.contains(document.activeElement)) add.focus({ preventScroll: true });
+      await reload();
+    } catch {
+      if (!field.isConnected || !isCurrent()) return;
+      feedback.textContent = t('kanbanRelationSaveError');
+      feedback.hidden = false;
+    } finally {
+      saving = false;
+      field.removeAttribute('aria-busy');
+    }
+  }
+
+  function paintRows() {
+    rows.replaceChildren();
+    for (const task of related) {
+      const item = make('li', 'kanban-relation');
+      const title = task.missing ? t('kanbanMissingRelation', { id: task.id }) : task.title;
+      const text = make(task.missing ? 'span' : 'a', 'kanban-relation-info', title);
+      if (!task.missing) {
+        text.href = href(task.id);
+        text.addEventListener('click', (event) => {
+          if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          openTask(task);
+        });
+        const state = taskStateLabel(t, task.state);
+        text.append(make('small', '', '#' + task.id + ' · ' + state
+          + (task.offline ? ' · ' + t('kanbanRelationOffline') : '')));
+      }
+      item.append(text);
+      if (write) {
+        const removeLabel = t('kanbanRemoveRelation', { title });
+        const remove = button('', 'plain kanban-relation-remove', () => save(task, false));
+        remove.setAttribute('aria-label', removeLabel);
+        remove.title = removeLabel;
+        remove.append(glyph('close'));
+        item.append(remove);
+      }
+      rows.append(item);
+    }
+  }
+
+  search.addEventListener('input', paintResults);
+  search.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing && !saving) {
+      event.preventDefault();
+      results.querySelector('button')?.click();
+    }
+  });
+  return {
+    field,
+    render(items) {
+      if (JSON.stringify(items) !== JSON.stringify(related)) {
+        related = items;
+        paintRows();
+        paintResults();
+      }
+    },
+  };
+}
+
 export function kanbanTaskDetails(id, {
   t, readTask, updateConfirmation, openRequester, openAssignee, machineName, renderText, formatTime, setTitle, href = kanbanTaskHref,
-  adjustStatus, routeTask, isCurrent = () => true,
+  adjustStatus, routeTask, listRelationCandidates, writeRelation, openRelatedTask, isCurrent = () => true,
 }) {
   const panel = make('div', 'kanban-task-details');
   panel.dataset.noTooltip = '';
@@ -107,6 +248,7 @@ export function kanbanTaskDetails(id, {
   let inFlight;
   let lastRead = 0;
   let latestSummary;
+  let relations;
 
   function activity(entry, label, showStatus = false, skipNote = false) {
     const item = make('div', 'kanban-event');
@@ -126,6 +268,7 @@ export function kanbanTaskDetails(id, {
         tier: dispatchTierLabel(receipt.tier), profile,
       })), make('p', '', receipt.reason));
       if (recommended !== profile) item.append(make('p', '', t('dispatchRecommendation', { profile: recommended })));
+      if (receipt.source) item.append(make('p', '', t('dispatchSource', { source: dispatchSourceLabel(t, receipt.source) })));
       if (receipt.overrideReason) item.append(make('p', '', t('dispatchOverrideReceipt', {
         reason: receipt.overrideReason,
       })));
@@ -134,7 +277,8 @@ export function kanbanTaskDetails(id, {
   }
 
   function render(task) {
-    const activeLink = document.activeElement?.closest('a[href]');
+    const activeElement = document.activeElement;
+    const activeLink = activeElement?.closest('a[href]');
     const hrefToRestore = panel.contains(activeLink) ? activeLink.getAttribute('href') : null;
     const state = make('span', 'kanban-task-state', taskStateLabel(t, task.state));
     state.dataset.state = task.state;
@@ -163,6 +307,21 @@ export function kanbanTaskDetails(id, {
 
     addField(agentRoleLabel(t, AgentRole.Owner), task.owner ? assignee(task, t, openAssignee, machineName) : t('kanbanUnassigned'));
     if (task.owner && task.executor) addField(agentRoleLabel(t, AgentRole.Executor), assignee(task, t, openAssignee, machineName, task.executor));
+    if (Array.isArray(task.relatedTasks) && (task.relatedTasks.length || writeRelation)) {
+      relations ??= taskRelations({ id, t, href, openTask: openRelatedTask,
+        listCandidates: listRelationCandidates, write: writeRelation, isCurrent,
+        async reload() {
+          await inFlight;
+          return load();
+        },
+      });
+      relations.render(task.relatedTasks);
+      const row = make('div', 'kanban-relations-field');
+      const detail = make('dd');
+      detail.append(relations.field);
+      row.append(make('dt', '', t('kanbanRelatedTasks')), detail);
+      fields.append(row);
+    }
     if (task.source && !/^workbench-web:[0-9a-f-]{36}$/i.test(task.source)) addField(t('kanbanSource'), taskSource(task.source));
     if (task.retrospective) addField(t('kanbanRetrospective'), '#' + task.retrospective);
     if (task.delivery) {
@@ -218,6 +377,7 @@ export function kanbanTaskDetails(id, {
     grid.append(main, fields);
     panel.replaceChildren(header, grid);
     if (focused?.isConnected) focused.focus({ preventScroll: true });
+    else if (relations?.field.contains(activeElement) && activeElement.isConnected) activeElement.focus({ preventScroll: true });
     else if (hrefToRestore) panel.querySelector('a[href="' + CSS.escape(hrefToRestore) + '"]')?.focus({ preventScroll: true });
     if (confirmationId && confirmations?.panel.isConnected) {
       confirmations.focus(confirmationId);

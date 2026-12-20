@@ -22,6 +22,111 @@ const traeShaded = (input = '\x1b[2mImprove documentation in @filename', x = 2) 
 const agy = screen([line, '>', line, '? for shortcuts     Gemini 4 Hydrogen · high'], 1, 2);
 const open = screen(['    ┃', '    ┃  Ask anything… "Fix broken tests"', '    ┃', '    ┃  Build · GPT', '    ╹▀▀▀▀'], 1, 7);
 
+test('TraeX model arguments preserve the live composer and require an observed setting', async () => {
+  const node = new LocalNode({});
+  const pane = { key: '1.2.3.4', pane: '%3' };
+  const entry = { id: 'trae', kind: 'trae', state: 'idle', thread: randomUUID(), pane, chat: true };
+  const option = { id: 'DeepSeek-V4.1-Flash-1214', label: 'DeepSeek-V4.1-Flash-1214',
+    efforts: ['medium', 'high'], effortLabelKey: 'thinkingLevel' };
+  const target = { agent: entry.id, thread: entry.thread, pane: pane.key };
+  const change = (effort) => node.changeSettings({ ...target, model: option.id, effort });
+  const commands = [];
+  const start = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let draft = '';
+  let current = 'GPT-5.6-Sol low';
+  let diagnostic = '';
+  let outcome = 'applied';
+  node.catalog = async () => ({ agents: [entry] });
+  node.traeConversationModels = async () => [option];
+  node.agentScreen = async () => {
+    const rows = diagnostic ? [diagnostic, line] : [line];
+    const words = draft.split(' --reasoning=');
+    rows.push('❯ ' + words[0]);
+    if (words.length === 2) rows.push('  --reasoning=' + words[1]);
+    const cursor = rows.length - 1;
+    rows.push(line);
+    if (draft === '/model') rows.push('❯ /model [model] [options]  set model, reasoning and context window');
+    else rows.push('  ' + current + ' · /work · Context pending', '  ▧ Workspace Edit (shift+tab to cycle)');
+    return screen(rows, cursor, rows[cursor].length);
+  };
+  node.tmux = async (args) => {
+    if (args.at(-2) === '-l') {
+      draft += args.at(-1);
+      if (draft === '/model' && !commands.length) {
+        start.resolve();
+        await resume.promise;
+      }
+    } else if (args.at(-1) === 'Enter') {
+      commands.push(draft);
+      if (outcome === 'applied') current = option.label + ' high';
+      if (outcome === 'rejected') diagnostic = "■ Reasoning level 'medium' is unavailable for " + option.id + '. Available: high.';
+      draft = '';
+    } else assert.fail('Unexpected terminal key: ' + args.at(-1));
+  };
+  const first = change('high');
+  await start.promise;
+  try {
+    await assert.rejects(change('medium'), { code: 'agent_terminal_busy' });
+  } finally { resume.resolve(); }
+  assert.deepEqual(await first, { model: option.id, effort: 'high' });
+  assert.deepEqual(commands, ['/model DeepSeek-V4.1-Flash-1214 --reasoning=high']);
+
+  await assert.rejects(change('xhigh'), { code: 'trae_model_effort_unavailable' });
+  entry.state = 'working';
+  await assert.rejects(change('medium'), { code: 'agent_terminal_busy' });
+  entry.state = 'idle';
+  draft = '/model';
+  await assert.rejects(change('medium'), { code: 'agent_terminal_draft' });
+  assert.equal(draft, '/model');
+  assert.equal(commands.length, 1);
+
+  draft = '';
+  outcome = 'rejected';
+  await assert.rejects(change('medium'), { code: 'trae_model_effort_unavailable' });
+  outcome = 'unconfirmed';
+  await assert.rejects(change('medium'), { status: 504, code: 'trae_settings_unconfirmed' });
+  assert.equal(current, option.label + ' high');
+  assert.equal(draft, '');
+});
+
+test('TraeX follows the numbered model chooser when it advertises the legacy command', async () => {
+  const node = new LocalNode({});
+  const pane = { key: '1.2.3.4', pane: '%3' };
+  const entry = { id: 'trae', kind: 'trae', state: 'idle', thread: null, pane, chat: true };
+  const option = { id: 'DeepSeek-V4-Pro', label: 'DeepSeek-V4-Pro', effortLabelKey: 'thinkingLevel', efforts: ['high'] };
+  const close = '  Press enter to confirm or esc to go back';
+  const menus = [
+    ['Select Model and Effort', '❯ 1. DeepSeek-V4-Pro', close],
+    ['Select Model and Mode', '❯ 1. DeepSeek-V4-Pro / Standard', close],
+    ['Select Reasoning Level for DeepSeek-V4-Pro / Standard', '❯ 1. High', close],
+  ];
+  let stage = -1;
+  let draft = '';
+  node.catalog = async () => ({ agents: [entry] });
+  node.traeConversationModels = async () => [option];
+  node.agentScreen = async () => {
+    if (menus[stage]) return screen(menus[stage], 1, 2);
+    const status = stage < 0 ? 'DeepSeek-V4-Pro low' : 'DeepSeek-V4-Pro high';
+    const footer = draft ? '❯ /model  Choose a model and reasoning effort' : '  ' + status + ' · Context 100% left · /work';
+    return screen([line, '❯ ' + draft, line, footer], 1, draft.length + 2);
+  };
+  node.tmux = async (args) => {
+    const key = args.at(-1);
+    if (args.at(-2) === '-l') {
+      assert.equal(key, stage < 0 ? '/model' : 'DeepSeek-V4-Pro');
+      if (stage < 0) draft = key;
+    } else {
+      assert.equal(key, 'Enter');
+      draft = '';
+      stage++;
+    }
+  };
+  const request = { agent: entry.id, pane: pane.key, model: option.id, effort: 'high' };
+  assert.deepEqual(await node.changeSettings(request), { model: option.id, effort: 'high' });
+  assert.equal(stage, 3);
+});
+
 test('managed AGY preserves legacy Stop and requires an exact turn with a newer ACP helper', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'wb-agy-stop-'));
   const socket = join(directory, 's');

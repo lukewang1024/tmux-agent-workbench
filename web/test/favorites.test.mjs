@@ -118,6 +118,45 @@ async function fixture(t) {
   return { origin, directory, cookies, start, call };
 }
 
+test('Favorites uses the same link preference and browser-only domains as chat', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, cookies, call } = await fixture(t);
+  for (const [name, url] of [
+    ['Feishu', 'https://bytedance.feishuapp.cn/baseapp/example'],
+    ['Cloud', 'https://cloud.bytedance.net/goofy/channel/example'],
+    ['Unknown', 'https://preview-fixture.test/page'],
+  ]) assert.equal((await call('owner-a', 'POST', { name, url })).status, 200);
+  const browser = await playwright.chromium.launch();
+  t.after(() => browser.close());
+  const [name, value] = cookies['owner-a'].split('=');
+  for (const [mode, touch] of [['balanced', false], ['balanced', true], ['browser', false], ['iframe', false]]) {
+    const context = await browser.newContext({ serviceWorkers: 'block', hasTouch: touch, isMobile: touch,
+      viewport: touch ? { width: 390, height: 844 } : { width: 1280, height: 820 } });
+    await context.addCookies([{ name, value, url: origin }]);
+    await context.addInitScript((preference) => localStorage.setItem('workbench.link-opening', preference), mode);
+    await context.route('https://**/*', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<h1>Destination</h1>' }));
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(origin + '/favorites');
+    for (const label of mode !== 'iframe' ? ['Feishu', 'Cloud', 'Unknown'] : ['Feishu', 'Cloud']) {
+      const link = page.locator('#favorite-rows').getByRole('link', { name: label, exact: true });
+      const popup = page.waitForEvent('popup');
+      if (touch) await link.tap(); else await link.click();
+      const destination = await popup;
+      await destination.waitForLoadState();
+      assert.equal(destination.url(), await link.getAttribute('href'));
+      await destination.close();
+      assert.equal(await page.locator('#link-panel iframe').count(), 0);
+    }
+    if (mode === 'iframe') {
+      await page.locator('#favorite-rows').getByRole('link', { name: 'Unknown', exact: true }).click();
+      await page.getByRole('button', { name: /Load external page/ }).waitFor();
+    }
+    await context.close();
+  }
+});
+
 test('message file and preview tab actions save node-bound favorites through the gateway', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -151,6 +190,7 @@ test('message file and preview tab actions save node-bound favorites through the
   });
   await link.click();
   const tab = page.locator('#link-tabs').getByRole('tab', { name: 'Local file' });
+  assert.equal(await tab.locator('use').getAttribute('href'), '#icon-file');
   await tab.click({ button: 'right' });
   const duplicate = page.waitForResponse((response) => response.url().endsWith('/api/favorites')
     && response.request().method() === 'POST');
@@ -231,6 +271,7 @@ test('Favorites close shortcut works from the list and previews with standalone 
     await context.addCookies([{ name, value, url: origin }]);
     await context.addInitScript(({ apple, installed }) => {
       if (window !== window.top) return;
+      localStorage.setItem('workbench.link-opening', 'iframe');
       Object.defineProperty(navigator, 'userAgentData', { value: { platform: apple ? 'macOS' : 'Linux' } });
       Object.defineProperty(navigator, 'standalone', { value: Boolean(installed) });
     }, { apple, installed });
@@ -328,7 +369,8 @@ test('Favorites close shortcut works from the list and previews with standalone 
   await standalone.routeWebSocket('**/api/terminal?*', (socket) => {
     socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
   });
-  await standalone.locator('#chat-header-terminal').click();
+  await standalone.locator('#chat-menu').click();
+    await standalone.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true }).click();
   const terminal = panel(standalone).locator('.terminal-screen');
   await terminal.focus();
   await standalone.keyboard.press('Meta+w');
@@ -476,6 +518,7 @@ test('favorite row menus support selection, shared pins and batch removal on des
   assert.equal(await row(desktop, 'Website').count(), 1);
 
   await row(desktop, 'Source file').getByRole('button', { name: 'Source file', exact: true }).click({ button: 'right' });
+  assert.deepEqual(await desktop.locator('#sheet-body .sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)), ['pin', 'organize', 'close']);
   await menu(desktop, 'Select favorites').click();
   const sourcePick = rows(desktop).getByRole('checkbox', { name: 'Select Source file' });
   assert.equal(await sourcePick.isChecked(), true);
@@ -572,7 +615,7 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   const source = (page, label) => page.locator('#messages').getByRole('link', { name: label, exact: true });
 
   const welcome = a.page.locator('#workspace-welcome');
-  const originalWelcome = await a.page.locator('#detail #workspace-welcome').elementHandle();
+  let originalWelcome = await a.page.locator('#detail #workspace-welcome').elementHandle();
   await open(a.page);
   await main(a.page).getByText('No favorites yet.', { exact: true }).waitFor();
   assert.equal(new URL(a.page.url()).pathname, '/favorites');
@@ -617,10 +660,9 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(await a.page.locator('#list-heading').evaluate((heading) => document.activeElement === heading), true);
   await a.page.goBack();
   await chat(a.page);
-  await a.page.locator('#toggle-link-panel').click();
-  await a.page.locator('#link-panel').getByText('No tabs open yet.').waitFor();
+  assert.equal(await a.page.locator('#toggle-link-panel').isVisible(), false);
+  assert.equal(await a.page.locator('#link-panel').isVisible(), false);
   assert.equal(await a.page.locator('#link-panel #workspace-welcome').count(), 0);
-  await a.page.locator('#close-link-panel').click();
   await source(a.page, 'Desktop source').click({ button: 'right' });
   await popup(a.page).getByRole('button', { name: 'Copy link', exact: true }).waitFor();
   await popup(a.page).getByRole('link', { name: 'Open in browser', exact: true }).waitFor();
@@ -639,6 +681,12 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await ordinaryTab.close();
   assert.equal(external.length, 1);
 
+  for (const client of [a, b]) {
+    await client.page.evaluate(() => localStorage.setItem('workbench.link-opening', 'iframe'));
+    await client.page.reload();
+  }
+  originalWelcome = await a.page.locator('#detail #workspace-welcome').elementHandle();
+
   const reads = [];
   a.page.on('request', (request) => {
     if (request.method() === 'GET' && new URL(request.url()).pathname === '/api/favorites') reads.push(request);
@@ -652,6 +700,7 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.ok(await add(b.page).evaluate((button) => button.parentElement.lastElementChild === button));
   const toolbarBeforePreview = await add(b.page).boundingBox();
   const kanbanBeforePreview = await toolbar(b.page).locator('#kanban-trigger').boundingBox();
+  assert.equal(await toggle(b.page).evaluate((button) => button.getClientRects().length), 0);
   await add(b.page).tap();
   assert.equal(await add(b.page).getAttribute('aria-expanded'), 'true');
   assert.equal(await popup(b.page).getAttribute('data-presentation'), 'bottom');
@@ -810,7 +859,10 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(await toggle(b.page).getAttribute('aria-expanded'), 'false');
   assert.equal(await toggle(b.page).getAttribute('aria-label'), 'Open right panel');
   assert.deepEqual(await add(b.page).boundingBox(), toolbarBeforePreview);
-  assert.deepEqual(await toolbar(b.page).locator('#kanban-trigger').boundingBox(), kanbanBeforePreview);
+  const kanbanWithPreview = await toolbar(b.page).locator('#kanban-trigger').boundingBox();
+  const previewToggle = await toggle(b.page).boundingBox();
+  const actionGap = await toggle(b.page).evaluate((button) => parseFloat(getComputedStyle(button.parentElement).columnGap));
+  assert.ok(Math.abs(kanbanBeforePreview.x - kanbanWithPreview.x - previewToggle.width - actionGap) < 1);
   await favorite(b.page, manual).tap();
   await b.page.goBack();
   await favorite(b.page, manual).waitFor();

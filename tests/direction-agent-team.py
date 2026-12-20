@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import termios
 import time
 import unicodedata
@@ -24,11 +26,47 @@ from terminal_screen import screen_rows
 
 
 MOCK = r"""
-const { readFileSync, writeFileSync, unlinkSync, appendFileSync, renameSync } = require('node:fs');
+const { readFileSync, writeFileSync, unlinkSync, appendFileSync, renameSync, existsSync } = require('node:fs');
 const { join } = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 const root = __dirname;
 const argv = process.argv.slice(2);
+if (argv[0] === 'exec') {
+  const output = argv[argv.indexOf('-o') + 1];
+  let task = '';
+  process.stdin.on('data', chunk => { task += chunk.toString(); });
+  process.stdin.resume();
+  process.stdin.on('end', () => {
+    const respond = () => {
+    if (process.env.WB_FIXTURE_CLASSIFY_FAIL === '1') process.exit(2);
+    const tier = task.match(/AUTO_TIER_(luna|terra|sol|unknown)/)?.[1] || 'terra';
+    appendFileSync(join(root, 'classifications'), tier + '\n');
+    writeFileSync(output, JSON.stringify({ tier, reason: 'Fixture task requires engineering judgment' }));
+    process.exit(0);
+    };
+    setTimeout(respond, Number(process.env.WB_FIXTURE_CLASSIFY_DELAY || 0));
+  });
+  return;
+}
+if (process.env.WB_FIXTURE_TOOL === 'claude' && argv[0] === 'auth' && argv[1] === 'status') {
+  console.log(JSON.stringify({ apiProvider: 'firstParty', loggedIn: true }));
+  process.exit(0);
+}
+if (argv[0] === 'login' && argv[1] === 'status') {
+  const missing = require('node:fs').existsSync(join(root, 'missing-auth'));
+  console.log(missing ? 'Not logged in' : 'Logged in');
+  process.exit(missing ? 1 : 0);
+}
+if (argv[0] === 'resume') {
+  try {
+    if (readFileSync(join(root, 'failed-resume-id'), 'utf8') === argv[1]) {
+      process.stderr.write('Fixture: provider cannot open the selected session.\n');
+      process.exit(42);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
 if (argv[0] === 'queue') {
   if (process.env.WB_FIXTURE_KILL_KANBAN_ASSIGN === '1' && argv[4].startsWith('[Workbench message] ')) {
     const header = JSON.parse(argv[4].slice('[Workbench message] '.length).split('\n', 1)[0]);
@@ -53,7 +91,7 @@ if (argv[0] === 'app-server') {
       const request = JSON.parse(line);
       if (request.id === 1) console.log(JSON.stringify({ id: 1, result: {} }));
       if (request.method === 'model/list') {
-        const data = [['gpt-6-luna', 'medium'], ['gpt-6.1-terra', 'high'], ['gpt-6.2-sol', 'high']]
+        const data = [['gpt-6-luna', 'medium'], ['gpt-6.1-terra', 'high'], ['gpt-6.2-sol', 'high'], ['fixture-model', 'xhigh']]
           .map(([model, reasoningEffort]) => ({ model, displayName: model, supportedReasoningEfforts: [{ reasoningEffort }] }));
         console.log(JSON.stringify({ id: request.id, result: { data } }));
       }
@@ -70,21 +108,46 @@ if (argv[0] === 'app-server') {
 }
 const pane = process.env.TMUX_PANE;
 const ready = join(root, 'ready-' + pane + '.json');
-writeFileSync(ready, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid,
-  tool: process.env.WB_FIXTURE_TOOL }));
 const request = join(root, 'request-' + pane + '.json');
 const profile = join(root, 'profile-' + pane);
-const graded = argv.some((arg) => arg.includes('tui.status_line'));
+const windowName = execFileSync('tmux', ['display-message', '-pt', pane, '#{window_name}'], { encoding: 'utf8' }).trim();
+const graded = windowName !== 'Report status' && argv.some((arg) => arg.includes('tui.status_line'));
+const staged = (argv.some((arg) => arg.includes('tui.status_line')) || process.env.WB_FIXTURE_TOOL === 'claude')
+  && argv[argv.length - 1] === '';
+function writeReady() {
+  writeFileSync(ready, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid,
+    tool: process.env.WB_FIXTURE_TOOL }));
+}
+if (!staged) writeReady();
+if (staged) {
+  let input = '';
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  process.stdout.write('\x1b[?2004h');
+  process.stdin.on('data', (chunk) => {
+    input += chunk.toString();
+    const start = input.indexOf('\x1b[200~');
+    const end = input.indexOf('\x1b[201~');
+    if (start >= 0 && end > start) {
+      argv[argv.length - 1] = input.slice(start + 6, end);
+      writeReady();
+      if (windowName === 'Report status') process.stdout.write('\x1b[H\x1b[J');
+      input = '';
+    }
+  });
+}
 function footer(value) {
   process.stdout.write('\x1b[H\x1b[J› \r\n' + value + '\x1b[1A\x1b[3G');
 }
-if (graded) {
+if (staged && process.env.WB_FIXTURE_TOOL === 'claude') {
+  process.stdout.write('\x1b[H\x1b[J▝▜██████▀  Opus 5.5 · API Usage Billing\r\n──────────────────────────\r\n❯\r\n──────────────────────────\r\n  ⏵⏵ auto mode on\x1b[3;3H');
+} else if (graded || staged) {
   const model = argv[argv.indexOf('--model') + 1];
   const effort = argv.find((arg) => arg.startsWith('model_reasoning_effort='))?.split('"')[1];
-  footer(model + ' ' + effort + ' Standard');
+  footer((existsSync(join(root, 'footer-mismatch')) ? 'gpt-6.2-sol high' : model + ' ' + effort) + ' Standard');
 }
 setInterval(() => {
-  if (graded) {
+  if (graded || windowName === 'Report status') {
     try {
       footer(readFileSync(profile, 'utf8'));
       unlinkSync(profile);
@@ -123,7 +186,7 @@ const { spawnSync } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { join } = require('node:path');
 const pane = process.env.TMUX_PANE;
-const id = 'agy-' + pane;
+let id = 'agy-' + pane.slice(1);
 const options = [
   { id: 'model', type: 'select', currentValue: 'other',
     options: [{ value: 'other', name: 'Other' }, { value: 'neon', name: 'Gemini Neon' }] },
@@ -137,8 +200,13 @@ frames.on('line', (line) => {
   const { id: request, method, params } = JSON.parse(line);
   let result;
   if (method === 'initialize') result = { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
-    agentCapabilities: { sessionCapabilities: { close: {} } } };
+    agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } } };
   else if (method === 'session/new') result = { sessionId: id, configOptions: options };
+  else if (method === 'session/resume') {
+    id = params.sessionId;
+    log({ text: '', resumed: id });
+    result = { sessionId: id, configOptions: options };
+  }
   else if (method === 'session/set_config_option') {
     options.find(({ id }) => id === params.configId).currentValue = params.value;
     result = { configOptions: options };
@@ -233,6 +301,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
         }
         for key in ('TMUX', 'TMUX_PANE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID', 'NO_COLOR'):
             environment.pop(key, None)
+        if '--continuation-only' in sys.argv:
+            environment['CODEX_HOME'] = str(root / 'codex-home')
+            environment['TRAE_HOME'] = str(root / 'trae-home')
 
         def run(argv, *, input=None, env=None):
             return subprocess.run(argv, env={**environment, **(env or {})}, input=input, text=True,
@@ -291,14 +362,17 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     'stderr': output.with_suffix('.err').read_text()}
 
         def hook(pane, thread, event, kind='codex', **fields):
+            if event == 'PermissionRequest' and tmux('display-message', '-p', '-t', pane, '#{window_name}') == 'Report status':
+                (root / f'profile-{pane}').write_text('Allow this action?')
+                time.sleep(.15)
             response = run([core, 'hook', 'ingest', kind, event],
                            input=json.dumps({'session_id': thread, 'agent_pid': ready(pane)['pid'], **fields}))
             assert response.returncode == 0, response.stderr
             return json.loads(response.stdout)
 
-        def register(pane, kind='codex', **fields):
+        def register(pane, kind='codex', session_id=None, **fields):
             pid = ready(pane)['pid']
-            thread = str(uuid.uuid4())
+            thread = session_id or str(uuid.uuid4())
             observed = lambda: json.loads(run([core, 'snapshot', '--json']).stdout)['agents']
 
             def present():
@@ -597,6 +671,263 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             assert success(change(agy_inbox, 'assign', new_task, '--direction', agy_direction))['state'] == 'todo'
             print('PASS AGY formal Inbox creates and assigns an active direction')
 
+        def historical_continuation():
+            owner, session, _, _ = make_owner('Historical continuation')
+            outsider, _, _, _ = make_owner('Other direction')
+
+            def command(action, task, *args, pane=owner):
+                return actor(pane, 'kanban', action, str(task['id']), '--revision', str(task['revision']), *args)
+
+            def spawn(name, tool):
+                if tool == 'codex':
+                    return success(actor(owner, 'spawn', '--title', name))['pane']
+                direction = tmux('display-message', '-pt', owner, '#{@workbench_direction}')
+                return success(result(run([core, 'direction', 'add-subdirection', '--session', session,
+                                           '--direction', direction, '--name', name,
+                                           '--profile=' + json.dumps({'tool': tool})])))['pane']
+
+            def ready_executor(pane, tool):
+                native = None
+                if tool != 'antigravity':
+                    kind = 'codex' if tool == 'codex' else 'trae'
+                    native = register(pane, kind=kind)
+                    hook(pane, native, 'Stop', kind=kind)
+                def find():
+                    data = success(actor(owner, 'kanban', 'executors'))['executors']
+                    return next((row for row in data if row['pane'] == pane), None)
+                found = wait(find, 'verified Executor was absent')
+                return found, native
+
+            def card(title, pane=None, description='Old instruction with a unique marker'):
+                return success(actor(owner, 'kanban', 'create', '--title', title,
+                                     '--description', description,
+                                     *(['--executor', pane] if pane else [])))
+
+            def follow_args():
+                return '--request-id', str(uuid.uuid4()), '--note', 'New work only'
+
+            for tool in ('codex', 'traex', 'antigravity'):
+                pane = spawn(tool + ' historical Executor', tool)
+                original, native = ready_executor(pane, tool)
+                old_scope = 'Old instruction with a unique marker'
+                if tool == 'codex':
+                    old_scope += ' about credential escrow'
+                task = card(tool + ' searchable history', pane, old_scope)
+                assert task['delivery']['queuedAt'], task
+                task = success(command('update', task, '--state', 'in-progress', pane=pane))
+                task = success(command('update', task, '--state', 'review', '--note', 'Review recorded outcome'))
+                completion = 'Accepted historical result'
+                if tool == 'codex':
+                    completion += ' with a reproduced projection drift'
+                task = success(command('update', task, '--state', 'done', '--note', completion))
+                hits = success(actor(owner, 'kanban', 'search', tool + ' history'))['tasks']
+                assert [item['id'] for item in hits] == [task['id']] and hits[0]['state'] == 'done', hits
+                assert not success(actor(outsider, 'kanban', 'search', tool + ' history'))['tasks']
+                failure(command('continue', task, '--preview', pane=outsider), 'current direction Owner')
+                def original_ready():
+                    plan = success(command('continue', task, '--preview'))
+                    return plan if plan['target']['status'] == 'ready' else None
+
+                wait(original_ready, 'original Executor did not become idle',
+                     diagnostic=lambda: command('continue', task, '--preview'))
+                if tool == 'codex':
+                    hook(pane, native, 'UserPromptSubmit')
+                    busy = success(command('continue', task, '--preview'))
+                    assert busy['target']['status'] == 'waiting', busy
+                    hook(pane, native, 'Stop')
+                    wait(original_ready, 'busy historical Executor did not become idle')
+
+                    request = str(uuid.uuid4())
+                    args = ('--title', task['title'], '--description', 'New work only', '--request-id', request)
+                    review = success(actor(owner, 'kanban', 'intake', *args))
+                    assert review['status'] == 'review-history' and review['preferred']['id'] == task['id'], review
+                    assert review['original']['status'] == 'ready' and len(review['candidates']) == 1, review
+                    failure(actor(owner, 'kanban', 'create', '--title', task['title'],
+                                  '--description', 'New work only'), 'Start with kanban intake')
+                    related = success(actor(owner, 'kanban', 'intake', '--title', tool + ' searchable history next',
+                                            '--preview'))
+                    assert related['status'] == 'review-history' and related['preferred'] is None, related
+                    assert 'title' in related['candidates'][0]['matchedFields'], related
+                    assert 'searchable' in related['candidates'][0]['keywords'], related
+                    content = success(actor(owner, 'kanban', 'intake', '--title', 'Release safeguards',
+                                            '--description', 'Investigate credential escrow and projection drift',
+                                            '--request-id', str(uuid.uuid4())))
+                    assert content['status'] == 'review-history' and content['preferred'] is None, content
+                    evidence = content['candidates'][0]
+                    assert evidence['id'] == task['id'] and evidence['matchedFields'] == ['description', 'history'], evidence
+                    assert {'escrow', 'projection', 'drift'}.issubset(evidence['keywords']), evidence
+                    assert 'projection drift' in evidence['historyPreview'], evidence
+                    by_keyword = success(actor(owner, 'kanban', 'search', 'escrow drift'))['tasks']
+                    assert [hit['id'] for hit in by_keyword] == [task['id']], by_keyword
+                    assert 'projection drift' in by_keyword[0]['historyPreview'], by_keyword
+                    assert not success(actor(outsider, 'kanban', 'search', 'escrow drift'))['tasks']
+                    failure(actor(pane, 'kanban', 'intake', '--title', 'Unauthorized intake', '--preview'),
+                            'Only a direction Owner')
+
+                    intake_request = ('kanban', 'intake', '--task', str(task['id']), '--revision', str(task['revision']),
+                                      '--request-id', request, '--description', 'New work only')
+                    current = success(actor(owner, *intake_request))
+                    assert current['status'] == 'reused' and current['executor']['thread'] == original['thread'], current
+                    assert success(actor(owner, *intake_request))['repeated']
+                    assert len([row for row in task_notices(task['id']) if 'New work only' in row[4]]) == 1
+                    task = success(command('update', current, '--state', 'review', '--note', 'Review recorded outcome'))
+                    task = success(command('update', task, '--state', 'done', '--note', 'Accepted historical result'))
+                    # Simulate a deployed card from before Workbench recorded
+                    # Executor identity, with the same native rollout layout.
+                    direction = tmux('display-message', '-pt', owner, '#{@workbench_direction}')
+                    history = Path(environment['CODEX_HOME']) / 'sessions' / '2025' / '04' / '01'
+                    history.mkdir(parents=True)
+                    cwd = ready(pane)['cwd']
+                    (history / ('rollout-2025-04-01T12-00-00-' + native + '.jsonl')).write_text(
+                        json.dumps({'type': 'session_meta', 'payload': {'id': native, 'cwd': cwd}}) + '\n')
+                tmux('kill-pane', '-t', pane)
+                if tool == 'codex':
+                    archive = root / 'state/tmux-agent-workbench/executor-sessions' / direction / (native + '.json')
+                    archive.unlink()
+                def restorable():
+                    plan = success(command('continue', task, '--preview'))['target']
+                    return plan if plan['status'] == 'restorable' else None
+                wait(restorable, 'closed original did not become recoverable', diagnostic=lambda: command('continue', task, '--preview'))
+                args = follow_args()
+                if tool == 'codex':
+                    closed_history = success(actor(owner, 'kanban', 'intake', '--title', task['title'], '--preview'))
+                    assert closed_history['original']['status'] == 'restorable', closed_history
+                if tool == 'traex':
+                    missing = root / 'missing-auth'
+                    missing.touch()
+                    guarded = success(command('continue', task, *args))
+                    assert guarded['target']['status'] == 'unavailable' and 'login' in guarded['target']['reason'], guarded
+                    missing.unlink()
+                launched = success(command('continue', task, *args))
+                assert launched['target']['status'] == 'starting', launched
+                assert launched['deliveryPending'] is True and launched['state'] == 'done', launched
+                recovered = launched['target']['pane']
+                if tool != 'antigravity':
+                    retry = success(command('continue', task, *args))
+                    assert retry['target']['status'] == 'starting' and retry['target']['pane'] == recovered, retry
+                    failure(command('continue', task, *follow_args()), 'already prepared')
+                    assert ready(recovered)['argv'] == ['resume', native], ready(recovered)
+                    if tool == 'codex':
+                        tmux('set-option', '-p', '-t', recovered, '@workbench_continuation_started',
+                             str(int(time.time()) - 46))
+                        delayed = success(command('continue', task, '--preview'))
+                        assert delayed['target']['status'] == 'waiting', delayed
+                        assert 'No follow-up has been queued' in delayed['target']['reason'], delayed
+                        assert len([row for row in task_notices(task['id'])
+                                    if 'Carry out this new follow-up' in row[4]]) == 1
+                        different = register(recovered)
+                        hook(recovered, different, 'Stop')
+                        mismatched = success(command('continue', task, '--preview'))
+                        assert mismatched['target']['status'] == 'waiting', mismatched
+                        assert success(actor(owner, 'kanban', 'show', str(task['id'])))['state'] == 'done'
+                    kind = 'codex' if tool == 'codex' else 'trae'
+                    register(recovered, kind=kind, session_id=native)
+                    hook(recovered, native, 'Stop', kind=kind)
+                else:
+                    wait(lambda: any(row.get('pane') == recovered and row.get('resumed')
+                                     for line in (root / 'agy.jsonl').read_text().splitlines()
+                                     if (row := json.loads(line))), 'AGY did not resume its native conversation')
+                def sent_without_retry():
+                    result = success(actor(owner, 'kanban', 'show', str(task['id'])))
+                    return result['revision'] == task['revision'] + 1 \
+                        and result['state'] == 'in-progress' and result['delivery']['queuedAt']
+
+                wait(sent_without_retry, 'recovery did not dispatch without a second continue request')
+                current = success(command('continue', task, *args))
+                assert current['status'] == 'recovered' and current['repeated'], current
+                assert current['executor']['thread'] == original['thread'], current
+                assert current['revision'] == task['revision'] + 1, current
+                assert success(command('continue', task, *args))['repeated']
+                failure(command('continue', task, *args[:2], '--note', 'Different instructions'), 'different inputs')
+                if tool == 'antigravity':
+                    wait(lambda: any(row.get('pane') == recovered and 'New work only' in row['text']
+                                     for line in (root / 'agy.jsonl').read_text().splitlines()
+                                     if (row := json.loads(line))), 'AGY did not receive the follow-up')
+                    after = [json.loads(line) for line in (root / 'agy.jsonl').read_text().splitlines()]
+                    delivered = [row['text'] for row in after if row['pane'] == recovered and row['text']]
+                else:
+                    delivered = [row[4] for row in task_notices(task['id']) if native == row[2] and 'Carry out this new follow-up' in row[4]]
+                    if tool == 'codex':
+                        assert len(delivered) == 2
+                        delivered = delivered[-1:]
+                assert len(delivered) == 1 and 'New work only' in delivered[0], delivered
+                assert 'Old instruction' not in delivered[0], delivered
+                print('PASS historical task search, closed-session recovery, and deduplication for ' + tool)
+
+            fresh_request = ('kanban', 'intake', '--title', 'Unrelated invoice validation',
+                             '--description', 'Define a new invoice check', '--request-id', str(uuid.uuid4()))
+            fresh = success(actor(owner, *fresh_request))
+            assert fresh['status'] == 'created', fresh
+            retried = success(actor(owner, *fresh_request))
+            assert retried['status'] == 'existing-card' and retried['id'] == fresh['id'], retried
+            assert not success(actor(owner, 'kanban', 'show', str(fresh['id'])))['executor']
+            print('PASS Owner intake searches first, prioritizes original sessions, and reuses its new-card receipt')
+
+            missing = card('Fallback without history')
+            unassigned = success(command('continue', missing, '--preview'))
+            assert unassigned['target']['status'] == 'unavailable', unassigned
+            old = spawn('Unavailable Executor', 'codex')
+            former, native = ready_executor(old, 'codex')
+            task = card('Fallback when recovery exits', old)
+            task = success(command('update', task, '--state', 'in-progress', pane=old))
+            task = success(command('update', task, '--state', 'review', '--note', 'Review recorded outcome'))
+            task = success(command('update', task, '--state', 'done', '--note', 'Accepted historical result'))
+            tmux('kill-pane', '-t', old)
+            (root / 'failed-resume-id').write_text(native)
+            request = follow_args()
+            recovery = success(command('continue', task, *request))
+            pane = recovery['target']['pane']
+            wait(lambda: pane_dead(pane), 'failed recovery did not remain available for diagnosis')
+            fallback = success(command('continue', task, *request))
+            assert fallback['target']['status'] == 'unavailable' and pane in fallback['target']['reason'], fallback
+            replacement = spawn('Fresh verified replacement', 'codex')
+            executor, _ = ready_executor(replacement, 'codex')
+            args = (*request, '--fallback-pane', replacement, '--fallback-thread', executor['thread'])
+            fallback = success(command('continue', task, *args))
+            assert fallback['status'] == 'replacement' and fallback['fallbackReason'], fallback
+            assert success(command('continue', task, *args))['repeated']
+            verified = success(actor(owner, 'kanban', 'show', str(task['id'])))
+            assert verified['history'][-1]['previous_executor']['thread'] == former['thread']
+            assert verified['continuations'][-1]['fallbackReason'] == fallback['fallbackReason']
+            notices = [row for row in task_notices(task['id']) if 'New work only' in row[4]]
+            assert len(notices) == 1 and 'Old instruction' not in notices[0][4]
+            print('PASS no-history feedback, diagnosed recovery failure, and recorded fallback without replay')
+
+            hosted_direction = str(uuid.uuid4())
+            hosted = success(result(run([core, 'direction', 'add-hosted-subdirection',
+                                         '--owner-node', 'owner-node', '--direction', hosted_direction,
+                                         '--executor-defaults={"revision":0,"defaults":null}',
+                                         '--name', 'Past paired Executor', '--request-id', str(uuid.uuid4()),
+                                         '--profile={"tool":"codex","model":"gpt-6.1-terra",'
+                                         '"effort":"high","no_fast":true}'])))['pane']
+            previous, native = ready_executor(hosted, 'codex')
+            target = {'mode': 'continue-target', 'executor': {
+                'thread': previous['thread'], 'title': previous['title'], 'direction': hosted_direction,
+            }, 'direction': hosted_direction, 'hostOwner': 'owner-node', 'launch': False}
+            previous_session = location(hosted).split(':', 1)[0]
+
+            def paired(launch):
+                return success(result(run([core, 'web-kanban-call'], input=json.dumps({**target, 'launch': launch}))))
+
+            assert paired(False)['status'] == 'ready'
+            tmux('kill-pane', '-t', hosted)
+            assert previous_session not in tmux('list-sessions', '-F', '#{session_id}').splitlines()
+            wait(lambda: paired(False)['status'] == 'restorable',
+                 'paired Inventory did not observe the end of the original host', diagnostic=lambda: paired(False))
+            restoring = paired(True)
+            assert restoring['status'] == 'starting', restoring
+            assert paired(True) == restoring
+            resumed = restoring['pane']
+            assert ready(resumed)['argv'] == ['resume', native]
+            assert tmux('display-message', '-pt', resumed, '#{@workbench_direction_host_owner}') == 'owner-node'
+            assert tmux('display-message', '-pt', resumed, '#{@workbench_direction_subdirection_owner}') == hosted_direction
+            register(resumed, session_id=native)
+            hook(resumed, native, 'Stop')
+            verified = paired(False)
+            assert verified['status'] == 'ready' and verified['resumed'], verified
+            assert verified['executor']['thread'] == previous['thread']
+            print('PASS paired Core recreates the original hosted direction after its last pane has closed')
+
         try:
             tmux('-f', '/dev/null', 'new-session', '-ds', 'unmanaged', 'sleep 180')
             tmux('set-option', '-w', '-t', 'unmanaged:', 'remain-on-exit', 'on')
@@ -608,6 +939,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             tmux('set-option', '-p', '-t', legacy, '@workbench_direction_thread', legacy_thread)
             tmux('set-option', '-w', '-t', legacy, 'remain-on-exit', 'on')
             with running_daemon(core, environment):
+                if '--continuation-only' in sys.argv:
+                    historical_continuation()
+                    return
                 if '--mixed-only' in sys.argv:
                     mixed_providers()
                     return
@@ -699,16 +1033,22 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert 'direction expert' in ready(created)['argv'][-1]
                 session_id, direction_id = tmux('display-message', '-p', '-t', created,
                                                '#{session_id}|#{@workbench_direction}').split('|')
-                member = success(result(run([core, 'direction', 'add-subdirection',
-                                             '--session', session_id, '--direction', direction_id,
-                                             '--name', 'Claude member',
-                                             '--profile={"tool":"claude-trae","model":"DeepSeek-V4.1-Flash"}',
-                                             '--message=fixture initial goal'])))['pane']
-                assert ready(member)['tool'] == 'claude'
-                assert ready(member)['argv'][0] == '--'
-                assert 'fixture initial goal' in ready(member)['argv'][-1]
-                assert tmux('display-message', '-p', '-t', member,
-                            '#{@workbench_direction_subdirection_owner}') == direction_id
+                failure(result(run([core, 'direction', 'add-subdirection',
+                                    '--session', session_id, '--direction', direction_id,
+                                    '--name', 'Claude member',
+                                    '--profile={"tool":"claude-trae","model":"DeepSeek-V4.1-Flash"}',
+                                    '--message=fixture initial goal'])), 'selected CLI is unavailable')
+                request_id = str(uuid.uuid4())
+                args = ['add-subdirection', '--session', session_id, '--direction', direction_id,
+                        '--name', 'Claude member', '--profile={"tool":"claude","model":"sonnet","effort":"high"}',
+                        '--request-id', request_id, '--message=fixture initial goal']
+                no_reader = {'TMUX_AGENT_WORKBENCH_NODE': str(root / 'missing-node')}
+                selected = success(result(run([core, 'direction', *args], env=no_reader)))
+                assert success(result(run([core, 'direction', *args], env=no_reader))) == selected
+                receipt = selected['launchReceipt']
+                assert receipt['selected']['model'] == 'sonnet' and receipt['selected']['effort'] == 'high'
+                assert receipt['actual'] is None and 'not verified' in receipt['verification']
+                assert 'fixture initial goal' in ready(selected['pane'])['argv'][-1]
                 old_pid = ready(created)['pid']
                 os.kill(old_pid, signal.SIGKILL)
                 relaunched = success(result(run([core, 'direction', 'ensure', '--session', session_id])))['pane']
@@ -803,8 +1143,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                                         '--message', product_task))['pane']
                 register(product)
                 launched = ready(product)
-                assert launched['argv'][0] == '--yolo' and '--no-alt-screen' not in launched['argv']
-                header, body = parse_message(launched['argv'][1])
+                assert '--yolo' in launched['argv'] and '--no-alt-screen' not in launched['argv']
+                assert launched['argv'][launched['argv'].index('--model') + 1] == 'gpt-6.1-terra'
+                header, body = parse_message(launched['argv'][-1])
                 assert header['type'] == 'direction.launch-assigned' and header['sender']['role'] == 'operator', header
                 assert header['title'] == product_name and header['recipient']['direction'] == primary['direction'], header
                 assert 'adopt the subdirection owner role' in header['instruction'] and body == product_task
@@ -815,12 +1156,24 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 }
 
                 assert any(member['pane'] == product for member in success(actor(expert, 'status'))['members'])
+                request_id = str(uuid.uuid4())
+                retry_args = ['add-subdirection', '--session', primary['session'], '--direction', primary['direction'],
+                              '--name', 'Retry fixture', '--request-id', request_id, '--message', 'Run once']
+                first_launch = success(human(*retry_args))
+                assert success(human(*retry_args)) == first_launch
+                failure(human(*retry_args[:-1], 'Different task'), 'launch request changed')
+                tmux('set-option', '-p', '-t', first_launch['pane'], '@workbench_direction_launch_state', 'starting')
+                failure(actor(expert, 'assign', '--pane', first_launch['pane'], '--message', 'Do not send'),
+                        'still starting')
+                tmux('set-option', '-p', '-t', first_launch['pane'], '@workbench_direction_launch_state', 'complete')
+                tmux('respawn-pane', '-k', '-t', first_launch['pane'], 'exec sleep 30')
+                failure(human(*retry_args), 'Executor process changed')
                 menu_name = '菜单 O\'Reilly "目标" %2'
                 menu_task = '检查 \'$HOME\'、"中文"、%1 和 \\路径'
                 menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True,
                                                     task=menu_task, customize=True)
-                selected = ['--model', 'fixture-model', '-c', 'model_reasoning_effort="xhigh"',
-                            '--yolo', '-c', 'service_tier="fast"']
+                selected = ['-c', 'tui.status_line=["model-with-reasoning"]', '--model', 'fixture-model',
+                            '-c', 'model_reasoning_effort="xhigh"', '--yolo', '-c', 'service_tier="default"']
                 assert ready(menu_pane)['argv'][:-1] == selected
                 header, body = parse_message(ready(menu_pane)['argv'][-1])
                 assert header['type'] == 'direction.launch-assigned' and body == menu_task
@@ -829,7 +1182,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 likewise = create_from_status_plus(primary['session'], '快捷独立方向', managed=True)
                 assert uuid.UUID(likewise) and likewise != primary['direction']
                 no_task = create_from_status_plus(primary['session'], 'No initial task', managed=True, task='')
-                assert ready(no_task)['argv'][:-1] == selected
+                assert ready(no_task)['argv'][ready(no_task)['argv'].index('--model') + 1] == 'gpt-6.1-terra'
                 header, body = parse_message(ready(no_task)['argv'][-1])
                 assert header['type'] == 'lifecycle.ready' and 'Wait for user guidance' in header['instruction']
                 assert body == 'Waiting for user guidance or an assignment.'
@@ -842,9 +1195,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert child == {**primary, 'pane': owner, 'role': 'subdirection-owner', 'owner': owner}, child
                 assert (Path(ready(owner)['cwd']) / 'AGENTS.md').is_file()
                 assert Path(ready(owner)['cwd']) != Path(ready(expert)['cwd'])
-                assert ready(owner)['argv'][0] == '--yolo'
-                assert '--no-alt-screen' not in ready(owner)['argv'] and assignment in ready(owner)['argv'][1]
-                header, body = parse_message(ready(owner)['argv'][1])
+                assert '--yolo' in ready(owner)['argv']
+                assert '--no-alt-screen' not in ready(owner)['argv'] and assignment in ready(owner)['argv'][-1]
+                header, body = parse_message(ready(owner)['argv'][-1])
                 assert header['type'] == 'direction.launch-assigned' and header['sender']['pane'] == expert
                 assert header['sender']['role'] == 'owner' and body == assignment
                 failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden'), 'only the direction owner')
@@ -861,7 +1214,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert hook(sibling, sibling_thread, 'UserPromptSubmit') == {}
                 assert hook(sibling, sibling_thread, 'Stop') == {}
                 assert success(actor(sibling, 'identity')) == {**primary, 'pane': sibling, 'role': 'subagent'}
-                assert ready(sibling)['argv'][0] == '--yolo'
+                assert '--yolo' in ready(sibling)['argv']
                 tmux('set-option', '-p', '-t', sibling, '@workbench_direction_expert', primary['direction'])
                 failure(actor(expert, 'identity'), 'multiple live owners')
                 tmux('set-option', '-pu', '-t', sibling, '@workbench_direction_expert')
@@ -882,8 +1235,8 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 titled = success(actor(expert, 'spawn', '--title', first_title, '--message', assignment))['pane']
                 titled_thread = register(titled, thread_name='Provider title')
                 assert success(actor(titled, 'identity')) == {**primary, 'pane': titled, 'role': 'subagent'}
-                assert assignment in ready(titled)['argv'][1]
-                header, body = parse_message(ready(titled)['argv'][1])
+                assert assignment in ready(titled)['argv'][-1]
+                header, body = parse_message(ready(titled)['argv'][-1])
                 assert 'Carry out the assignment below.' in header['instruction'] and body == assignment
 
                 def member_title():
@@ -1266,8 +1619,14 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 print('PASS direction Owners execute their own work or assign a verified Executor without Inbox delivery')
 
                 def staged_executor(tier):
-                    pane = success(actor(expert, 'spawn', '--owner', '--name', f'Fixture {tier}',
-                                         '--dispatch-tier', tier))['pane']
+                    launch = success(actor(expert, 'spawn', '--owner', '--name', f'Fixture {tier}',
+                                           '--dispatch-tier', tier, '--dispatch-reason', 'Fixture task scope',
+                                           '--message', 'Verify the initial model.'))
+                    pane = launch['pane']
+                    receipt = launch['launchReceipt']
+                    assert receipt['tier'] == tier and receipt['reason'] == 'Fixture task scope'
+                    assert receipt['actual'] == receipt['selected'] == receipt['recommended']
+                    assert 'Verify the initial model.' in ready(pane)['argv'][-1]
                     thread = register(pane)
                     hook(pane, thread, 'Stop')
                     return pane, thread
@@ -1403,10 +1762,13 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 if old_core := os.environ.get('WB_FIXTURE_OLD_CORE'):
                     old_key = str(uuid.uuid4())
                     mixed = {**peer, 'key': old_key, 'envelope': {**envelope, 'id': old_key}}
+                    before = len(queue_records())
                     assert success(connector_notice(mixed, binary=old_core)) == {'queued': True}
                     assert success(connector_notice(mixed)) == {'queued': True}
-                    assert len([row for row in queue_records() if row[2] == root_thread and row[4] == legacy_message]) == 2
-                    assert not any(parse_message(row[4])[0]['id'] == old_key for row in task_notices(task_id))
+                    delivered = queue_records()[before:]
+                    assert len(delivered) == 1 and delivered[0][2] == root_thread, delivered
+                    header, _ = parse_message(delivered[0][4])
+                    assert delivered[0][4] == legacy_message or header.get('id') == old_key, delivered
                     print('PASS previous Core accepts the new wire payload and shares receipts with the upgraded Core')
                 print('PASS shared task retries deduplicate structured and legacy delivery across connector versions')
 
@@ -1702,6 +2064,440 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                          and tmux('list-clients', '-t', 'report-notices', '-F', '#{client_width}') == '160',
                          'pinned child did not open the target pane')
                 print('PASS native Sidebar shows a pinned direction once, expands it and opens the correct executor')
+
+                for tier in policy:
+                    request_id = str(uuid.uuid4())
+                    args = ['spawn', '--name', f'Automatic {tier}', '--request-id', request_id,
+                            '--message', f'AUTO_TIER_{tier}: reply OK only.']
+                    launch = success(actor(expert, *args))
+                    assert launch['launchReceipt']['tier'] == tier
+                    assert launch['launchReceipt']['actual'] == policy[tier]
+                    classifications = (root / 'classifications').read_text()
+                    assert success(actor(expert, *args)) == launch
+                    assert (root / 'classifications').read_text() == classifications
+                failure(actor(expert, 'spawn', '--name', 'Unknown automatic tier',
+                              '--message', 'AUTO_TIER_unknown'), 'Select Luna, Terra, or Sol')
+                override_profile = json.dumps({'tool': 'codex', 'model': 'gpt-6-luna', 'effort': 'medium',
+                                               'no_fast': True, 'yolo': True})
+                override_launch = success(actor(expert, 'spawn', '--name', 'Override fixture',
+                                                '--dispatch-tier', 'sol', '--dispatch-reason', 'User choice',
+                                                '--profile=' + override_profile, '--message', 'Run once'))
+                assert override_launch['launchReceipt']['recommended'] == policy['sol']
+                assert override_launch['launchReceipt']['actual'] == policy['luna']
+                failure(actor(expert, 'spawn', '--name', 'Unavailable fixture', '--dispatch-tier', 'sol',
+                              '--profile={"tool":"codex","model":"missing-model","effort":"high","no_fast":true}'),
+                        'does not advertise')
+
+                # Old Web's direct Node-to-Core caller has no request ID and
+                # times out after 8 seconds. The reserved pane must be returned
+                # before grading, and concurrent or later retries must not send
+                # the task twice, even after its pane has disappeared.
+                old_node = r'''
+const {execFile} = require('node:child_process');
+const {promisify} = require('node:util');
+delete process.env.TMUX_AGENT_WORKBENCH_WEB_DIR;
+delete process.env.TMUX_AGENT_WORKBENCH_NODE;
+const run = promisify(execFile);
+const core = process.argv[1], args = JSON.parse(process.argv[2]);
+Promise.all([run(core, args), run(core, args)]).then(values => {
+  console.log(JSON.stringify(values.map(value => JSON.parse(value.stdout))));
+}).catch(error => { console.error(error.stderr || error); process.exit(1); });
+'''
+                single_node = old_node.replace('run(core, args), run(core, args)', 'run(core, args)')
+                legacy_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                               '--direction', primary['direction'], '--name', 'Legacy retry fixture',
+                               '--message', 'AUTO_TIER_luna: one request']
+                legacy_env = {'TMUX_AGENT_WORKBENCH_WEB_DIR': str(root),
+                              'TMUX_AGENT_WORKBENCH_NODE': shutil.which('node'),
+                              'WB_FIXTURE_CLASSIFY_DELAY': '3000'}
+                server_key = hashlib.sha256(str(Path(socket).resolve()).encode()).hexdigest()[:16]
+                lock_file = state / 'directions' / f'{server_key}.lock'
+                with lock_file.open('a+') as held:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    started = time.monotonic()
+                    busy = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                    assert busy.returncode != 0 and 'launch is busy' in busy.stderr, busy.stderr
+                    assert 2.5 <= time.monotonic() - started < 7
+                    fcntl.flock(held, fcntl.LOCK_UN)
+                with lock_file.open('a+') as held:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    def release_soon():
+                        time.sleep(.5)
+                        fcntl.flock(held, fcntl.LOCK_UN)
+                    releaser = threading.Thread(target=release_soon)
+                    releaser.start()
+                    started = time.monotonic()
+                    admitted = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                    releaser.join()
+                    assert admitted.returncode == 0, admitted.stderr
+                    assert .4 <= time.monotonic() - started < 2.5
+                start = time.monotonic()
+                legacy = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert legacy.returncode == 0, legacy.stderr
+                assert time.monotonic() - start < 2.5
+                created = json.loads(legacy.stdout)
+                assert created[0]['pane'] == created[1]['pane'], created
+                pane = created[0]['pane']
+                wait(lambda: tmux('show-options', '-pqv', '-t', pane,
+                                  '@workbench_direction_launch_state') == 'complete',
+                     'legacy launch did not complete')
+                legacy_dir = Path(tmux('show-options', '-pqv', '-t', pane,
+                                       '@workbench_direction_launch_dir'))
+                legacy_file = legacy_dir / 'legacy-launch.json'
+                wait(lambda: json.loads(legacy_file.read_text())['phase'] == 'complete',
+                     'legacy worker did not record completion')
+                fingerprint = json.dumps([server_key, primary['session'], primary['direction'],
+                                          'Legacy retry fixture', 'AUTO_TIER_luna: one request',
+                                          None, True, None, None],
+                                         ensure_ascii=False, separators=(',', ':')).encode()
+                digest = hashlib.sha256(fingerprint).hexdigest()
+                legacy_index = state / 'directions' / primary['direction'] / 'legacy-requests' / f'{digest}.json'
+                saved_index = json.loads(legacy_index.read_text())
+                saved_state = json.loads(legacy_file.read_text())
+                for uncertain_time in (None, int(time.time()) + 3600):
+                    legacy_file.write_text(json.dumps({**saved_state, 'finished_at': uncertain_time}))
+                    protected = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                    assert protected.returncode == 0 and json.loads(protected.stdout)[0]['pane'] == pane
+                legacy_file.write_text(json.dumps({**saved_state, 'agent_started_at': None}))
+                missing_identity = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert missing_identity.returncode != 0 and 'process changed' in missing_identity.stderr
+                legacy_file.write_text(json.dumps(saved_state))
+                foreign = 'legacy-foreign:foreign'
+                legacy_index.write_text(json.dumps({**saved_index, 'request': foreign}))
+                legacy_file.write_text(json.dumps({**saved_state, 'request': foreign}))
+                misplaced = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert misplaced.returncode != 0 and 'previous matching Executor' in misplaced.stderr, misplaced.stderr
+                legacy_index.write_text(json.dumps(saved_index))
+                legacy_file.write_text(json.dumps(saved_state))
+                # Completed requests are reused briefly; after expiration an
+                # intentional repeat is indistinguishable from a late retry.
+                repeat = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert repeat.returncode == 0, repeat.stderr
+                assert json.loads(repeat.stdout)[0]['pane'] == pane
+                legacy_file.write_text(json.dumps({**saved_state, 'finished_at': int(time.time()) - 32}))
+                repeat = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert repeat.returncode == 0, repeat.stderr
+                new_pane = json.loads(repeat.stdout)[0]['pane']
+                assert new_pane != pane
+                new_dir = Path(tmux('show-options', '-pqv', '-t', new_pane,
+                                    '@workbench_direction_launch_dir'))
+                new_file = new_dir / 'legacy-launch.json'
+                def second_worker():
+                    value = json.loads(new_file.read_text())
+                    return value if value['phase'] == 'classifying' and value['worker_pid'] else None
+                os.kill(wait(second_worker, 'second legacy classifier did not start')['worker_pid'], signal.SIGKILL)
+                tmux('respawn-pane', '-k', '-t', new_pane, 'exec sleep 60')
+                changed = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert changed.returncode != 0 and 'startup changed' in changed.stderr, changed.stderr
+                tmux('kill-pane', '-t', new_pane)
+                removed = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert removed.returncode != 0 and 'previous matching Executor' in removed.stderr, removed.stderr
+                quick_args = ['direction', 'spawn', '--session', primary['session']]
+                quick = run(['node', '-e', single_node, core, json.dumps(quick_args)], env=legacy_env)
+                assert quick.returncode == 0, quick.stderr
+                quick_pane = json.loads(quick.stdout)[0]['pane']
+                quick_dir = Path(tmux('show-options', '-pqv', '-t', quick_pane,
+                                      '@workbench_direction_launch_dir'))
+                quick_file = quick_dir / 'legacy-launch.json'
+                wait(lambda: json.loads(quick_file.read_text())['phase'] == 'complete',
+                     'legacy quick launch did not finish')
+                second_quick = run(['node', '-e', single_node, core, json.dumps(quick_args)], env=legacy_env)
+                assert second_quick.returncode == 0, second_quick.stderr
+                assert json.loads(second_quick.stdout)[0]['pane'] == quick_pane
+                quick_state = json.loads(quick_file.read_text())
+                quick_file.write_text(json.dumps({**quick_state, 'finished_at': int(time.time()) - 32}))
+                second_quick = run(['node', '-e', single_node, core, json.dumps(quick_args)], env=legacy_env)
+                assert second_quick.returncode == 0, second_quick.stderr
+                assert json.loads(second_quick.stdout)[0]['pane'] != quick_pane
+                explicit_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                 '--direction', primary['direction'], '--name', 'Explicit legacy tier',
+                                 '--dispatch-tier', 'sol', '--message', 'AUTO_TIER_luna: run once']
+                explicit = run(['node', '-e', single_node, core, json.dumps(explicit_args)], env=legacy_env)
+                assert explicit.returncode == 0, explicit.stderr
+                explicit_pane = json.loads(explicit.stdout)[0]['pane']
+                wait(lambda: tmux('show-options', '-pqv', '-t', explicit_pane,
+                                  '@workbench_direction_launch_state') == 'complete',
+                     'explicit legacy tier did not finish')
+                receipt = json.loads(tmux('show-options', '-pqv', '-t', explicit_pane,
+                                          '@workbench_launch_receipt'))
+                assert receipt['tier'] == 'sol' and receipt['actual'] == policy['sol'], receipt
+                bad_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                            '--direction', primary['direction'], '--name', 'Unavailable legacy provider',
+                            '--profile={"tool":"claude-trae","model":"DeepSeek-V4.1-Flash"}', '--message', 'Run once']
+                bad = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=legacy_env)
+                assert bad.returncode == 0, bad.stderr
+                bad_pane = json.loads(bad.stdout)[0]['pane']
+                bad_directory = Path(tmux('show-options', '-pqv', '-t', bad_pane,
+                                          '@workbench_direction_launch_dir'))
+                bad_file = bad_directory / 'legacy-launch.json'
+                wait(lambda: json.loads(bad_file.read_text())['phase'] == 'retryable',
+                     'invalid legacy provider did not retain a safe retry')
+                before_bad_retry = json.loads(bad_file.read_text())
+                def worker_exited(pid):
+                    status = run(['ps', '-o', 'stat=', '-p', str(pid)])
+                    return status.returncode != 0 or status.stdout.strip().startswith('Z')
+
+                # A separate, persistent terminal makes the recovery steps
+                # visible to old Web without writing into the Agent's TUI.
+                for preserve_guide in (False, True):
+                    guidance_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                     '--direction', primary['direction'], '--name', f'Guidance {preserve_guide}',
+                                     '--message', 'AUTO_TIER_luna: recover after preparation']
+                    failing_env = {**legacy_env, 'WB_FIXTURE_CLASSIFY_FAIL': '1'}
+                    created = run(['node', '-e', single_node, core, json.dumps(guidance_args)], env=failing_env)
+                    assert created.returncode == 0, created.stderr
+                    original = json.loads(created.stdout)[0]['pane']
+                    directory = Path(tmux('show-options', '-pqv', '-t', original, '@workbench_direction_launch_dir'))
+                    record = directory / 'legacy-launch.json'
+                    def failed_with_guide():
+                        value = json.loads(record.read_text())
+                        return value if value['phase'] == 'retryable' and (value.get('guidance') or {}).get('pane') else None
+                    failed = wait(failed_with_guide, 'recovery guidance did not appear')
+                    guide = failed['guidance']['pane']
+                    wait(lambda: tmux('display-message', '-p', '-t', original, '#{window_name}').startswith('Sessions: Recovery '),
+                         'recovery link did not appear in the original window')
+                    content = wait(lambda: (text := tmux('capture-pane', '-p', '-S', '-100', '-t', guide))
+                                   and (text if 'Recovery for' in text else None), 'guidance was not rendered',
+                                   diagnostic=lambda: {'size': tmux('display-message', '-p', '-t', guide,
+                                       '#{pane_width}x#{pane_height} #{pane_dead} #{pane_pid} #{pane_current_command}'),
+                                       'record': json.loads(record.read_text()),
+                                       'start': tmux('display-message', '-p', '-t', guide, '#{pane_start_command}'),
+                                       'text': tmux('capture-pane', '-p', '-S', '-100', '-t', guide)})
+                    assert original in content and 'retry creation' in content
+                    assert int(tmux('display-message', '-p', '-t', original, '#{pane_pid}')) == failed['pid']
+                    wait(lambda: worker_exited(failed['worker_pid']), 'failed guidance worker did not exit')
+                    tmux('rename-window', '-t', original, 'User renamed Executor')
+                    if preserve_guide:
+                        tmux('rename-window', '-t', guide, 'User saved guidance')
+                    recovered = run(['node', '-e', single_node, core, json.dumps(guidance_args)], env=legacy_env)
+                    assert recovered.returncode == 0 and json.loads(recovered.stdout)[0]['pane'] == original
+                    wait(lambda: json.loads(record.read_text())['phase'] == 'complete', 'guidance retry did not complete')
+                    assert tmux('display-message', '-p', '-t', original, '#{window_name}') == 'User renamed Executor'
+                    present = run(['tmux', '-S', socket, 'display-message', '-p', '-t', guide, '#{pane_id}'])
+                    if preserve_guide:
+                        assert present.returncode == 0 and present.stdout.strip() == guide, (
+                            present.returncode, present.stdout, present.stderr, json.loads(record.read_text()),
+                            tmux('list-sessions', '-F', '#{session_id} #{session_name}'))
+                        tmux('kill-pane', '-t', guide)
+                    else:
+                        wait(lambda: run(['tmux', '-S', socket, 'display-message', '-p', '-t', guide,
+                                          '#{pane_id}']).stdout.strip() != guide, 'owned guidance was not cleaned up',
+                             diagnostic=lambda: {'record': json.loads(record.read_text()),
+                                      'window': tmux('display-message', '-p', '-t', guide,
+                                          '#{session_id} #{pane_pid} #{window_name} #{window_panes} #{@workbench_recovery_token}')})
+                print('PASS recovery guidance preserves Agent input and user names, and cleans only its own unchanged window')
+                interrupted_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                    '--direction', primary['direction'], '--name', 'Guidance allocation crash',
+                                    '--message', 'AUTO_TIER_luna: recover after crash']
+                interrupted_env = {**legacy_env, 'WB_FIXTURE_CLASSIFY_FAIL': '1',
+                                   'WORKBENCH_TEST_GUIDANCE_FAULT': 'after-reservation'}
+                interrupted = run(['node', '-e', single_node, core, json.dumps(interrupted_args)], env=interrupted_env)
+                assert interrupted.returncode == 0, interrupted.stderr
+                interrupted_pane = json.loads(interrupted.stdout)[0]['pane']
+                interrupted_dir = Path(tmux('show-options', '-pqv', '-t', interrupted_pane, '@workbench_direction_launch_dir'))
+                interrupted_file = interrupted_dir / 'legacy-launch.json'
+                def interrupted_reservation():
+                    value = json.loads(interrupted_file.read_text())
+                    return value if value['phase'] == 'retryable' and (value.get('guidance') or {}).get('pane') == '' else None
+                reserved = wait(interrupted_reservation, 'guidance reservation was not persisted')
+                wait(lambda: worker_exited(reserved['worker_pid']), 'interrupted guidance worker did not exit')
+                retry_failure = run(['node', '-e', single_node, core, json.dumps(interrupted_args)],
+                                    env={**legacy_env, 'WB_FIXTURE_CLASSIFY_FAIL': '1'})
+                assert retry_failure.returncode == 0 and json.loads(retry_failure.stdout)[0]['pane'] == interrupted_pane
+                wait(lambda: (value := json.loads(interrupted_file.read_text()))['phase'] == 'retryable'
+                     and value['token'] != reserved['token'], 'failed retry did not finish')
+                after = json.loads(interrupted_file.read_text())
+                assert after['guidance']['token'] == reserved['guidance']['token'] and after['guidance']['pane'] == ''
+                windows = tmux('list-windows', '-t', primary['session'], '-F', '#{window_name}')
+                assert f'Recovery {interrupted_pane}' not in windows
+                wait(lambda: worker_exited(after['worker_pid']), 'second interrupted worker did not exit')
+                retry = run(['node', '-e', single_node, core, json.dumps(interrupted_args)], env=legacy_env)
+                assert retry.returncode == 0 and json.loads(retry.stdout)[0]['pane'] == interrupted_pane
+                wait(lambda: json.loads(interrupted_file.read_text())['phase'] == 'complete', 'interrupted launch did not recover')
+                print('PASS interrupted guidance allocation does not duplicate a possibly created window')
+                after_window_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                     '--direction', primary['direction'], '--name', 'Guidance created then crash',
+                                     '--message', 'AUTO_TIER_luna: recover created guidance']
+                after_window_env = {**legacy_env, 'WB_FIXTURE_CLASSIFY_FAIL': '1',
+                                    'WORKBENCH_TEST_GUIDANCE_FAULT': 'after-window'}
+                created = run(['node', '-e', single_node, core, json.dumps(after_window_args)], env=after_window_env)
+                assert created.returncode == 0, created.stderr
+                after_window_pane = json.loads(created.stdout)[0]['pane']
+                after_window_dir = Path(tmux('show-options', '-pqv', '-t', after_window_pane,
+                                             '@workbench_direction_launch_dir'))
+                after_window_file = after_window_dir / 'legacy-launch.json'
+                def after_window_state():
+                    value = json.loads(after_window_file.read_text())
+                    return value if value['phase'] == 'retryable' and (value.get('guidance') or {}).get('pane') == '' else None
+                orphaned = wait(after_window_state, 'created guidance reservation was not retained')
+                token = orphaned['guidance']['token']
+                def tagged_guides():
+                    rows = tmux('list-panes', '-a', '-F',
+                                '#{pane_id}\t#{pane_start_command}')
+                    return [row.split('\t')[0] for row in rows.splitlines() if token in row]
+                guide = wait(lambda: tagged_guides() or None, 'created guidance did not mark itself')
+                assert len(guide) == 1
+                wait(lambda: worker_exited(orphaned['worker_pid']), 'crashed guidance worker did not exit')
+                resumed = run(['node', '-e', single_node, core, json.dumps(after_window_args)], env=legacy_env)
+                assert resumed.returncode == 0 and json.loads(resumed.stdout)[0]['pane'] == after_window_pane
+                wait(lambda: json.loads(after_window_file.read_text())['phase'] == 'complete', 'created guidance launch did not recover')
+                wait(lambda: not tagged_guides(), 'identified orphaned guidance was not cleaned up')
+                print('PASS a guidance window created before a crash is identified and safely cleaned')
+                waiting_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                '--direction', primary['direction'], '--name', 'Guidance waiting',
+                                '--dispatch-tier', 'luna', '--message', 'AUTO_TIER_luna: recover waiting']
+                (root / 'footer-mismatch').write_text('1')
+                waiting = run(['node', '-e', single_node, core, json.dumps(waiting_args)], env=legacy_env)
+                assert waiting.returncode == 0, waiting.stderr
+                waiting_pane = json.loads(waiting.stdout)[0]['pane']
+                waiting_dir = Path(tmux('show-options', '-pqv', '-t', waiting_pane, '@workbench_direction_launch_dir'))
+                waiting_file = waiting_dir / 'legacy-launch.json'
+                def waiting_with_guide():
+                    value = json.loads(waiting_file.read_text())
+                    return value if value['phase'] == 'waiting' and (value.get('guidance') or {}).get('pane') else None
+                waiting_state = wait(waiting_with_guide, 'waiting guidance did not appear')
+                (root / 'footer-mismatch').unlink()
+                waiting_guide = waiting_state['guidance']['pane']
+                content = wait(lambda: (text := tmux('capture-pane', '-p', '-S', '-100', '-t', waiting_guide))
+                               and (text if 'direction finish-launch' in text else None), 'waiting guidance was not rendered').replace('\n', ' ')
+                assert 'direction finish-launch' in content and '--pane' in content and waiting_pane in content
+                assert json.loads((waiting_dir / 'pending-launch.json').read_text())['phase'] == 'waiting'
+                assert not (root / f'ready-{waiting_pane}.json').exists()
+                (root / f'profile-{waiting_pane}').write_text('gpt-6-luna medium Standard')
+                wait(lambda: 'gpt-6-luna medium Standard' in tmux('capture-pane', '-p', '-t', waiting_pane),
+                     'corrected model did not appear')
+                finish = run([core, 'direction', 'finish-launch', '--pane', waiting_pane])
+                assert finish.returncode == 0, finish.stderr
+                wait(lambda: json.loads(waiting_file.read_text())['phase'] == 'complete', 'waiting launch did not finish')
+                wait(lambda: run(['tmux', '-S', socket, 'display-message', '-p', '-t', waiting_guide,
+                                  '#{pane_id}']).stdout.strip() != waiting_guide, 'waiting guidance was not cleaned up')
+                print('PASS waiting guidance shows the recovery command and cleans up after finish-launch')
+                wait(lambda: worker_exited(before_bad_retry['worker_pid']), 'failed worker did not exit')
+                retry_fault_env = {**legacy_env, 'WORKBENCH_TEST_LEGACY_WORKER_FAULT': 'before-spawn'}
+                retry_fault = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=retry_fault_env)
+                assert retry_fault.returncode != 0 and 'worker was not spawned' in retry_fault.stderr, retry_fault.stderr
+                assert json.loads(bad_file.read_text())['phase'] == 'retryable'
+                assert tmux('display-message', '-p', '-t', bad_pane, '#{window_name}').startswith('retry ')
+                bad_retry = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=legacy_env)
+                assert bad_retry.returncode == 0 and json.loads(bad_retry.stdout)[0]['pane'] == bad_pane, bad_retry.stderr
+                wait(lambda: (value := json.loads(bad_file.read_text()))['phase'] == 'retryable'
+                     and value['token'] != before_bad_retry['token'], 'safe retry was not completed')
+                after_bad_retry = json.loads(bad_file.read_text())
+                assert after_bad_retry['pid'] == before_bad_retry['pid']
+                wait(lambda: worker_exited(after_bad_retry['worker_pid']), 'safe retry worker did not exit')
+                retry_identity_env = {**legacy_env, 'WORKBENCH_TEST_LEGACY_WORKER_FAULT': 'identity-unavailable'}
+                retry_identity = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=retry_identity_env)
+                assert retry_identity.returncode != 0 and 'worker identity unavailable' in retry_identity.stderr, retry_identity.stderr
+                wait(lambda: (value := json.loads(bad_file.read_text()))['phase'] == 'retryable'
+                     and value['token'] != after_bad_retry['token'] and value['worker_pid'] is not None,
+                     'retry worker did not register itself after a lost identity response')
+                registered = json.loads(bad_file.read_text())
+                assert registered['pid'] == before_bad_retry['pid'] and not (bad_directory / 'pending-launch.json').exists()
+                wait(lambda: worker_exited(registered['worker_pid']), 'registered worker did not exit')
+                tmux('kill-pane', '-t', bad_pane)
+                after_closed = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=legacy_env)
+                assert after_closed.returncode != 0 and 'previous matching Executor' in after_closed.stderr, after_closed.stderr
+                restart_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                '--direction', primary['direction'], '--name', 'Legacy crashed classifier',
+                                '--message', 'AUTO_TIER_luna: resume once']
+                restart = run(['node', '-e', single_node, core, json.dumps(restart_args)], env=legacy_env)
+                assert restart.returncode == 0, restart.stderr
+                restarted_pane = json.loads(restart.stdout)[0]['pane']
+                restarted_dir = Path(tmux('show-options', '-pqv', '-t', restarted_pane,
+                                          '@workbench_direction_launch_dir'))
+                worker_file = restarted_dir / 'legacy-launch.json'
+                def running_legacy_worker():
+                    value = json.loads(worker_file.read_text())
+                    return value if value['phase'] == 'classifying' and value['worker_pid'] else None
+                worker = wait(running_legacy_worker, 'legacy classifier did not start')
+                os.kill(worker['worker_pid'], signal.SIGKILL)
+                retry = run(['node', '-e', single_node, core, json.dumps(restart_args)], env=legacy_env)
+                assert retry.returncode == 0 and json.loads(retry.stdout)[0]['pane'] == restarted_pane, retry.stderr
+                wait(lambda: tmux('show-options', '-pqv', '-t', restarted_pane,
+                                  '@workbench_direction_launch_state') == 'complete',
+                     'legacy classifier was not safely resumed')
+                uncertain_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                  '--direction', primary['direction'], '--name', 'Uncertain legacy delivery',
+                                  '--message', 'AUTO_TIER_luna: do not replay']
+                uncertain = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
+                assert uncertain.returncode == 0, uncertain.stderr
+                uncertain_pane = json.loads(uncertain.stdout)[0]['pane']
+                uncertain_dir = Path(tmux('show-options', '-pqv', '-t', uncertain_pane,
+                                          '@workbench_direction_launch_dir'))
+                uncertain_file = uncertain_dir / 'legacy-launch.json'
+                def uncertain_worker():
+                    value = json.loads(uncertain_file.read_text())
+                    return value if value['phase'] == 'classifying' and value['worker_pid'] else None
+                uncertain_state = wait(uncertain_worker, 'uncertain fixture did not start')
+                os.kill(uncertain_state['worker_pid'], signal.SIGKILL)
+                (uncertain_dir / 'pending-launch.json').write_text(json.dumps({
+                    'pane': uncertain_pane, 'pid': uncertain_state['pid'], 'prompt': 'fixture',
+                    'tier': 'luna', 'reason': 'fixture', 'recommended': policy['luna'],
+                    'selected': policy['luna'], 'phase': 'delivering',
+                }))
+                time.sleep(.2)
+                blocked = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
+                assert blocked.returncode != 0 and 'worker cannot be verified' in blocked.stderr, blocked.stderr
+                uncertain_file.write_text(json.dumps({**uncertain_state, 'phase': 'starting'}))
+                blocked_start = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
+                assert blocked_start.returncode != 0 and 'startup may have progressed' in blocked_start.stderr, blocked_start.stderr
+                (uncertain_dir / 'pending-launch.json').unlink()
+                uncertain_file.write_text(json.dumps({**uncertain_state, 'phase': 'queued',
+                                                       'worker_pid': None, 'worker_started_at': None}))
+                unverified = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
+                assert unverified.returncode != 0 and 'worker cannot be verified' in unverified.stderr, unverified.stderr
+                def pane_named(fragment):
+                    rows = tmux('list-panes', '-s', '-t', primary['session'], '-F', '#{pane_id}\t#{window_name}')
+                    return next((row.split('\t', 1)[0] for row in rows.splitlines() if fragment in row), None)
+                fault_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                              '--direction', primary['direction'], '--name', 'Spawn fault fixture',
+                              '--message', 'AUTO_TIER_luna: retry after startup fault']
+                fault_env = {**legacy_env, 'WORKBENCH_TEST_LEGACY_WORKER_FAULT': 'before-spawn'}
+                fault = run(['node', '-e', single_node, core, json.dumps(fault_args)], env=fault_env)
+                assert fault.returncode != 0 and 'worker was not spawned' in fault.stderr, fault.stderr
+                fault_pane = wait(lambda: pane_named('Spawn fault fixture'), 'spawn fault pane missing')
+                fault_dir = Path(tmux('show-options', '-pqv', '-t', fault_pane, '@workbench_direction_launch_dir'))
+                fault_state = json.loads((fault_dir / 'legacy-launch.json').read_text())
+                assert fault_state['phase'] == 'retryable' and fault_state['worker_not_started']
+                assert fault_state.get('guidance', {}).get('pane')
+                assert tmux('display-message', '-p', '-t', fault_pane, '#{window_name}').startswith('Sessions: Recovery ')
+                fixed = run(['node', '-e', single_node, core, json.dumps(fault_args)], env=legacy_env)
+                assert fixed.returncode == 0 and json.loads(fixed.stdout)[0]['pane'] == fault_pane, fixed.stderr
+                wait(lambda: tmux('show-options', '-pqv', '-t', fault_pane,
+                                  '@workbench_direction_launch_state') == 'complete',
+                     'spawn fault was not recovered')
+                identity_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                 '--direction', primary['direction'], '--name', 'Worker identity fault',
+                                 '--message', 'AUTO_TIER_luna: do not replay']
+                identity_env = {**legacy_env, 'WORKBENCH_TEST_LEGACY_WORKER_FAULT': 'identity-unavailable'}
+                identity = run(['node', '-e', single_node, core, json.dumps(identity_args)], env=identity_env)
+                assert identity.returncode != 0 and 'worker identity unavailable' in identity.stderr, identity.stderr
+                identity_pane = wait(lambda: pane_named('Worker identity fault'), 'identity fault pane missing')
+                identity_dir = Path(tmux('show-options', '-pqv', '-t', identity_pane, '@workbench_direction_launch_dir'))
+                identity_state = json.loads((identity_dir / 'legacy-launch.json').read_text())
+                assert identity_state['phase'] == 'uncertain' and not identity_state['worker_not_started']
+                assert identity_state.get('guidance', {}).get('pane')
+                assert tmux('display-message', '-p', '-t', identity_pane, '#{window_name}').startswith('Sessions: Recovery ')
+                time.sleep(.3)
+                assert not (identity_dir / 'pending-launch.json').exists()
+                blocked_identity = run(['node', '-e', single_node, core, json.dumps(identity_args)], env=legacy_env)
+                assert blocked_identity.returncode != 0 and 'launch is uncertain' in blocked_identity.stderr, blocked_identity.stderr
+                abandoned_name = 'Interrupted allocation'
+                abandoned_task = 'AUTO_TIER_luna: resume allocation'
+                fingerprint = json.dumps([server_key, primary['session'], primary['direction'],
+                                          abandoned_name, abandoned_task, None, True, None, None],
+                                         ensure_ascii=False, separators=(',', ':')).encode()
+                digest = hashlib.sha256(fingerprint).hexdigest()
+                index = state / 'directions' / primary['direction'] / 'legacy-requests' / f'{digest}.json'
+                index.parent.mkdir(parents=True, exist_ok=True)
+                index.write_text(json.dumps({'pane': '', 'request': f'legacy-{digest}:{digest}',
+                                             'directory': str(index.parent / 'unallocated')}))
+                abandoned_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                  '--direction', primary['direction'], '--name', abandoned_name,
+                                  '--message', abandoned_task]
+                recovered = run(['node', '-e', single_node, core, json.dumps(abandoned_args)], env=legacy_env)
+                assert recovered.returncode == 0 and json.loads(recovered.stdout)[0]['pane'], recovered.stderr
+                print('PASS legacy Web reuses incomplete and recently completed launches; expired launches create new Executors')
 
 
         finally:

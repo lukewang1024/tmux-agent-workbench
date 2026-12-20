@@ -62,3 +62,21 @@ export function mountScrollableContainer(scroller, { balanceInline = false, fade
   layoutChanged();
   return { follow() { setFollowing(true); layoutChanged(); }, layoutChanged, positionChanged };
 }
+
+
+// Scroll events can come from follow-to-bottom, layout, or a terminal repaint.
+// Observe the input that starts a scroll instead.
+export function observeManualScroll(scroller, onScroll, signal) {
+  const options = { capture: true, passive: true, signal };
+  scroller.addEventListener('wheel', (event) => {
+    if (event.isTrusted && !event.ctrlKey && !event.metaKey && (event.deltaY || event.deltaX)) onScroll();
+  }, options);
+  scroller.addEventListener('touchmove', (event) => {
+    if (event.isTrusted && event.touches.length === 1) onScroll();
+  }, options);
+  scroller.addEventListener('keydown', (event) => {
+    if (event.isTrusted && !event.ctrlKey && !event.metaKey && !event.altKey
+        && event.target === scroller
+        && ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) onScroll();
+  }, options);
+}

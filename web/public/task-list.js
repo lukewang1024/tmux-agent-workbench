@@ -13,7 +13,7 @@ export const taskSortOptions = {
 const defaultSort = 'number-desc';
 
 export function mountTaskList(root, {
-  t, read, writePin, movePin, openTask, mountMenu, dismissMenu, focusFallback, onTasks, onError, onFilterChange, onSortChange,
+  t, read, writePin, movePin, openPinMenu, openTask, mountMenu, dismissMenu, focusFallback, onTasks, onError, onFilterChange, onSortChange,
   includesTask, selectedStates,
 }) {
   const pending = new Set();
@@ -25,6 +25,7 @@ export function mountTaskList(root, {
   let pendingOrder;
   let generation = 0;
   const pinOrder = mountPinOrder(root, {
+    onMenu: openPinMenu,
     onCancel: render,
     async onMove(row, neighbor, before) {
       if (pendingOrder) {
@@ -37,15 +38,16 @@ export function mountTaskList(root, {
       render();
       try {
         await movePin(edit);
+        if (account === generation) await refresh(true, { renderRows: false });
       } catch (error) {
-        if (account === generation) onError(error.message);
+        if (account === generation) {
+          onError(error.message);
+          void refresh(true);
+        }
       } finally {
         if (account === generation) {
-          await refresh(true, { renderRows: false });
-          if (account === generation) {
-            pendingOrder = null;
-            render();
-          }
+          pendingOrder = null;
+          render();
         }
       }
     },
@@ -90,7 +92,10 @@ export function mountTaskList(root, {
       menu: editable && ((row, actions) => mountMenu(row, actions, task, () => togglePin(task))),
     });
     row.dataset.task = task.id;
-    if (reorderable) row.dataset.pinKey = String(task.id);
+    if (reorderable) {
+      row.dataset.pinKey = String(task.id);
+      pinOrder.bindGrip(row.querySelector('.pin-grip'));
+    }
     return row;
   }
 
@@ -108,6 +113,8 @@ export function mountTaskList(root, {
   function render() {
     onFilterChange();
     if (!rows || pinOrder.active) return;
+    pinOrder.cancel();
+    const pinnedScroll = root.querySelector('.task-pinned')?.scrollTop || 0;
     const restoreFocus = preserveRecordListFocus(root, dismissMenu, focusFallback);
     const visible = rows.filter((task) => includesTask(task) && matchesSelection(selectedStates, task.state));
     const pins = visible.filter((task) => task.pinned);
@@ -123,6 +130,7 @@ export function mountTaskList(root, {
     content.push(...regular.map((task) => taskRow(task)));
     if (!content.length) content.push(make('p', 'empty', t(rows.length || selectedStates.size ? 'taskFilteredEmpty' : 'kanbanEmpty')));
     root.replaceChildren(...content);
+    if (pinnedScroll && pinned.length) content[0].scrollTop = pinnedScroll;
     restoreFocus();
   }
 
@@ -155,13 +163,16 @@ export function mountTaskList(root, {
     filterEntries,
     refresh,
     render,
+    cancelPinOrder: pinOrder.cancel,
     show(id, canEdit) {
       if (selected === id && editable === canEdit) return;
+      pinOrder.cancel();
       selected = id;
       editable = canEdit;
       render();
     },
     reset() {
+      pinOrder.cancel();
       request = null;
       generation++;
       rows = undefined;

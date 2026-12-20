@@ -31,6 +31,12 @@ Chromium's system libraries are missing. The optional DeepSeek Harness smoke
 test also needs a pinned CLI via `WORKBENCH_TEST_DSH_BIN`. The rest of the Web
 suite uses local fixtures and needs no provider accounts.
 
+The native notification test runs real client, daemon, relay, and tmux processes
+with isolated configuration and platform helpers. To exercise a mixed rollout,
+set `WORKBENCH_TEST_LEGACY_CORE` to a compatible pre-change core when running
+`tests/native-notification-policy.py` with the new core and the Codex fixture
+binary as its two arguments.
+
 OpenCode's native split path can also be checked with real OpenCode 1.18.32
 and 2.0.25 executables and a local mock model. These tests own a temporary tmux
 server and mock agents; it does not connect to an existing server or model:

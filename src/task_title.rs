@@ -75,6 +75,7 @@ struct Window {
     id: String,
     name: String,
     protected: bool,
+    layout_protected: bool,
     automatic_rename: bool,
     task_name: Option<String>,
     team_role: String,
@@ -84,6 +85,9 @@ struct Window {
     direction: bool,
     direction_expert: bool,
     direction_title: bool,
+    manual_revision: String,
+    linked: bool,
+    launch_pending: bool,
 }
 
 impl Window {
@@ -153,6 +157,9 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
             "#{@workbench_direction}",
             "#{@workbench_direction_expert}",
             crate::direction::TITLE_FORMAT,
+            "#{@workbench_direction_rename_revision}",
+            "#{window_linked}",
+            "#{@workbench_direction_launch_state}",
             "#{pane_title}",
         ]
         .join(&separator)
@@ -178,29 +185,34 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
         .ok_or("missing task title inventory marker")?;
     // Pane titles can contain the separator. It is deliberately the last
     // field, so the remaining title is retained without corrupting metadata.
-    let fields: Vec<_> = pane_fields.splitn(16, separator.as_str()).collect();
-    if fields.len() != 16 || !fields[1].starts_with('@') {
+    let fields: Vec<_> = pane_fields.splitn(19, separator.as_str()).collect();
+    if fields.len() != 19 || !fields[1].starts_with('@') {
         return Err("agent pane moved or expired; retry with its current identity".into());
     }
+    let layout_protected = (!fields[3].is_empty() && fields[3] != "0" && fields[8].is_empty())
+        || !fields[4].is_empty()
+        || (target.starts_with('%') && matches!(fields[5], "sidebar" | "task"))
+        || fields[6] == "on";
+    let direction_expert = !fields[12].is_empty() && fields[12] == fields[13];
     Ok((
         fields[0].into(),
         Window {
             id: fields[1].into(),
             name: fields[2].into(),
-            protected: (!fields[3].is_empty() && fields[3] != "0" && fields[8].is_empty())
-                || !fields[4].is_empty()
-                || (target.starts_with('%') && matches!(fields[5], "sidebar" | "task"))
-                || fields[6] == "on"
-                || (!fields[12].is_empty() && fields[12] == fields[13]),
+            protected: layout_protected || direction_expert,
+            layout_protected,
             automatic_rename: fields[7] == "1",
             task_name: (!fields[8].is_empty()).then(|| fields[9].to_owned()),
             team_role: fields[10].into(),
             encoded_title_state: encoded_title_state.trim_end_matches('\n').into(),
             agent_team: fields[11].into(),
             direction: uuid::Uuid::parse_str(fields[12]).is_ok(),
-            direction_expert: !fields[12].is_empty() && fields[12] == fields[13],
+            direction_expert,
             direction_title: fields[14] == "1",
-            pane_title: fields[15].into(),
+            manual_revision: fields[15].into(),
+            linked: fields[16] == "1",
+            launch_pending: !matches!(fields[17], "" | "complete"),
+            pane_title: fields[18].into(),
         },
     ))
 }
@@ -465,6 +477,7 @@ fn with_window<T>(
     let previous = decode_state(&current.encoded_title_state)?;
     let preserved = current.protected
         || current.direction_title
+        || !current.manual_revision.is_empty()
         || !current.generic_name()
         || previous.as_ref().is_some_and(|state| {
             current.name != state.title.as_deref().unwrap_or(&state.initial_name)
@@ -491,6 +504,7 @@ fn sync_thread_name(
         || title.contains("#[")
         || agent.exited
         || agent.relay_focus.is_some()
+        || agent.direction_manual_title.is_some()
     {
         return Ok(());
     }
@@ -504,6 +518,7 @@ fn sync_thread_name(
     let current = window(&server, agent)?;
     if current.protected
         || current.direction_title
+        || !current.manual_revision.is_empty()
         || current.name == title
         || current.team_role == "worker"
     {
@@ -836,7 +851,17 @@ pub fn hook_output(
         if agent.thread_name.is_some() {
             sync_thread_name(&bound_paths, &snapshot, &agent, clear)?;
         }
-        with_window(
+        let rules_context = crate::direction::rules::hook_context(
+            &bound_paths,
+            &snapshot,
+            &agent,
+            session,
+            event,
+            payload,
+        )
+        .ok()
+        .flatten();
+        let mut output = with_window(
             &bound_paths,
             &snapshot,
             &agent,
@@ -889,7 +914,17 @@ pub fn hook_output(
                     _ => Ok(json!({})),
                 }
             },
-        )
+        ).unwrap_or_else(|_| json!({}));
+        if let Some(rules_context) = rules_context {
+            let context = output["hookSpecificOutput"]["additionalContext"].as_str();
+            let context = match context.filter(|text| !text.is_empty()) {
+                Some(title) => format!("{title}\n\n{rules_context}"),
+                None => rules_context,
+            };
+            output["hookSpecificOutput"] =
+                json!({"hookEventName": event, "additionalContext": context});
+        }
+        Ok(output)
     })();
     // A missing daemon, expired pane, or unavailable lock must not block work.
     result.unwrap_or_else(|_| json!({}))
@@ -949,9 +984,15 @@ pub(crate) fn set_direction_title(
     target: &TmuxTarget,
     direction: &str,
     title: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let _lock = window_lock_wait(paths, server, &target.window_id, Duration::from_millis(500))?;
     let (pane, current) = window_at(server, &target.pane_id)?;
+    if pane == target.pane_id
+        && current.id == target.window_id
+        && !current.manual_revision.is_empty()
+    {
+        return Ok(false);
+    }
     if pane != target.pane_id
         || current.id != target.window_id
         || !current.direction
@@ -961,11 +1002,7 @@ pub(crate) fn set_direction_title(
         return Err("the direction member changed or its window has a protected title".into());
     }
     let id = &current.id;
-    let condition = format!(
-        "#{{&&:#{{==:#{{session_id}}:#{{window_id}}:#{{@workbench_direction}},{}:{id}:{direction}}},#{{==:#{{window_name}},{}}}}}",
-        target.session_id,
-        format_literal(&current.name)
-    );
+    let condition = direction_title_condition(target, direction, &current);
     let commands = format!(
         "rename-window -t {id} -- {} ; set-option -w -t {id} {} {direction} ; set-option -wqu -t {id} {STATE_OPTION}",
         quote(title),
@@ -979,7 +1016,128 @@ pub(crate) fn set_direction_title(
     if actual_pane != pane || actual.id != *id || !actual.direction_title || actual.name != title {
         return Err("the direction member or its window title changed concurrently".into());
     }
-    Ok(())
+    Ok(true)
+}
+
+fn direction_title_condition(target: &TmuxTarget, direction: &str, window: &Window) -> String {
+    let revision = crate::direction::MANUAL_REVISION;
+    format!(
+        "#{{&&:#{{==:#{{session_id}}:#{{window_id}}:#{{@workbench_direction}}:#{{{revision}}},{}:{}:{direction}:{}}},#{{==:#{{window_name}},{}}}}}",
+        target.session_id,
+        target.window_id,
+        format_literal(&window.manual_revision),
+        format_literal(&window.name)
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentRename {
+    pub pane: String,
+    pub key: String,
+    pub agent: String,
+    pub session: String,
+    pub window: String,
+    pub direction: uuid::Uuid,
+    pub window_name: String,
+    pub revision: Option<uuid::Uuid>,
+    pub title: String,
+}
+
+const RENAME_CHANGED: &str = "The Agent or its name changed. Refresh and reopen Rename.";
+const RENAME_INVALID: &str = "Enter a name of 1–64 characters without controls or tmux formats.";
+
+pub fn rename_direction_agent(
+    paths: &Paths,
+    server: &ServerIdentity,
+    request: AgentRename,
+) -> Result<Value, String> {
+    if request.title.chars().any(char::is_control) || request.title.contains("#(") {
+        return Err(RENAME_INVALID.into());
+    }
+    let title = crate::direction::member_title(&request.title).map_err(|_| RENAME_INVALID)?;
+    let parts: Vec<_> = request.key.split('.').collect();
+    let [pid, start, index, root] = parts.as_slice() else {
+        return Err(RENAME_CHANGED.into());
+    };
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+        || request.pane != format!("%{index}")
+    {
+        return Err(RENAME_CHANGED.into());
+    }
+    let pane = &request.pane;
+    let target = crate::task_placement::target(server, pane).map_err(|_| RENAME_CHANGED)?;
+    if target.session_id != request.session || target.window_id != request.window {
+        return Err(RENAME_CHANGED.into());
+    }
+    let _lock = window_lock_wait(paths, server, &target.window_id, Duration::from_millis(500))?;
+    let (actual_pane, current) = window_at(server, pane).map_err(|_| RENAME_CHANGED)?;
+    let revision = request
+        .revision
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    if &actual_pane != pane
+        || current.id != target.window_id
+        || !current.direction
+        || current.launch_pending
+        || current.name != request.window_name
+        || current.manual_revision != revision
+    {
+        return Err(RENAME_CHANGED.into());
+    }
+    let verification = crate::close_target::Target {
+        pane,
+        key: &request.key,
+        agent: Some(&request.agent),
+    };
+    verification
+        .validate(paths, &crate::tmux::Tmux::new(server.clone()), true)
+        .map_err(|_| RENAME_CHANGED)?;
+
+    let title_condition =
+        direction_title_condition(&target, &request.direction.to_string(), &current);
+    let condition = format!(
+        "#{{&&:{title_condition},#{{==:#{{pid}}:#{{start_time}}:#{{pane_id}}:#{{pane_pid}}:#{{pane_dead}},{pid}:{start}:%{index}:{root}:0}}}}"
+    );
+    let pane_only = current.linked
+        || current.layout_protected
+        || current.automatic_rename
+        || current.team_role == "worker"
+        || (!current.agent_team.is_empty()
+            && !current.direction_expert
+            && current.team_role != "lead");
+    let name_option = crate::direction::MANUAL_PANE_TITLE;
+    let window = &current.id;
+    let mut commands = if pane_only {
+        format!("set-option -p -t {pane} {name_option} {} ; ", quote(title))
+    } else {
+        let keep_inherited = if automatic_rename(server, window)?.is_none() {
+            format!("set-option -wu -t {window} automatic-rename ; ")
+        } else {
+            String::new()
+        };
+        format!(
+            "rename-window -t {window} -- {} ; {keep_inherited}set-option -pqu -t {pane} {name_option} ; set-option -wqu -t {window} {STATE_OPTION} ; ",
+            quote(&title.replace('#', "##"))
+        )
+    };
+    let next_revision = uuid::Uuid::new_v4();
+    let revision_option = crate::direction::MANUAL_REVISION;
+    commands.push_str(&format!(
+        "set-option -p -t {pane} {revision_option} {next_revision} ; display-message -p -t {pane} {next_revision}"
+    ));
+    // Match the location, pane incarnation and prior title in the tmux command
+    // queue. Every write targets the same live pane or its own window.
+    let receipt = tmux(
+        server,
+        &["if-shell", "-F", "-t", pane, &condition, &commands],
+    )?;
+    if receipt != next_revision.to_string() {
+        return Err(RENAME_CHANGED.into());
+    }
+    Ok(json!({"title": title}))
 }
 
 fn for_caller_action(
@@ -1274,6 +1432,7 @@ pub(crate) fn apply(
             let owner = state.owner.same_task(&Owner::of(&agent)?);
             let owned_title = !current.protected
                 && !current.direction_title
+                && current.manual_revision.is_empty()
                 && owner
                 && state.title.as_deref() == Some(current.name.as_str());
             let preserved = preserved && !owned_title;
@@ -1648,6 +1807,39 @@ mod tests {
             window_at(&server, &pane).unwrap().1.encoded_title_state,
             "window-state"
         );
+
+        let target = crate::task_placement::target(&server, &pane).unwrap();
+        let direction = uuid::Uuid::new_v4().to_string();
+        run(&[
+            "set-option",
+            "-t",
+            &target.session_id,
+            crate::direction::SESSION_OPTION,
+            &direction,
+        ]);
+        let paths = Paths {
+            config_dir: dir.path().to_owned(),
+            state_dir: dir.path().to_owned(),
+            cache_dir: dir.path().to_owned(),
+            runtime_dir: dir.path().to_owned(),
+        };
+        assert!(
+            set_direction_title(&paths, &server, &target, &direction, "First assignment").unwrap()
+        );
+        run(&["rename-window", "-t", &target.window_id, "Manual name"]);
+        run(&[
+            "set-option",
+            "-p",
+            "-t",
+            &pane,
+            crate::direction::MANUAL_REVISION,
+            &uuid::Uuid::new_v4().to_string(),
+        ]);
+        assert!(
+            !set_direction_title(&paths, &server, &target, &direction, "Second assignment")
+                .unwrap()
+        );
+        assert_eq!(window_at(&server, &pane).unwrap().1.name, "Manual name");
     }
 
     #[test]

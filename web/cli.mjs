@@ -19,7 +19,7 @@ const usage = 'Usage: tmux-agent-workbench web COMMAND\n\n'
   + '  list                           List configured Web instances\n'
   + '  serve [--config PATH] [--origin URL] [--listen 127.0.0.1:PORT] [--name NAME] [--socket PATH]\n'
   + '        [--cert PATH --key PATH] [--fabric-node NAME=EXECUTOR] [--observe-snapshot]\n'
-  + '        [--loopback-auth auto|off] [--trusted-proxy] [--shared-tasks]\n'
+  + '        [--loopback-auth auto|off] [--trusted-proxy] [--shared-tasks] [--executor-auto-close on|off]\n'
   + '  invite --origin URL              Create a one-time Passkey enrollment link\n'
   + '         [--role owner|operator|viewer] [--node ID ...]\n'
   + '  node invite NAME                Create a one-time node invitation\n'
@@ -44,6 +44,7 @@ function configuration(args) {
       'fabric-node': { type: 'string', multiple: true },
       'observe-snapshot': { type: 'boolean' }, 'trusted-proxy': { type: 'boolean' },
       'shared-tasks': { type: 'boolean' },
+      'executor-auto-close': { type: 'string' },
       'loopback-auth': { type: 'string' }, role: { type: 'string' }, node: { type: 'string', multiple: true },
     },
   });
@@ -73,7 +74,7 @@ function local(values) {
   return new LocalNode({
     socket: values.socket,
     core: process.env.WORKBENCH_WEB_CORE,
-    usage: process.env.WORKBENCH_WEB_USAGE,
+    usage: process.env.WORKBENCH_WEB_USAGE || join(dirname(fileURLToPath(import.meta.url)), 'codex-limits.py'),
     observeSnapshot: values['observe-snapshot'],
     sharedTasks: values['shared-tasks'] === true,
   });
@@ -154,6 +155,8 @@ async function main() {
     const origin = effectiveValues.origin || 'http://localhost:7080';
     const loopbackAuth = effectiveValues['loopback-auth'] ?? 'auto';
     if (!['auto', 'off'].includes(loopbackAuth)) throw new Failure(400, 'Use --loopback-auth auto or off.');
+    const executorAutoClose = effectiveValues['executor-auto-close'] ?? 'on';
+    if (!['on', 'off'].includes(executorAutoClose)) throw new Failure(400, 'Use --executor-auto-close on or off.');
     const signal = stopSignal();
     const service = await startServer({
       local: local(effectiveValues), localName: effectiveValues.name || hostname(), store,
@@ -161,6 +164,7 @@ async function main() {
       terminalTheme: process.env.WORKBENCH_WEB_TERMINAL_THEME,
       loopbackAuth: loopbackAuth === 'auto', trustedProxy: effectiveValues['trusted-proxy'] === true,
       sharedTasks: effectiveValues['shared-tasks'] === true,
+      executorAutoClose: executorAutoClose === 'on',
       appName: effectiveValues['app-name'] || process.env.TMUX_AGENT_WORKBENCH_WEB_APP_NAME,
       appId: effectiveValues['app-id'] || process.env.TMUX_AGENT_WORKBENCH_WEB_APP_ID,
       iconColor: effectiveValues.color || process.env.TMUX_AGENT_WORKBENCH_WEB_COLOR,

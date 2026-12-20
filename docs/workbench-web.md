@@ -476,3 +476,59 @@ from stored history and older connectors.
     sh tests/p0.sh
 
 The Web tests create and remove disposable tmux servers on isolated sockets.
+
+## Executor defaults by direction
+
+Open the direction Owner's menu in Agents and choose **Executor defaults**.
+Set a shared default or select **Executor** or **Add Executor** to configure
+the independent Executor and subdirection launch roles separately. Leave
+**Scene** blank to edit that role's default. Set a scene ID to edit the
+profile used when a launch or a graded dispatch names that scene. Choose
+**Inherit default** to remove the selected setting.
+
+Agent Team resolves a one-time profile first, then the matching role and scene,
+the direction's defaults, and the execution node's Agent Team global policy.
+With no scene, resolution starts at the direction's defaults. The Luna,
+Terra and Sol risk tiers remain independent of the CLI. A direction with
+Executor defaults uses graded routing to assign its cards. Preview the target
+and confirm with the returned Executor thread, settings revision and selection
+key. The record shows the profile source and the model observed on the target.
+
+A launch checks the execution node's CLI and catalog. It waits for the live
+profile and account whenever Agent Team selected a new managed profile. Missing
+credentials or an unverifiable profile leave the task undelivered and give the
+Owner a chance to choose another eligible profile or Executor. Continuation
+verifies the original session and uses its recorded profile when reopening it.
+Existing directions with no scene or custom configuration use the prior Workbench
+tier settings until an Agent Team global policy replaces them. Update the gateway,
+Owner and execution node for hosted defaults and verified scene dispatch.
+
+## Automatic Executor close
+
+The shared Tasks gateway automatically closes an eligible Executor after its
+local direction Owner accepts a task from Review. Set
+`--executor-auto-close off` on `web serve` or `web start` to pause automatic
+closes. The Owner can read the current results and hold reasons at
+`GET /api/executor-auto-close`.
+
+Automatic close currently supports a verified Codex process in a dedicated
+pane on the Linux task-board machine. Workbench checks the original launch,
+task revision, pending notices and follow-ups, direction ownership, living
+subordinates, native queue and turn, terminal input, and archived transcript.
+An attached tmux session, an open browser view, or an unresolved input lease
+keeps the Executor open. A browser releases its view when it leaves without
+a draft or unconfirmed send. The view remains protected after a disconnect
+or restart if the browser cannot confirm this.
+
+The protection applies prospectively to new Executor processes with the
+shared Tasks gateway as their browser entry point. Older browser clients,
+earlier Executor processes, reopened threads, paired nodes, and CLIs without
+queue and draft proof stay open with the reason recorded when considered.
+For independent Web instances serving the same task-board socket, keep
+automatic close disabled on the shared Tasks gateway.
+
+When a close succeeds, the Executor appears in its Owner’s ended history
+and the original transcript remains readable. A restarted gateway checks the
+original process and completes its history record. A durable native receipt
+limits the close signal to one attempt per process. A pending continuation
+can use the existing original-session recovery flow after the process exits.

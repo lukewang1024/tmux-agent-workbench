@@ -8,12 +8,12 @@ const maxBuckets = 8192;
 const auditSize = 5 * 1024 * 1024;
 const writes = new Set([
   'prompt', 'interrupt', 'chat-settings', 'chat-permission', 'chat-command', 'chat-speed',
-  'terminal-mode', 'panes', 'sessions', 'agents', 'subdirections', 'move-agent', 'close', 'attention', 'confirmations',
+  'terminal-mode', 'panes', 'sessions', 'agents', 'subdirections', 'direction-executor-defaults', 'move-agent', 'close', 'attention', 'confirmations',
   'pins', 'pinned-agent-order', 'pinned-session-order', 'sidebar-sort', 'tasks', 'tasks/sort', 'tasks/pin-order',
   'usage', 'file-preview', 'file-download', 'push', 'logout', 'favorites', 'favorites/pin',
   'passkeys', 'passkeys/invitations', 'passkeys/access', 'branding',
 ]);
-const reads = new Set(['history-image', 'history-tool-result', 'history-skill', 'passkeys', 'branding', 'favorites']);
+const reads = new Set(['history-image', 'history-tool-result', 'history-skill', 'passkeys', 'branding', 'favorites', 'direction-executor-defaults']);
 
 export function auditRoute(path, method) {
   if (path === '/node/enroll' && method === 'POST') return 'node.enroll';
@@ -25,6 +25,7 @@ export function auditRoute(path, method) {
   if (method === 'DELETE' && /^\/api\/tasks\/[0-9]+$/.test(path)) return 'http.tasks.delete';
   if (method === 'POST' && /^\/api\/kanban\/[0-9]+\/confirmations$/.test(path)) return 'http.kanban.confirmations';
   if (method === 'POST' && /^\/api\/kanban\/[0-9]+\/status$/.test(path)) return 'http.kanban.status';
+  if (['POST', 'DELETE'].includes(method) && /^\/api\/kanban\/[0-9]+\/relations\/[0-9]+$/.test(path)) return 'http.kanban.relations';
   const name = path.slice(5);
   if (!path.startsWith('/api/')) return null;
   return ((method === 'GET' && reads.has(name)) || (['POST', 'PUT', 'DELETE'].includes(method) && writes.has(name)))
@@ -47,7 +48,7 @@ const conversationReads = new Set(['history', 'chat-settings', 'chat-queue', 'co
 const previewReads = new Set(['history-image', 'history-tool-result', 'history-skill',
   'android-doc', 'reader-source', 'github-markdown']);
 const previewPosts = new Set(['file-preview', 'file-download']);
-const knownReads = new Set(['branding', 'passkeys', 'agent-launch-options', 'agent-tasks',
+const knownReads = new Set(['branding', 'passkeys', 'agent-launch-options', 'direction-executor-defaults', 'agent-tasks',
   'usage', 'tasks', 'kanban', 'kanban/index', 'chat-capabilities', 'favorites']);
 
 export function browserRequestPolicy(path, method, asset) {

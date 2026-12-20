@@ -36,41 +36,45 @@ function disclosure(item, { t, sessionExpanded, teamExpanded, toggleSession, tog
 }
 
 export function agentListItem(item, options) {
-  const { t, key, current, sidebar, icon, state, color, pinnedSection, pinnedMember, open, mountMenu, dismissable } = options;
+  const { t, key, current, sidebar, icon, state, pinnedSection, pinnedMember, open, mountMenu, dismissable,
+    title: titleOverride, metadata, menuChoice = false,
+    nested = item.worker?.direction && !pinnedSection } = options;
   const role = agentRole(item);
-  const name = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
-  const title = agentRoleTitle(t, name, role);
-  const meta = make('span', 'agent-meta', [
-    subtitle(item, role, options), options.showHost && item.host,
-  ].filter(Boolean).join(' · '));
+  const name = titleOverride ?? (item.worker?.direction ? item.worker.title : item.worker?.name || item.title);
+  const title = item.manualTitle || agentRoleTitle(t, name, role);
+  const context = [
+    metadata ?? subtitle(item, role, options), options.showHost && item.host,
+  ].filter(Boolean).join(' · ');
+  const meta = make('span', 'agent-meta');
   if (item.confirmationCount > 0) {
-    if (meta.textContent) meta.append(' · ');
+    if (context) meta.append(make('span', 'agent-meta-context', context), ' · ');
     meta.append(make('span', 'record-confirmation-count', t('confirmationCount', { count: item.confirmationCount })));
-  }
+  } else meta.textContent = context;
   const focusId = key + (pinnedSection ? '/pinned' : pinnedMember ? '/pinned-member' : '/row');
-  const toggle = disclosure(item, options, focusId + '/toggle');
+  const toggle = menuChoice ? null : disclosure(item, options, focusId + '/toggle');
   const canPin = sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction);
   const hasAgent = !item.sessionRecord && item.pane && item.kind !== 'shell';
+  const directionAgent = !item.sessionRecord && item.direction && role;
   const row = recordListItem({
     className: [
       item.worker && 'worker-row',
-      item.worker?.direction && !pinnedSection && 'direction-member-row',
+      nested && 'direction-member-row',
       role === AgentRole.Owner && 'expert-row',
       item.sessionRecord && 'session-record',
     ].filter(Boolean).join(' '),
     openClass: 'agent-row',
     title, subtitle: meta, detail: item.exited && t('agentExited'), icon, open, current,
-    state: { label: state, color }, focusId,
+    state, focusId, menuChoice,
     expanded: item.sessionRecord && toggle ? options.sessionExpanded : undefined,
     disclosure: toggle && {
       control: toggle,
       position: item.sessionRecord || item.team?.direction ? 'title' : 'after-title',
     },
-    grip: options.reorderable && {
+    grip: !menuChoice && options.reorderable && {
       label: item.sessionRecord ? t('reorderPinnedSession', { session: title }) : t('reorderPinnedAgent', { agent: title }),
       description: t(item.sessionRecord ? 'reorderPinnedSessionKeys' : 'reorderPinnedAgentKeys'),
     },
-    menu: (item.terminatedAt ? dismissable : canPin || hasAgent || (item.sessionRecord && typeof item.canClose === 'boolean'))
+    menu: !menuChoice && (directionAgent || (item.terminatedAt ? dismissable : canPin || hasAgent || (item.sessionRecord && typeof item.canClose === 'boolean')))
       ? mountMenu : null,
   });
   const primary = row.querySelector('.record-open');

@@ -27,6 +27,7 @@ pub struct Detector {
     last_classification: HashMap<String, CachedClassification>,
     next_capture: HashMap<String, Instant>,
     next_process_scan: Instant,
+    observed_process_inventory: bool,
     next_foreground_probe: Instant,
     client_inventory: Option<String>,
     attached_sessions: HashSet<String>,
@@ -85,6 +86,7 @@ impl Detector {
             last_classification: HashMap::new(),
             next_capture: HashMap::new(),
             next_process_scan: Instant::now(),
+            observed_process_inventory: false,
             next_foreground_probe: Instant::now(),
             client_inventory: None,
             attached_sessions: HashSet::new(),
@@ -294,6 +296,9 @@ impl Detector {
                 }
             }
             let scan = scanned_panes.map(|panes| self.scan_processes(manifests, now_ms, panes));
+            if scan.as_ref().is_some_and(Result::is_ok) {
+                self.observed_process_inventory = true;
+            }
             if scan.as_ref().is_some_and(Result::is_err) {
                 let instances: Vec<_> = self.pane_instances.values().cloned().collect();
                 for instance in instances {
@@ -475,6 +480,16 @@ impl Detector {
         self.surface_inventory
             .as_ref()
             .filter(|_| self.surface_is_fresh())
+    }
+
+    // Readiness records that an inventory was actually observed at least once;
+    // the short cache TTL is for consumers, not for startup history.
+    pub(crate) fn has_observed_surface_inventory(&self) -> bool {
+        self.surface_inventory.is_some()
+    }
+
+    pub(crate) fn has_observed_process_inventory(&self) -> bool {
+        self.observed_process_inventory
     }
 
     pub(crate) fn surface_sampled_at(&self) -> Option<Instant> {
@@ -824,12 +839,16 @@ impl Detector {
         for agent in &mut agents {
             if !agent.exited
                 && let Some(pane) = self.panes.get(&agent.target.pane_id)
-                && pane.direction_title
                 && pane.target.session_id == agent.target.session_id
                 && pane.target.window_id == agent.target.window_id
             {
-                agent.label.clone_from(&pane.target.window_name);
-                agent.thread_name = Some(agent.label.clone());
+                agent
+                    .direction_manual_title
+                    .clone_from(&pane.direction_manual_title);
+                if pane.direction_title && pane.direction_manual_title.is_none() {
+                    agent.label.clone_from(&pane.target.window_name);
+                    agent.thread_name = Some(agent.label.clone());
+                }
             }
         }
         agents
@@ -1246,6 +1265,7 @@ fn codex_task_progress(
     title: &str,
     thread_name: Option<&str>,
 ) -> Option<crate::model::TaskProgress> {
+    let title = codex_title_without_identity(title);
     if !title.to_ascii_lowercase().starts_with("codex | ")
         || thread_name.is_some_and(|name| title.trim_end().ends_with(name))
     {
@@ -1262,6 +1282,7 @@ fn codex_task_progress(
 }
 
 fn codex_thread_name_from_pane_title(title: &str) -> Option<String> {
+    let title = codex_title_without_identity(title);
     let (app, rest) = title.trim().split_once(" | ")?;
     if !app.trim().eq_ignore_ascii_case("codex") {
         return None;
@@ -1290,6 +1311,15 @@ fn codex_thread_name_from_pane_title(title: &str) -> Option<String> {
         && name.chars().count() <= 128
         && !name.chars().any(char::is_control))
     .then(|| name.to_owned())
+}
+
+fn codex_title_without_identity(title: &str) -> &str {
+    if crate::state_machine::codex_title_identity(title).is_some()
+        && let Some((label, _)) = title.rsplit_once(" | ")
+    {
+        return label;
+    }
+    title
 }
 
 fn codex_title_state(value: &str) -> bool {
@@ -1519,11 +1549,19 @@ mod tests {
         for title in [
             "Codex | Working | Layout | 2/5",
             "codex | Working ⠦ Layout 2/5 tasks",
+            "codex | Ready | Layout | 2/5 | 01a153e9-75cb-7151-99f4-2ab4d...",
         ] {
             let progress = codex_task_progress(title, Some("Layout")).unwrap();
             assert_eq!(progress.completed, 2);
             assert_eq!(progress.total, 5);
         }
+        assert_eq!(
+            codex_thread_name_from_pane_title(
+                "codex | Ready | Layout | 2/5 | 01a153e9-75cb-7151-99f4-2ab4d..."
+            )
+            .as_deref(),
+            Some("Layout")
+        );
         for title in [
             "Codex | Ready | Layout",
             "Codex | Working | Layout | 6/5",
@@ -1618,6 +1656,7 @@ mod tests {
                     current_path: "/tmp".into(),
                     role: None,
                     direction_title: false,
+                    direction_manual_title: None,
                     visible: false,
                     window_active: false,
                     pane_active: false,

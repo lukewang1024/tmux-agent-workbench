@@ -99,6 +99,7 @@ pub(crate) fn register_sidebar_runtime(
 pub fn handoff_sidebars(
     paths: &Paths,
     server: &ServerIdentity,
+    daemon_pid: u32,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     if !server.socket_path.exists() {
         return Ok(0);
@@ -179,23 +180,31 @@ pub fn handoff_sidebars(
     }
     // A listening IPC socket precedes the scanner's first published snapshot.
     // Wait only when replacing UIs, without delaying unrelated client startup.
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(30);
+    let mut warned = false;
     loop {
         let status = crate::ipc::call(
             &paths.socket_for_server(&server.key),
             &crate::ipc::Request::new("daemon.status", serde_json::Value::Null),
             Duration::from_millis(500),
-        )?;
-        if status["generation"]
-            .as_u64()
-            .is_some_and(|generation| generation > 0)
-        {
+        );
+        if status.as_ref().is_ok_and(|value| {
+            value["initial_snapshot_ready"] == true
+                && value["pid"].as_u64() == Some(u64::from(daemon_pid))
+                && value["implementation_runtime_revision"].as_u64()
+                    == Some(u64::from(crate::DAEMON_RUNTIME_REVISION))
+        }) {
             break;
         }
         if Instant::now() >= deadline {
-            return Err(
-                "daemon did not publish its initial snapshot during upgrade handoff".into(),
+            return Err(format!("daemon did not publish its initial snapshot within 30 seconds during upgrade handoff; daemon may still be starting: {status:?}").into());
+        }
+        if !warned && started.elapsed() >= Duration::from_secs(3) {
+            eprintln!(
+                "tmux-agent-workbench: waiting for daemon initial snapshot before sidebar handoff"
             );
+            warned = true;
         }
         crate::compat::sleep(Duration::from_millis(25));
     }
@@ -214,7 +223,7 @@ pub fn handoff_sidebars(
             server,
             &["if-shell", "-F", "-t", pane, &condition, &respawn],
         )?;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let state = display(
                 server,
@@ -233,7 +242,7 @@ pub fn handoff_sidebars(
             }
             if Instant::now() >= deadline {
                 return Err(
-                    format!("sidebar {pane} did not become ready during upgrade handoff").into(),
+                    format!("sidebar {pane} did not become ready within 15 seconds during upgrade handoff; inspect the pane before retrying").into(),
                 );
             }
             crate::compat::sleep(Duration::from_millis(25));

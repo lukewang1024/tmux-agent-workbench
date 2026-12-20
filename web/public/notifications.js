@@ -54,33 +54,71 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   const clear = byId('notification-clear');
   const banner = byId('toast');
   const bannerTitle = byId('notification-title');
+  const announcement = byId('notification-announcement');
+  const bannerContext = byId('notification-context');
   const bannerIcon = byId('notification-icon');
   const bannerAction = byId('notification-action');
+  const secondary = byId('notification-secondary');
+  const issueList = byId('notification-issues');
   const dismiss = byId('notification-dismiss');
   const completions = new CompletionTracker();
   const items = new Map();
   let pending = [];
   let current;
   let timeout;
+  let issues = [];
+  let issueSignature;
+  let minimized = false;
+  let paused = false;
+  let preferredIssue;
 
   const canPresent = (item) => Boolean(item && (item.feedback || items.get(item.key) === item));
 
-  function renderVisibility() { banner.hidden = !current || sheet.isOpen; }
+  function renderVisibility() { banner.hidden = !current || sheet.isOpen || paused; }
+
+  function paintAction(control, action) {
+    control.hidden = !action;
+    control.textContent = action?.label || '';
+    control.disabled = Boolean(action?.disabled);
+  }
 
   function present(item) {
     clearTimeout(timeout);
+    const previousFocus = banner.contains(document.activeElement) ? document.activeElement : null;
     current = item;
     renderVisibility();
     if (!item) {
       bannerTitle.textContent = '';
+      bannerContext.textContent = '';
+      announcement.textContent = '';
+      if (previousFocus) {
+        const fallback = trigger.getClientRects().length ? trigger : byId('detail-name');
+        fallback?.focus({ preventScroll: true });
+      }
       return;
     }
-    bannerTitle.textContent = item.title;
+    const compact = item.issue && minimized;
+    banner.toggleAttribute('data-issue', Boolean(item.issue));
+    banner.toggleAttribute('data-compact', Boolean(compact));
+    if (item.issue) bannerTitle.removeAttribute('role');
+    else bannerTitle.setAttribute('role', 'status');
+    const title = compact ? t('chatNeedsAttention') : item.title;
+    if (bannerTitle.textContent !== title) bannerTitle.textContent = title;
+    const spoken = !item.issue ? '' : !compact && item.detail ? item.detail + '. ' + title : title;
+    if (announcement.textContent !== spoken) announcement.textContent = spoken;
+    bannerContext.hidden = compact || !item.issue || !item.detail;
+    if (bannerContext.textContent !== (item.detail || '')) bannerContext.textContent = item.detail || '';
     bannerIcon.replaceChildren(glyph(item.icon || 'bell'));
-    bannerAction.hidden = !item.action;
-    bannerAction.textContent = item.actionLabel || '';
-    bannerAction.disabled = Boolean(item.busy);
-    dismiss.hidden = Boolean(item.required);
+    paintAction(bannerAction, compact ? null : item.issue ? item.actions[0]
+      : item.action && { label: item.actionLabel, disabled: item.busy });
+    paintAction(secondary, !compact && item.issue && item.actions[1]);
+    paintAction(issueList, item.issue && { label: t('chatViewIssues', { count: issues.length }) });
+    dismiss.hidden = compact || Boolean(item.required && !item.issue);
+    dismiss.setAttribute('aria-label', t(item.issue ? 'minimizeChatIssue' : 'dismissNotification'));
+    dismiss.dataset.tooltip = dismiss.getAttribute('aria-label');
+    if (previousFocus && (previousFocus.hidden || previousFocus.disabled)) {
+      [issueList, bannerAction, secondary, dismiss].find((control) => !control.hidden && !control.disabled)?.focus();
+    }
     if (!item.required) timeout = setTimeout(showNext, toastDuration);
   }
 
@@ -92,14 +130,22 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     item.action();
   }
 
+  function activateIssue(item, index, trigger) {
+    const action = item?.actions?.[index];
+    if (!action || action.disabled || items.get(item.key) !== item) return;
+    sheet.close();
+    action.run(trigger);
+  }
+
   function render() {
     const update = items.get(updateKey);
     const notices = [...items.values()].filter((item) => item !== update).reverse();
-    const required = notices.find((item) => item.required);
+    const required = items.get(preferredIssue) || items.get(issues[0]) || notices.find((item) => item.required);
     if (required && current !== required) {
-      if (canPresent(current)) pending.unshift(current);
+      if (canPresent(current) && !current.required) pending.unshift(current);
       present(required);
     } else if (!canPresent(current)) showNext();
+    else if (required?.issue && current === required) present(current);
     badge.hidden = !notices.length;
     badge.textContent = notices.length <= 99 ? String(notices.length) : '99+';
     trigger.setAttribute('aria-label', notices.length ? t('unreadNotifications', { count: notices.length }) : t('notifications'));
@@ -107,7 +153,24 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     updateBadge.hidden = !update;
     navigationTrigger.setAttribute('aria-label', update ? t('mainNavigation') + ' · ' + t('updateReady') : t('mainNavigation'));
     clear.disabled = !notices.some(canClear);
-    list.replaceChildren(...notices.map((item) => {
+    const focused = list.contains(document.activeElement) && document.activeElement.dataset.issueAction;
+    list.replaceChildren(...notices.map((item, position) => {
+      if (item.issue) {
+        const row = make('section', 'notification-issue');
+        row.append(make('strong', '', item.detail), make('p', '', item.title));
+        const actions = make('div', 'notification-actions');
+        const id = 'notification-issue-' + position;
+        row.firstElementChild.id = id;
+        item.actions.forEach((action, index) => {
+          const control = button(action.label, 'plain', (event) => activateIssue(item, index, event.currentTarget));
+          control.disabled = Boolean(action.disabled);
+          control.dataset.issueAction = item.key + '/' + index;
+          control.setAttribute('aria-describedby', id);
+          actions.append(control);
+        });
+        row.append(actions);
+        return row;
+      }
       const row = item.action ? button('', 'notification-row', () => activate(item)) : make('div', 'notification-row');
       if (item.busy) row.disabled = true;
       const copy = make('span', 'row-copy');
@@ -118,6 +181,8 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
       if (item.action) row.append(glyph('next'));
       return row;
     }));
+    if (focused) [...list.querySelectorAll('[data-issue-action]')].find((control) =>
+      control.dataset.issueAction === focused && !control.disabled)?.focus({ preventScroll: true });
     if (!notices.length) list.append(make('p', 'empty', t('noNotifications')));
   }
 
@@ -141,15 +206,48 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
 
   sheet.bind(trigger, () => sheet.open({ anchor: trigger, adaptive: true }));
   popover.addEventListener('toggle', renderVisibility);
-  bannerAction.addEventListener('click', () => activate(current));
+  popover.addEventListener('close', renderVisibility);
+  bannerAction.addEventListener('click', () => current?.issue ? activateIssue(current, 0, bannerAction) : activate(current));
+  secondary.addEventListener('click', () => activateIssue(current, 1, secondary));
+  sheet.bind(issueList, () => {
+    sheet.open({ trigger: issueList, adaptive: true });
+    renderVisibility();
+  });
   updateTrigger.addEventListener('click', () => activate(items.get(updateKey)));
-  dismiss.addEventListener('click', showNext);
+  dismiss.addEventListener('click', () => {
+    if (!current?.issue) return showNext();
+    minimized = true;
+    present(current);
+  });
   clear.addEventListener('click', () => {
     for (const item of items.values()) if (canClear(item)) drop(item.key);
     render();
   });
   render();
   return {
+    setIssues(next) {
+      const signature = JSON.stringify(next.map(({ key, title, detail, actions }) =>
+        [key, title, detail, actions.map(({ label, disabled }) => [label, disabled])]));
+      if (signature === issueSignature) return;
+      issueSignature = signature;
+      if (next.some(({ key }) => !items.has(key))) {
+        minimized = false;
+        preferredIssue = undefined;
+      }
+      for (const key of issues) drop(key);
+      issues = next.map(({ key }) => key);
+      if (!issues.includes(preferredIssue)) preferredIssue = undefined;
+      for (const item of next) insert({ ...item, issue: true, required: true, icon: 'bell' });
+      render();
+    },
+    revealIssue(key) {
+      const item = items.get(key);
+      if (!item?.issue) return;
+      preferredIssue = key;
+      minimized = false;
+      present(item);
+    },
+    pause(value) { paused = value; renderVisibility(); },
     setAppUpdate(version) {
       if (!version) {
         if (drop(updateKey)) render();
@@ -179,6 +277,10 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     hide: sheet.close,
     resetAccount() {
       completions.reset();
+      issues = [];
+      issueSignature = undefined;
+      minimized = false;
+      preferredIssue = undefined;
       for (const item of items.values()) if (!item.public) drop(item.key);
       pending = pending.filter((notice) => !notice.feedback);
       if (current?.feedback) present();

@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use clap::{Args, ValueEnum};
 
+use sha2::{Digest, Sha256};
+
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum)]
@@ -15,12 +17,25 @@ pub enum Tier {
     Sol,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Source {
+    Explicit,
+    Direction,
+    DirectionScene,
+    #[default]
+    Global,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub cli: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub effort: String,
+    #[serde(default)]
     pub speed: String,
 }
 
@@ -54,32 +69,35 @@ impl Default for Policy {
 }
 
 impl Policy {
-    pub(super) fn load(paths: &Paths) -> Result<Self, String> {
+    pub(crate) fn load(paths: &Paths) -> Result<Self, String> {
         crate::config::Config::load(&paths.config_file())
             .map(|config| config.dispatch)
             .map_err(|error| error.to_string())
     }
 
-    fn profile(&self, tier: Tier) -> &Profile {
+    pub(crate) fn profile(&self, tier: Tier) -> &Profile {
         match tier {
             Tier::Luna => &self.luna,
             Tier::Terra => &self.terra,
             Tier::Sol => &self.sol,
         }
     }
+}
 
-    pub(crate) fn launch_profile(
-        &self,
-        tier: Tier,
-    ) -> Result<crate::status_menu::LaunchSettings, String> {
-        let profile = self.profile(tier);
-        if profile.cli != "codex" || !supports_model(&codex_models()?, profile) {
-            return Err(
-                "this node does not advertise the configured Executor launch profile".into(),
-            );
-        }
-        crate::status_menu::LaunchSettings::for_dispatch(profile)
+pub(crate) fn validate_launch_profile(profile: &Profile) -> Result<(), String> {
+    if profile.cli != "codex" || !supports_model(&codex_models()?, profile) {
+        return Err(format!(
+            "this node does not advertise {} / {} / {}; choose an available CLI, model and thinking level",
+            profile.cli, profile.model, profile.effort
+        ));
     }
+    if !matches!(profile.speed.as_str(), "standard" | "fast" | "ultrafast") {
+        return Err(format!(
+            "launch speed {} is unavailable; choose standard, fast or ultrafast",
+            profile.speed
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,16 +110,25 @@ pub struct Choice {
     #[arg(long)]
     reason: String,
     /// Select an explicit model instead of the recommendation.
-    #[arg(long, requires_all = ["cli", "effort", "speed", "override_reason"])]
+    #[arg(long, requires = "cli")]
     model: Option<String>,
-    #[arg(long, requires = "model")]
+    #[arg(long, requires = "override_reason")]
     cli: Option<String>,
-    #[arg(long, requires = "model")]
+    #[arg(long, requires = "cli")]
     effort: Option<String>,
-    #[arg(long, requires = "model")]
+    #[arg(long, requires = "cli")]
     speed: Option<String>,
-    #[arg(long, requires = "model")]
+    #[arg(long, requires = "cli")]
     override_reason: Option<String>,
+    /// Direction-settings revision returned by preview.
+    #[arg(long)]
+    pub(super) expected_defaults_revision: Option<u64>,
+    /// Selection identifier returned by preview.
+    #[arg(long)]
+    pub(super) expected_selection: Option<String>,
+    /// Optional Agent Team scene for this dispatch.
+    #[arg(long)]
+    scene: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,43 +138,126 @@ pub(super) struct Plan {
     pub reason: String,
     pub recommended: Profile,
     pub selected: Profile,
+    #[serde(default)]
+    pub source: Source,
+    #[serde(default)]
+    pub defaults_revision: u64,
+    #[serde(default)]
+    pub(super) require_account: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub override_reason: Option<String>,
 }
 
+impl Plan {
+    pub(super) fn selection_key(&self) -> Result<String, String> {
+        serde_json::to_vec(self)
+            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct ResolutionRequest {
+    pub direction: Uuid,
+    pub settings: direction::executor_defaults::Settings,
+    pub choice: Choice,
+}
+
 impl Choice {
-    pub(super) fn plan(self, policy: &Policy) -> Result<Plan, String> {
-        let recommended = policy.profile(self.tier).clone();
-        let (selected, override_reason) = match (
-            self.cli,
-            self.model,
-            self.effort,
-            self.speed,
-            self.override_reason,
-        ) {
-            (Some(cli), Some(model), Some(effort), Some(speed), Some(reason)) => (
-                Profile {
-                    cli: text(&cli, 40, "a CLI")?,
-                    model: text(&model, 128, "a model")?,
-                    effort: text(&effort, 24, "a thinking level")?,
-                    speed: text(&speed, 24, "a speed")?,
-                },
-                Some(text(&reason, 1000, "an override reason")?),
-            ),
-            (None, None, None, None, None) => (recommended.clone(), None),
-            _ => {
-                return Err(
-                    "an override requires CLI, model, thinking level, speed and a reason".into(),
-                );
-            }
-        };
+    pub(super) fn scene_requested(&self) -> bool {
+        self.scene.is_some()
+    }
+
+    pub(super) fn plan(
+        &self,
+        policy: &Policy,
+        settings: &direction::executor_defaults::Settings,
+        direction: Uuid,
+        role: direction::executor_defaults::MemberRole,
+    ) -> Result<Plan, String> {
+        let requested = self.explicit()?;
+        let selection = settings.resolve(
+            policy,
+            direction,
+            role,
+            self.tier,
+            self.scene.as_deref(),
+            requested.as_ref().map(|(profile, _)| profile),
+        )?;
+        let override_reason = requested.map(|(_, reason)| reason);
         Ok(Plan {
             tier: self.tier,
             reason: text(&self.reason, 1000, "a dispatch reason")?,
-            recommended,
-            selected,
+            recommended: selection.recommended,
+            selected: selection.selected,
+            source: selection.source,
+            defaults_revision: selection.revision,
+            require_account: selection.strict,
+            scene: selection.scene,
             override_reason,
         })
+    }
+
+    fn explicit(&self) -> Result<Option<(Profile, String)>, String> {
+        let optional = |value: &Option<String>, max, label| {
+            value
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .map(|value| text(value, max, label))
+                .transpose()
+                .map(|value| value.unwrap_or_default())
+        };
+        match (&self.cli, &self.override_reason) {
+            (Some(cli), Some(reason)) => {
+                let profile = Profile {
+                    cli: text(cli, 40, "a CLI")?,
+                    model: optional(&self.model, 128, "a model")?,
+                    effort: optional(&self.effort, 24, "a thinking level")?,
+                    speed: optional(&self.speed, 24, "a speed")?,
+                };
+                if profile.cli == "codex"
+                    && (profile.model.is_empty()
+                        || profile.effort.is_empty()
+                        || profile.speed.is_empty())
+                {
+                    return Err("A Codex override requires model, thinking level and speed.".into());
+                }
+                Ok(Some((profile, text(reason, 1000, "an override reason")?)))
+            }
+            (None, None)
+                if self.model.is_none() && self.effort.is_none() && self.speed.is_none() =>
+            {
+                Ok(None)
+            }
+            _ => Err("An override requires a CLI and a reason.".into()),
+        }
+    }
+
+    pub(super) fn matches_recorded(&self, plan: &Plan) -> Result<bool, String> {
+        if let Some(key) = &self.expected_selection
+            && *key != plan.selection_key()?
+        {
+            return Ok(false);
+        }
+        self.matches_plan_request(plan)
+    }
+
+    pub(super) fn matches_plan_request(&self, plan: &Plan) -> Result<bool, String> {
+        let same_override = match self.explicit()? {
+            Some((profile, reason)) => {
+                plan.selected == profile && plan.override_reason.as_ref() == Some(&reason)
+            }
+            None => plan.override_reason.is_none(),
+        };
+        Ok(same_override
+            && self.tier == plan.tier
+            && self.reason.trim() == plan.reason
+            && self.scene == plan.scene
+            && self
+                .expected_defaults_revision
+                .is_none_or(|revision| revision == plan.defaults_revision))
     }
 }
 
@@ -177,7 +287,7 @@ pub(super) struct Receipt {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct Model {
+pub(crate) struct Model {
     id: String,
     label: String,
     efforts: Vec<String>,
@@ -189,6 +299,18 @@ pub(super) struct Target {
     models: Vec<Model>,
     actual: Option<Profile>,
     idle: bool,
+    #[serde(default = "legacy_provider")]
+    provider: String,
+    #[serde(default)]
+    account_verified: bool,
+    #[serde(default)]
+    pub(super) role: direction::executor_defaults::MemberRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) resolved: Option<Plan>,
+}
+
+fn legacy_provider() -> String {
+    "codex".into()
 }
 
 impl Target {
@@ -199,6 +321,22 @@ impl Target {
         pane: &str,
     ) -> Result<Self, String> {
         let executor = direction::verified_kanban_executor(paths, server, direction, pane)?;
+        let agent = direction::verified_dispatch_agent(paths, server, pane, executor.thread)?;
+        let provider = agent.kind;
+        let role = direction::executor_member_role(server, pane)?;
+        if provider != crate::model::AgentKind::Codex {
+            let (cli, actual, idle) = direction::provider_dispatch_profile(paths, server, &agent);
+            return Ok(Self {
+                executor,
+                provider: cli.into(),
+                models: Vec::new(),
+                account_verified: actual.is_some(),
+                actual,
+                idle,
+                role,
+                resolved: None,
+            });
+        }
         let models = codex_models()?;
         let (verified, idle, footer) =
             direction::dispatch_executor_screen(paths, server, direction, pane)?;
@@ -213,55 +351,73 @@ impl Target {
             models,
             actual,
             idle,
+            provider: legacy_provider(),
+            account_verified: direction::dispatch_agent_login(&agent),
+            role,
+            resolved: None,
         })
     }
 
-    fn issue(&self, selected: &Profile) -> Option<&'static str> {
-        if selected.cli != "codex" {
+    fn issue(&self, plan: &Plan) -> Option<&'static str> {
+        let selected = &plan.selected;
+        if selected.cli != self.provider {
             return Some(
-                "this node's Kanban Executor uses Codex; support for the selected CLI requires a compatible provider integration",
-            );
-        }
-        if !supports_model(&self.models, selected)
-            || !matches!(
-                selected.speed.as_str(),
-                "standard" | "fast" | "ultrafast" | "flex"
-            )
-        {
-            return Some(
-                "the target node does not advertise this model and thinking level; choose an available combination",
+                "The selected Executor uses a different CLI. Choose a matching Executor or explicitly override the CLI.",
             );
         }
         if !self.idle {
             return Some("the Executor must be idle with its composer open before routing");
         }
+        if plan.require_account && !self.account_verified {
+            return Some(
+                "The target node could not verify this Executor's account or live CLI settings. Choose a verified Executor or update the node.",
+            );
+        }
         let Some(actual) = self.actual.as_ref() else {
             return Some(
-                "could not verify the Executor's live model, thinking level and speed from its Codex status line",
+                "could not verify the Executor's live model and settings on the target node",
             );
         };
-        if actual != selected {
+        if selected.cli == "codex" {
+            if !supports_model(&self.models, selected)
+                || !matches!(
+                    selected.speed.as_str(),
+                    "standard" | "fast" | "ultrafast" | "flex"
+                )
+            {
+                return Some(
+                    "the target node does not advertise this model and thinking level; choose an available combination",
+                );
+            }
+            if actual != selected {
+                return Some(
+                    "the Executor's live model, thinking level and speed must match the selection; update its settings or choose a matching Executor",
+                );
+            }
+        } else if !direction::matches_dispatch_profile(actual, selected) {
             return Some(
-                "the Executor's live model, thinking level and speed must match the selection; update its settings or choose a matching Executor",
+                "The Executor's verified model and settings differ from the selection. Choose a matching Executor or override the model.",
             );
         }
         None
     }
 
-    pub fn preview(&self, plan: &Plan, action: Action) -> Value {
-        json!({
+    pub fn preview(&self, plan: &Plan, action: Action) -> Result<Value, String> {
+        Ok(json!({
             "plan": plan,
+            "selectionKey": plan.selection_key()?,
             "target": self.executor,
             "models": self.models,
+            "provider": self.provider,
             "actual": self.actual,
-            "ready": self.issue(&plan.selected).is_none(),
-            "issue": self.issue(&plan.selected),
+            "ready": self.issue(plan).is_none(),
+            "issue": self.issue(plan),
             "queuesAssignment": action != Action::Resume,
-        })
+        }))
     }
 
-    pub fn verify(&self, selected: &Profile) -> Result<Profile, String> {
-        match self.issue(selected) {
+    pub fn verify(&self, plan: &Plan) -> Result<Profile, String> {
+        match self.issue(plan) {
             Some(issue) => Err(issue.into()),
             None => self
                 .actual
@@ -277,16 +433,77 @@ fn supports_model(models: &[Model], profile: &Profile) -> bool {
         .any(|model| model.id == profile.model && model.efforts.contains(&profile.effort))
 }
 
-fn codex_models() -> Result<Vec<Model>, String> {
-    let unavailable = || "could not read the target node's live Codex model catalog".to_owned();
-    let mut child = crate::command::new("codex")
-        .args([
-            "app-server",
-            "-c",
-            "mcp_servers={}",
-            "-c",
-            "features.hooks=false",
-        ])
+pub(crate) fn codex_models() -> Result<Vec<Model>, String> {
+    codex_models_with(&[])
+}
+
+pub(crate) fn traex_models() -> Result<Vec<Model>, String> {
+    traex_models_with(&[])
+}
+
+pub(crate) fn codex_models_with(env: &[(String, String)]) -> Result<Vec<Model>, String> {
+    app_server_models("codex", &[], env)
+}
+
+pub(crate) fn traex_models_with(env: &[(String, String)]) -> Result<Vec<Model>, String> {
+    app_server_models("traex", &["--listen", "stdio://"], env)
+}
+
+pub(crate) fn claude_models() -> Result<Vec<Model>, String> {
+    live_provider_models("--claude-models", "Claude Code")
+}
+
+pub(crate) fn antigravity_models() -> Result<Vec<Model>, String> {
+    live_provider_models("--agy-models", "Antigravity")
+}
+
+fn live_provider_models(command_arg: &str, provider: &str) -> Result<Vec<Model>, String> {
+    let helper = direction::live_readback_helper()
+        .ok_or("The target node is missing the Executor settings reader.")?;
+    let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());
+    let mut command = crate::command::new(&node);
+    command.arg(helper).arg(command_arg);
+    crate::manager_session::command_output(&mut command, Duration::from_secs(7))
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<Vec<Model>>(&output.stdout).ok())
+        .filter(|models| !models.is_empty())
+        .ok_or_else(|| format!("could not read the target node's live {provider} model catalog"))
+}
+
+pub(crate) fn validate_provider_model(profile: &Profile, models: &[Model]) -> Result<(), String> {
+    let supported = if profile.model.is_empty() {
+        profile.effort.is_empty()
+    } else {
+        models.iter().any(|model| {
+            model.id == profile.model
+                && (profile.effort.is_empty() || model.efforts.contains(&profile.effort))
+        })
+    };
+    if !supported {
+        return Err(format!(
+            "The target node does not advertise {} / {} / {}. Choose an available model and thinking level.",
+            profile.cli, profile.model, profile.effort,
+        ));
+    }
+    Ok(())
+}
+
+fn app_server_models(
+    cli: &str,
+    options: &[&str],
+    env: &[(String, String)],
+) -> Result<Vec<Model>, String> {
+    let unavailable = || format!("could not read the target node's live {cli} model catalog");
+    let mut command = if env.is_empty() {
+        crate::command::new(cli)
+    } else {
+        direction::queue_command(cli, env)
+    };
+    let mut child = command
+        .arg("app-server")
+        .args(options)
+        .args(["-c", "mcp_servers={}", "-c", "features.hooks=false"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -333,13 +550,18 @@ fn codex_models() -> Result<Vec<Model>, String> {
                                     if model["hidden"].as_bool() == Some(true) {
                                         return None;
                                     }
-                                    let id = model["model"].as_str()?;
+                                    let id =
+                                        model["model"].as_str().or_else(|| model["id"].as_str())?;
                                     let label = model["displayName"].as_str().unwrap_or(id);
                                     let efforts = model["supportedReasoningEfforts"]
-                                        .as_array()?
-                                        .iter()
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
                                         .filter_map(|effort| {
-                                            effort["reasoningEffort"].as_str().map(str::to_owned)
+                                            effort["reasoningEffort"]
+                                                .as_str()
+                                                .or_else(|| effort.as_str())
+                                                .map(str::to_owned)
                                         })
                                         .collect();
                                     Some(Model {
@@ -399,7 +621,7 @@ pub(crate) fn require_empty_codex_queue(socket: &Path, thread: Uuid) -> Result<(
     }
 }
 
-fn parse_codex_footer(footer: &str, models: &[Model]) -> Option<Profile> {
+pub(crate) fn parse_codex_footer(footer: &str, models: &[Model]) -> Option<Profile> {
     fn slug(value: &str) -> String {
         value
             .split(|ch: char| ch.is_whitespace() || ch == '-')
@@ -518,6 +740,10 @@ mod tests {
             }],
             actual: Some(profile),
             idle,
+            provider: legacy_provider(),
+            account_verified: true,
+            role: direction::executor_defaults::MemberRole::Executor,
+            resolved: None,
         }
     }
 

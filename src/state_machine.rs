@@ -314,6 +314,7 @@ impl StateMachine {
                     kind: observation.kind,
                     label: observation.label.clone(),
                     thread_name: None,
+                    direction_manual_title: None,
                     task_progress: None,
                     target: observation.target.clone(),
                     process: Some(observation.process.clone()),
@@ -889,11 +890,22 @@ impl StateMachine {
         resume: Option<&str>,
         observed_at_ms: Option<u64>,
     ) -> Option<AgentSnapshot> {
-        let identity = codex_title_identity(title)?;
         let tracked = self.agents.get_mut(instance_id)?;
         if tracked.snapshot.kind != AgentKind::Codex || tracked.snapshot.exited {
             return None;
         }
+        let identity = codex_title_identity(title);
+        if tracked.confirmed_resume
+            && tracked.snapshot.verified_session_id != tracked.active_hook_session_id
+        {
+            // A launch argument is only evidence while the same live TUI
+            // displays the requested thread. Never carry it through a switch.
+            tracked.snapshot.verified_session_id = tracked.active_hook_session_id.clone();
+            tracked.confirmed_resume = false;
+        }
+        let Some(identity) = identity else {
+            return Some(tracked.snapshot.clone());
+        };
         let old_display_state = tracked.snapshot.display_state;
         let remembered = tracked
             .conversation_identity
@@ -943,6 +955,9 @@ impl StateMachine {
                 .hook_session_id
                 .as_deref()
                 .is_none_or(|id| id.starts_with(identity));
+        if tracked.confirmed_resume {
+            tracked.snapshot.verified_session_id = resume.map(str::to_owned);
+        }
         let snapshot = tracked.snapshot.clone();
         self.retire_resumed_completions();
         Some(snapshot)
@@ -1320,6 +1335,28 @@ mod tests {
             .report_event(&agent.instance_id, &event, false)
             .unwrap();
         assert_eq!(updated.verified_session_id.as_deref(), Some("live-session"));
+    }
+
+    #[test]
+    fn codex_resume_requires_a_matching_redraw_and_follows_thread_changes() {
+        let mut machine = StateMachine::default();
+        let agent = machine.observe(observation(BaseState::Idle, 0));
+        let original = "01a153e9-75cb-7151-99f4-2ab4d9ffeed7";
+        let mut show = |title| {
+            machine
+                .observe_codex_identity_at(&agent.instance_id, title, Some(original), 1)
+                .unwrap()
+                .verified_session_id
+        };
+        let resumed = "codex | Ready | 01a153e9-75cb-7151-99f4-2ab4d...";
+        assert_eq!(show("codex | Ready | Named session"), None);
+        assert_eq!(show(resumed).as_deref(), Some(original));
+        assert_eq!(
+            show("codex | Ready | 01a153e9-75cb-7151-99f4-2ab4e..."),
+            None
+        );
+        assert_eq!(show(resumed).as_deref(), Some(original));
+        assert_eq!(show("codex"), None);
     }
 
     #[test]

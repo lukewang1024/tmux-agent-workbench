@@ -11,7 +11,11 @@ use uuid::Uuid;
 
 use crate::{agent_message, direction, paths::Paths, server::ServerIdentity, state_file};
 
+pub mod auto_close;
+pub(crate) mod classification;
+mod continuation;
 mod popup;
+mod relations;
 pub(crate) mod routing;
 mod settle;
 mod shared;
@@ -43,8 +47,54 @@ pub enum Command {
         #[arg(long)]
         unreviewed: bool,
     },
+    /// Review related history before opening a new card or continuing a selected card.
+    Intake {
+        #[arg(long, required_unless_present = "task")]
+        title: Option<String>,
+        #[arg(long, required_unless_present = "preview")]
+        description: Option<String>,
+        #[arg(long, required_unless_present = "preview")]
+        request_id: Option<Uuid>,
+        #[arg(long, requires = "revision", conflicts_with = "separate")]
+        task: Option<u64>,
+        #[arg(long, requires = "task")]
+        revision: Option<u64>,
+        /// Check history and the original Executor without opening a card or session.
+        #[arg(long)]
+        preview: bool,
+        /// Open a separate card after reviewing the historical candidates.
+        #[arg(long, conflicts_with = "preview")]
+        separate: bool,
+        #[arg(long, requires_all = ["task", "fallback_thread"], conflicts_with = "preview")]
+        fallback_pane: Option<String>,
+        #[arg(long, requires = "fallback_pane")]
+        fallback_thread: Option<Uuid>,
+    },
+    /// Search your historical cards, including completed tasks.
+    Search {
+        query: String,
+        #[arg(long)]
+        before: Option<u64>,
+    },
+    /// Reuse or reopen an original Executor and send only the follow-up.
+    Continue {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[command(flatten)]
+        #[serde(flatten)]
+        choice: continuation::Choice,
+    },
     /// Read a card, including its history and current revision.
     Show { id: u64 },
+    /// Add a relation to another visible task, or remove it from both cards.
+    Relate {
+        id: u64,
+        target: u64,
+        #[arg(long)]
+        #[serde(default)]
+        remove: bool,
+    },
     /// List living direction owners that Inbox can assign to.
     Directions,
     /// List eligible Executors on a paired machine (or this machine).
@@ -192,7 +242,7 @@ pub(crate) enum ActorRole {
     Retrospective,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Actor {
     pub role: ActorRole,
     pub direction: Option<Uuid>,
@@ -278,6 +328,7 @@ struct Delivery {
 enum NoticeKind {
     Assignment,
     Continuation,
+    FollowUp,
     Update(Status),
     Retirement,
 }
@@ -312,6 +363,8 @@ struct Task {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_deliveries: Vec<Delivery>,
     history: Vec<Event>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    continuations: Vec<continuation::Receipt>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -695,12 +748,46 @@ fn edit(
 }
 
 pub(crate) fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
-    state_file::lock(
-        &paths
-            .state_dir
-            .join("kanban")
-            .join(format!("task-{id}.lock")),
-    )
+    state_file::lock(&task_lock_path(paths, id))
+}
+
+fn task_lock_path(paths: &Paths, id: u64) -> PathBuf {
+    paths
+        .state_dir
+        .join("kanban")
+        .join(format!("task-{id}.lock"))
+}
+
+pub(crate) fn try_lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
+    state_file::try_lock(&task_lock_path(paths, id))
+        .map_err(|_| "A change to the accepted task is in progress.".into())
+}
+
+fn lock_live_executor(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    executor: Option<&Executor>,
+) -> Result<Option<std::fs::File>, String> {
+    let Some(executor) = executor.filter(|entry| entry.node.is_none()) else {
+        return Ok(None);
+    };
+    let guard = direction::auto_close::lock_executor(paths, executor.thread)?;
+    if server.map_or_else(
+        || direction::auto_close::has_close_receipt(paths, executor.thread).unwrap_or(true),
+        |server| {
+            !direction::kanban_executor_available(
+                paths,
+                server,
+                executor.direction,
+                executor.thread,
+            )
+        },
+    ) {
+        return Err(
+            "The Executor changed while dispatching. Refresh and choose its current pane.".into(),
+        );
+    }
+    Ok(Some(guard))
 }
 
 pub(crate) fn on_task_connector(paths: &Paths) -> Result<bool, String> {
@@ -785,6 +872,8 @@ fn dispatch_notice(
             && envelope.header.sender.address.node.is_none()
         {
             Ok(())
+        } else if let Some(pane) = continuation::follow_up_pane(&task, key) {
+            direction::queue_follow_up(paths, server, thread, Some(pane), envelope)
         } else {
             envelope.queue(paths, server, thread)
         }
@@ -852,10 +941,15 @@ fn task_notice(
             assignment_instruction(task.id),
             "\n\n",
         ),
-        NoticeKind::Continuation => (
+        NoticeKind::Continuation | NoticeKind::FollowUp => (
             Content::TaskAssigned { task: reference },
             format!(
-                "Continue the existing task in its current state.\n\n{}",
+                "{}\n\n{}",
+                if matches!(kind, NoticeKind::FollowUp) {
+                    "Carry out this new follow-up only. Use previous task history as context and do not repeat work already completed."
+                } else {
+                    "Continue the existing task in its current state."
+                },
                 task.history
                     .last()
                     .and_then(|entry| entry.note.as_deref())
@@ -983,14 +1077,33 @@ pub(crate) fn run_on_host(
 
 pub fn run(paths: &Paths, command: Command) -> Result<Value, String> {
     let server = ServerIdentity::discover().ok();
-    if let Some(result) = direction::caller_rpc(
+    let hosted = direction::caller_rpc(
         paths,
         server.as_ref(),
         "kanban.run",
         json!({ "client_pid": std::process::id(), "command": &command }),
-    )? && !result.is_null()
-    {
-        return Ok(result);
+    );
+    match hosted {
+        Ok(Some(result)) if !result.is_null() => {
+            if !matches!(command, Command::Show { .. })
+                || result.get("relatedTasks").is_some()
+                || !relations::relation_path(&board_path(paths)).is_file()
+                || shared::is_connector(paths)?
+            {
+                return Ok(result);
+            }
+            // A daemon kept alive during a rolling upgrade may read a card
+            // without its relations. Read it with the updated local CLI.
+        }
+        Err(error)
+            if matches!(command, Command::Relate { .. })
+                && error.starts_with("unknown variant `relate`,") =>
+        {
+            // This reply occurs before execution on a legacy daemon. The
+            // established caller lookup still verifies the Agent identity.
+        }
+        Err(error) => return Err(error),
+        _ => {}
     }
     let actor = direction::kanban_actor(paths, server.as_ref())?;
     run_command(paths, server.as_ref(), command, actor)
@@ -1002,10 +1115,66 @@ fn run_command(
     command: Command,
     actor: Actor,
 ) -> Result<Value, String> {
-    if shared::routes_command(paths, &command)? {
-        return shared::proxy(paths, shared::Request::command(actor, command));
+    let command = match command {
+        Command::Intake {
+            task: Some(id),
+            revision: Some(revision),
+            preview,
+            request_id,
+            description,
+            fallback_pane,
+            fallback_thread,
+            ..
+        } => Command::Continue {
+            id,
+            revision,
+            choice: continuation::Choice {
+                preview,
+                request_id,
+                note: description,
+                fallback_pane,
+                fallback_thread,
+            },
+        },
+        command => command,
+    };
+    let intake = matches!(&command, Command::Intake { .. });
+    let run = |command| {
+        if shared::routes_command(paths, &command)? {
+            return shared::proxy(paths, shared::Request::command(actor.clone(), command));
+        }
+        run_as(
+            paths,
+            command,
+            actor.clone(),
+            server,
+            shared::Inputs::default(),
+        )
+    };
+    let mut result = run(command)?;
+    if intake
+        && let Some(candidate) = result["preferred"].as_object()
+        && let (Some(id), Some(revision)) = (
+            candidate.get("id").and_then(Value::as_u64),
+            candidate.get("revision").and_then(Value::as_u64),
+        )
+    {
+        result["original"] = match run(Command::Continue {
+            id,
+            revision,
+            choice: continuation::Choice {
+                preview: true,
+                request_id: None,
+                note: None,
+                fallback_pane: None,
+                fallback_thread: None,
+            },
+        }) {
+            Ok(plan) => plan["target"].clone(),
+            Err(reason) => json!({"status": "waiting", "reason": reason}),
+        };
     }
-    run_as(paths, command, actor, server, shared::Inputs::default())
+    Ok(result)
 }
 
 pub fn read_operator(
@@ -1031,7 +1200,7 @@ pub fn read_operator(
             unreviewed: false,
         },
     };
-    run_as(
+    let mut result = run_as(
         paths,
         command,
         Actor::observer(),
@@ -1040,7 +1209,11 @@ pub fn read_operator(
             node,
             ..Default::default()
         },
-    )
+    )?;
+    if id.is_some() && result.get("relatedTasks").is_none() {
+        result["relatedTasks"] = json!([]);
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -1381,6 +1554,27 @@ fn create_task(
     source: Option<String>,
     assignment: Option<(Owner, Option<Executor>)>,
 ) -> Result<Task, String> {
+    let review_history = source.is_none();
+    create_task_checked(
+        path,
+        actor,
+        title,
+        description,
+        source,
+        assignment,
+        review_history,
+    )
+}
+
+fn create_task_checked(
+    path: &Path,
+    actor: &Actor,
+    title: &str,
+    description: &str,
+    source: Option<String>,
+    assignment: Option<(Owner, Option<Executor>)>,
+    review_history: bool,
+) -> Result<Task, String> {
     let title = text(title, 240, "a title")?;
     if title.chars().any(char::is_control) {
         return Err("use a single-line title".into());
@@ -1423,6 +1617,19 @@ fn create_task(
             }
             return Err(format!("source key already belongs to task {}", prior.id));
         }
+        if review_history
+            && actor.role == ActorRole::Owner
+            && let Some(prior) = board.tasks.values().rev().find(|task| {
+                task.primary(actor)
+                    && continuation::normalized_title(&task.title)
+                        == continuation::normalized_title(&title)
+            })
+        {
+            return Err(format!(
+                "Task {} already has this title. Start with kanban intake to review and continue it or choose a separate card.",
+                prior.id,
+            ));
+        }
         if let Some((_, Some(executor))) = &assignment {
             board.ensure_executor_available(executor, None)?;
         }
@@ -1451,6 +1658,7 @@ fn create_task(
             delivery: None,
             pending_deliveries: Vec::new(),
             history: Vec::new(),
+            continuations: Vec::new(),
         };
         task.record(actor, "created", None);
         if let Some((owner, executor)) = assignment {
@@ -1495,6 +1703,47 @@ fn run_as(
     match command {
         Command::DispatchPolicy => Ok(json!(routing::Policy::load(paths)?)),
         Command::DispatchStats => Ok(routing::stats(&load()?, &actor)),
+        Command::Intake {
+            title: Some(title),
+            description,
+            request_id,
+            task: None,
+            revision: None,
+            preview,
+            separate,
+            fallback_pane: None,
+            fallback_thread: None,
+        } => continuation::intake(
+            paths,
+            server,
+            &actor,
+            inputs.owner,
+            continuation::Intake {
+                title,
+                description,
+                request_id,
+                preview,
+                separate,
+            },
+        ),
+        Command::Intake { .. } => Err(
+            "Choose a task and revision from the Owner CLI, or enter a title for intake.".into(),
+        ),
+        Command::Search { query, before } => continuation::search(&load()?, &actor, &query, before),
+        Command::Continue {
+            id,
+            revision,
+            choice,
+        } => continuation::run(
+            paths,
+            server,
+            &actor,
+            id,
+            revision,
+            choice,
+            inputs.continuation,
+            inputs.executor_defaults.as_ref(),
+        ),
         Command::Route {
             id,
             revision,
@@ -1519,7 +1768,6 @@ fn run_as(
                 .filter(|task| task.primary(&actor))
                 .ok_or("only this task's direction owner can route it")?;
             let target_node = shared::target_node(node.as_deref(), &actor)?;
-            let plan = choice.plan(&routing::Policy::load(paths)?)?;
             if !preview
                 && let Some(receipt) = task
                     .history
@@ -1530,7 +1778,7 @@ fn run_as(
                 if receipt.from_revision == revision
                     && receipt.action == action
                     && receipt.node == target_node.unwrap_or("local")
-                    && receipt.plan == plan
+                    && choice.matches_recorded(&receipt.plan)?
                     && receipt.pane == pane
                     && expected_thread.is_none_or(|thread| receipt.thread == thread)
                 {
@@ -1546,6 +1794,14 @@ fn run_as(
             if matches!(task.state, Status::Done | Status::Backlog) {
                 return Err("choose an unfinished task with a direction owner".into());
             }
+            let settings =
+                shared::executor_defaults(paths, &actor, inputs.executor_defaults.as_ref())?;
+            if !preview
+                && (choice.expected_defaults_revision.is_some() || settings.defaults.is_some())
+                && choice.expected_defaults_revision != Some(settings.revision)
+            {
+                return Err("The direction's Executor defaults changed or were not previewed. Preview the dispatch again and confirm its settings revision.".into());
+            }
             let owner = task.owner.as_ref().expect("verified task Owner");
             let target = match inputs.dispatch {
                 Some(target) => target,
@@ -1556,6 +1812,32 @@ fn run_as(
                     return Err("the target node has not verified its dispatch capabilities".into());
                 }
             };
+            let plan = if let Some(resolved) = &target.resolved {
+                if resolved.defaults_revision != settings.revision
+                    || !choice.matches_plan_request(resolved)?
+                {
+                    return Err("The execution node resolved a different dispatch. Refresh the direction settings and preview again.".into());
+                }
+                resolved.clone()
+            } else {
+                if target_node.is_some()
+                    && (settings.defaults.is_some() || choice.scene_requested())
+                {
+                    return Err("Update the execution node before using the direction or scene for a graded assignment.".into());
+                }
+                choice.plan(
+                    &routing::Policy::load(paths)?,
+                    &settings,
+                    owner.direction,
+                    target.role,
+                )?
+            };
+            if !preview
+                && (plan.require_account || choice.expected_selection.is_some())
+                && choice.expected_selection.as_deref() != Some(plan.selection_key()?.as_str())
+            {
+                return Err("The execution profile changed or was not previewed. Preview the dispatch again and confirm its selection key.".into());
+            }
             let mut executor = target.executor.clone();
             executor.node = target_node.map(str::to_owned);
             if expected_thread.is_some_and(|thread| executor.thread != thread) {
@@ -1591,10 +1873,10 @@ fn run_as(
                 _ => return Err("choose Assign for a new card, Resume for the current Executor, or Reassign for a different Executor".into()),
             }
             if preview {
-                return Ok(target.preview(&plan, action));
+                return target.preview(&plan, action);
             }
             let receipt = routing::Receipt {
-                actual: target.verify(&plan.selected)?,
+                actual: target.verify(&plan)?,
                 plan,
                 action,
                 node: target_node.unwrap_or("local").into(),
@@ -1607,6 +1889,7 @@ fn run_as(
                     .then(|| task.executor.clone())
                     .flatten(),
             };
+            let activity = lock_live_executor(paths, server, Some(&executor))?;
             let task = edit(&path, id, revision, Some(&executor), |task| {
                 if action != routing::Action::Resume {
                     task.executor = Some(executor.clone());
@@ -1619,6 +1902,7 @@ fn run_as(
                     .dispatch = Some(receipt);
                 Ok(true)
             })?;
+            drop(activity);
             if action == routing::Action::Resume {
                 return as_json(task);
             }
@@ -1669,15 +1953,24 @@ fn run_as(
                 .collect();
             Ok(json!({ "tasks": tasks, "next": next }))
         }
+        Command::Relate { id, target, remove } => {
+            relations::change(&path, Some(&actor), id, target, !remove)
+        }
         Command::Show { id } => {
-            let mut board = load()?;
+            let board_guard = state_file::lock(&path.with_extension("lock"))?;
+            let board = load()?;
             let reviewed = board.reviews();
             let task = board
                 .tasks
-                .remove(&id)
+                .get(&id)
                 .filter(|task| task.visible(&actor))
                 .ok_or("task not found")?;
-            let mut value = as_json(task)?;
+            let mut value = as_json(task.clone())?;
+            let related = relations::read(&path, &board, &actor, id)?;
+            drop(board_guard);
+            if !related.is_empty() {
+                value["relatedTasks"] = json!(related);
+            }
             value["retrospective"] = json!(reviewed.get(&id));
             if let Some(server) = server {
                 let confirmations = crate::confirmations::Board::new(paths, server);
@@ -1730,6 +2023,17 @@ fn run_as(
                             .ok_or("the calling machine has not verified its Owner")?
                     };
                     owner.session.clear();
+                    if executor.is_some()
+                        && shared::executor_defaults(
+                            paths,
+                            &actor,
+                            inputs.executor_defaults.as_ref(),
+                        )?
+                        .defaults
+                        .is_some()
+                    {
+                        return Err("This direction has Executor defaults. Create the card, then use kanban route to verify the tier, CLI and model before assigning.".into());
+                    }
                     let executor = executor
                         .map(|pane| {
                             if actor.node.is_none() {
@@ -1753,7 +2057,15 @@ fn run_as(
                 }
                 _ => return Err("only Inbox or a direction Owner can create task cards".into()),
             };
+            let activity = lock_live_executor(
+                paths,
+                server,
+                assignment
+                    .as_ref()
+                    .and_then(|(_, executor)| executor.as_ref()),
+            )?;
             let task = create_task(&path, &actor, &title, &description, source, assignment)?;
+            drop(activity);
             if task
                 .delivery
                 .as_ref()
@@ -1821,6 +2133,12 @@ fn run_as(
                 .remove(&id)
                 .filter(|task| task.primary(&actor))
                 .ok_or("only this task's direction owner can delegate it")?;
+            if shared::executor_defaults(paths, &actor, inputs.executor_defaults.as_ref())?
+                .defaults
+                .is_some()
+            {
+                return Err("This direction has Executor defaults. Use kanban route to verify the tier, CLI and model before assigning or reassigning.".into());
+            }
             if handoff_note.is_none() && task.executor.is_some() {
                 return Err(
                     "use kanban route --action reassign or kanban reassign to change this task's current Executor"
@@ -1869,6 +2187,7 @@ fn run_as(
                     return Err("check the old Executor's paired node for pending confirmations before continuing".into());
                 }
             }
+            let activity = lock_live_executor(paths, server, Some(&executor))?;
             let task = edit(&path, id, revision, Some(&executor), |task| {
                 if task.state == Status::Done {
                     return Err("this task is complete".into());
@@ -1895,6 +2214,7 @@ fn run_as(
                 task.notify(Destination::WindowSubagent, &actor, kind);
                 Ok(true)
             })?;
+            drop(activity);
             as_json(dispatch(&path, paths, server, task)?)
         }
         Command::Update {
@@ -2451,6 +2771,7 @@ mod task_list_tests {
                         delivery: None,
                         pending_deliveries: Vec::new(),
                         history: Vec::new(),
+                        continuations: Vec::new(),
                     },
                 );
             }

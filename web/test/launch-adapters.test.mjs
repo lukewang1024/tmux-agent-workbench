@@ -141,6 +141,32 @@ test('Core compatibility shares help probes and preserves the legacy sidebar and
   assert.equal(isUnsupportedNodeOperation(new Failure(401, 'Unknown node operation.')), false);
 });
 
+test('Core rename capability distinguishes an old binary from a temporarily failed probe', async (t) => {
+  const args = ['web-rename-agent'];
+  let time = 0;
+  let condition = 'unavailable';
+  let calls = 0;
+  t.mock.method(Date, 'now', () => time);
+  const capabilities = new CoreCapabilities(async () => {
+    calls++;
+    if (condition === 'unavailable') throw new Error('temporary failure');
+    if (condition === 'old') throw Object.assign(new Error(), { stderr: "error: unrecognized subcommand 'web-rename-agent'" });
+    return 'Usage: tmux-agent-workbench-core web-rename-agent';
+  });
+  assert.deepEqual(await Promise.all([capabilities.supportStatus(args), capabilities.supports(args)]), [null, false]);
+  assert.equal(calls, 1);
+  time += 1_010;
+  condition = 'old';
+  assert.equal(await capabilities.supportStatus(args), false);
+  time += 1_010;
+  condition = 'available';
+  assert.equal(await capabilities.supportStatus(args), false);
+  assert.equal(calls, 2);
+  capabilities.invalidate(args);
+  assert.equal(await capabilities.supportStatus(args), true);
+  assert.equal(calls, 3);
+});
+
 test('model catalogs share an in-flight probe and allow a fresh attempt after failure', async () => {
   const catalog = modelCatalogCache();
   const { promise, resolve } = Promise.withResolvers();

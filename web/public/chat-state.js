@@ -2,9 +2,11 @@ import { AgentRole, agentRole, agentRoleLabel, agentRoleTitle, isDirectionOwner 
 import { parseQuotedPrompt, quotedPrompt, validQuote } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 
 const draftPrefix = 'workbench-chat-v1/draft/';
+const unsentBadgePrefix = 'workbench-chat-v1/unsent-badge/';
 const deliveryPrefix = 'workbench-chat-v1/delivery/';
 const settingsPrefix = 'workbench-chat-v1/settings/';
-const privateStorageKey = (key) => [draftPrefix, deliveryPrefix, settingsPrefix].some((prefix) => key.startsWith(prefix));
+const privateStorageKey = (key) => [draftPrefix, deliveryPrefix, settingsPrefix, unsentBadgePrefix].some((prefix) => key.startsWith(prefix));
+export const deliveryUncertain = (entry) => Boolean(entry?.uncertain || entry?.errorCode === 'trae_queue_unconfirmed');
 
 // Older connectors advertised only machine-wide Codex controls. The explicit
 // conversation contract takes precedence, including an empty capability list.
@@ -97,6 +99,9 @@ export function workbenchMessage(message, direction, agents, t) {
   if (kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
       && typeof metadata.title === 'string' && metadata.title) return metadata;
   if (kind === 'confirmation') return metadata;
+  if (kind === 'hookPrompt' && typeof metadata.runId === 'string' && metadata.runId) {
+    return { kind: 'notice', labelKey: 'workbenchCodexHookPrompt', runId: metadata.runId };
+  }
   if (kind === 'turnInterrupted') return { kind, labelKey: 'workbenchTurnInterrupted' };
   if (kind === 'watch' && !(typeof metadata.title === 'string' && metadata.title)) return null;
   if (Object.hasOwn(noticeLabels, kind)) return {
@@ -204,7 +209,7 @@ export class ChatState {
     } catch {}
   }
 
-  restore(unconfirmedMessage) {
+  restore(unconfirmedMessage, interruptedMessage = unconfirmedMessage, uncertainErrors = []) {
     this.clear();
     try {
       const storage = this.#storage();
@@ -229,8 +234,11 @@ export class ChatState {
             || !['sending', 'sent', 'failed'].includes(value.state)) continue;
         if (value.state === 'sending') {
           value.state = 'failed';
-          value.error = unconfirmedMessage;
+          value.uncertain = value.attempted !== false;
+          value.error = value.uncertain ? unconfirmedMessage : interruptedMessage;
         }
+        if (value.state === 'failed' && value.attempted === undefined && !value.errorCode
+            && uncertainErrors.includes(value.error)) value.uncertain = true;
         if (value.state === 'sent') this.#restoredSent.add(value);
         this.#queue(value.key).entries.push(value);
       }
@@ -253,7 +261,7 @@ export class ChatState {
     if (unsent === this.#unsent.has(key)) return;
     if (unsent) this.#unsent.add(key);
     else this.#unsent.delete(key);
-    this.#onUnsentChange?.();
+    this.#onUnsentChange?.(key);
   }
 
   draft(key) { return this.#drafts.get(key)?.text || ''; }
@@ -325,7 +333,7 @@ export class ChatState {
     this.#setPending(key, queuedSettings(pendingModel, pendingPermission));
   }
 
-  promote(previous, key) {
+  promote(previous, key, target, previousTarget) {
     if (previous === key) return;
     for (const records of [this.#models, this.#permissions]) {
       if (!records.has(previous)) continue;
@@ -347,6 +355,9 @@ export class ChatState {
     if (queue) {
       for (const entry of queue.entries) {
         entry.key = key;
+        if (entry.target && ['node', 'agent', 'pane', 'thread'].every((field) => entry.target[field] === previousTarget?.[field])) {
+          entry.target = target;
+        }
         this.#persist(deliveryPrefix + entry.id, entry);
       }
       const current = this.#deliveries.get(key);
@@ -372,6 +383,12 @@ export class ChatState {
 
   deliveries(key) { return this.#deliveries.get(key)?.entries || []; }
 
+  *failedDeliveries() {
+    for (const { entries } of this.#deliveries.values()) {
+      for (const entry of entries) if (entry.state === 'failed') yield entry;
+    }
+  }
+
   visibleDeliveries(key, lastUser, { before, firstMessageTime, loading } = {}) {
     // Codex may record several inputs as one user message. Keep unmatched
     // receipts for reconciliation when older pages are opened. The latest page
@@ -387,15 +404,17 @@ export class ChatState {
 
   failedDelivery(key, text, images, quote) {
     const match = normalizeText(quotedPrompt(text, quote));
-    return this.deliveries(key).findLast((entry) =>
+    const matches = this.deliveries(key).filter((entry) =>
       entry.state === 'failed' && entry.text === text && entry.match === match && sameImages(entry.images, images));
+    return matches.findLast(deliveryUncertain) || matches.at(-1);
   }
 
-  beginDelivery(key, { text, images = [], quote, previous, settings, queueTurnId, after, replaceDraft }) {
+  beginDelivery(key, { text, images = [], quote, previous, settings, queueTurnId, after, replaceDraft, target }) {
     const entries = this.deliveries(key);
-    if (previous && (previous.state !== 'failed' || !entries.includes(previous))) return null;
+    if (previous && (deliveryUncertain(previous) || previous.state !== 'failed' || !entries.includes(previous))) return null;
     const entry = previous || { id: crypto.randomUUID(), key, text, match: normalizeText(quotedPrompt(text, quote)),
       ...(images.length && { images }), ...(quote && { quote }), ...(queueTurnId && { queueTurnId }) };
+    entry.target ??= target;
     if (entry.queueUnavailable) {
       if (queueTurnId) entry.queueTurnId = queueTurnId;
       else delete entry.queueTurnId;
@@ -404,6 +423,7 @@ export class ChatState {
     // A retry uses the original payload even if a newer setting is queued.
     if (!Object.hasOwn(entry, 'settings')) entry.settings = settings ? { ...settings } : null;
     entry.state = 'sending';
+    entry.attempted = false;
     entry.startedAt = Date.now();
     entry.after = after;
     if (previous) entries.splice(entries.indexOf(previous), 1);
@@ -413,6 +433,11 @@ export class ChatState {
     if (clearDraft) this.clearDraft(key);
     else this.#syncUnsent(key);
     return { entry, clearDraft };
+  }
+
+  markAttempted(entry) {
+    entry.attempted = true;
+    this.#persist(deliveryPrefix + entry.id, entry);
   }
 
   sent(entry, { after, submittedAt, queued }) {
@@ -425,11 +450,12 @@ export class ChatState {
     this.#syncUnsent(entry.key);
   }
 
-  failed(entry, message, code) {
+  failed(entry, message, code, uncertain = false) {
     if (!this.deliveries(entry.key).includes(entry)) return false;
     entry.state = 'failed';
     entry.error = message;
     entry.errorCode = code;
+    entry.uncertain = uncertain;
     // The connector only reports this code before creating a native queue
     // attempt. Keep the turn and request ID for every ambiguous outcome.
     if (entry.queueTurnId && code === 'trae_queue_unavailable') entry.queueUnavailable = true;

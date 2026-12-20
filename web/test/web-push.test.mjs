@@ -95,7 +95,7 @@ test('the service worker displays the optional summary in the native notificatio
     addEventListener: (event, handler) => handlers.set(event, handler),
     registration: { showNotification: async (title, options) => displayed.push({ title, options }) } };
   runInNewContext(await readFile(new URL('../public/sw.js', import.meta.url), 'utf8'), {
-    self, URL, WORKBENCH_BROWSER_MODULES: [], WORKBENCH_PROVIDER_ASSETS: [],
+    self, URL, WORKBENCH_BROWSER_MODULES: [], WORKBENCH_PROVIDER_ASSETS: [], WORKBENCH_MATH_FONTS: [],
   });
   const title = 'Agent finished';
   const url = completionHref('local', finished);
@@ -127,7 +127,7 @@ test('the service worker serves cached navigation paths and keeps notification c
     addEventListener(event, handler) { handlers.set(event, handler); } };
   const script = await readFile(new URL('../public/sw.js', import.meta.url), 'utf8');
   runInNewContext(script.replace("'WORKBENCH_WORKSPACE_PATH'", () => JSON.stringify(workspacePathPattern.source)), {
-    self, location: self.location, URL, AbortSignal, WORKBENCH_BROWSER_MODULES: [], WORKBENCH_PROVIDER_ASSETS: [],
+    self, location: self.location, URL, AbortSignal, WORKBENCH_BROWSER_MODULES: [], WORKBENCH_PROVIDER_ASSETS: [], WORKBENCH_MATH_FONTS: [],
     fetch: async () => { throw new Error('Offline'); },
     caches: { async open() { return { match: async (path) => { seen.push(path); return 'cached shell'; } }; } },
   });

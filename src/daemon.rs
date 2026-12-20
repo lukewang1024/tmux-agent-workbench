@@ -43,11 +43,16 @@ pub enum DaemonError {
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
     pub engine_version: &'static str,
+    /// Runtime understood by older clients during a rolling handoff.
     pub runtime_revision: u32,
+    /// Actual implementation revision, used by updated clients for upgrades.
+    pub implementation_runtime_revision: u32,
+    pub executor_close_protocol: u32,
     pub protocol_version: u32,
     pub server: String,
     pub pid: u32,
     pub generation: u64,
+    pub initial_snapshot_ready: bool,
     pub ipc_in_flight: u64,
     pub ipc_peak_in_flight: u64,
     pub ipc_accepted: u64,
@@ -57,6 +62,7 @@ pub struct Status {
 
 #[derive(Default)]
 struct IpcMetrics {
+    initial_snapshot_ready: AtomicBool,
     in_flight: AtomicU64,
     peak_in_flight: AtomicU64,
     accepted: AtomicU64,
@@ -128,7 +134,9 @@ fn start_sidebar_worker(
                 &roles,
                 &closed,
             );
-            if let Err(error) = kanban.update(&direction_paths, &snapshot, &roles) {
+            if let Err(error) =
+                kanban.update(&direction_paths, Some(&direction_server), &snapshot, &roles)
+            {
                 eprintln!("tmux-agent-workbench: Kanban execution status: {error}");
             }
         }
@@ -443,6 +451,7 @@ fn serve_loop(
     let scan_snapshot = Arc::clone(&snapshot);
     let scan_shutdown = Arc::clone(&shutdown);
     let scan_interactive_waiters = Arc::clone(&interactive_waiters);
+    let scan_metrics = Arc::clone(&ipc_metrics);
     let sidebar_cache = Arc::clone(&state.read().expect("state poisoned").shared_surface);
     let scan_sidebar_cache = Arc::clone(&sidebar_cache);
     let scan_server = server.clone();
@@ -475,6 +484,7 @@ fn serve_loop(
                 &scan_server,
                 &scan_sidebar_cache,
                 &scan_interactive_waiters,
+                &scan_metrics,
             );
             let snapshot = scan_snapshot.read().expect("snapshot poisoned").clone();
             let (quiet, low_churn, attached, surface) = {
@@ -670,6 +680,7 @@ fn update_snapshot(
     server: &ServerIdentity,
     sidebar_cache: &SharedSurfaceCache,
     interactive_waiters: &AtomicUsize,
+    ipc_metrics: &IpcMetrics,
 ) {
     let server_key = server.key.as_str();
     let mut state = state.write().expect("state poisoned");
@@ -776,6 +787,13 @@ fn update_snapshot(
                 .queue(build_checkpoint(&state), None);
         }
         *published.write().expect("snapshot poisoned") = state.snapshot.clone();
+        if state.detector.has_observed_surface_inventory()
+            && state.detector.has_observed_process_inventory()
+        {
+            ipc_metrics
+                .initial_snapshot_ready
+                .store(true, Ordering::Release);
+        }
         if Instant::now() >= state.next_sidebar_surface {
             if let (Some(surface), Some(sampled_at)) = (
                 state.detector.surface_inventory().cloned(),
@@ -827,9 +845,13 @@ fn restore_notifications(state: &mut State, now_ms: u64) {
 
 fn refresh_notifications(state: &mut State, now_ms: u64) {
     let agents = state.detector.machine_snapshots();
-    state
-        .notifications
-        .refresh(now_ms, &agents, &mut state.clients, &mut state.relay_sender);
+    state.notifications.refresh(
+        now_ms,
+        &agents,
+        state.config.notifications.enabled,
+        &mut state.clients,
+        &mut state.relay_sender,
+    );
 }
 
 fn dispatch_notifications(state: &mut State, now_ms: u64) {
@@ -1265,11 +1287,24 @@ fn handle(
             let generation = snapshot.read().expect("snapshot poisoned").generation;
             serde_json::to_value(Status {
                 engine_version: crate::ENGINE_VERSION,
-                runtime_revision: crate::DAEMON_RUNTIME_REVISION,
+                // This temporary Linux transition mode is explicit: the
+                // legacy field is an ABI compatibility value, while the
+                // implementation revision remains visible separately.
+                runtime_revision: if cfg!(target_os = "linux")
+                    && std::env::var_os("TMUX_AGENT_WORKBENCH_LEGACY_RUNTIME_11")
+                        .is_some_and(|value| value == "1")
+                {
+                    11
+                } else {
+                    crate::DAEMON_RUNTIME_REVISION
+                },
+                implementation_runtime_revision: crate::DAEMON_RUNTIME_REVISION,
+                executor_close_protocol: crate::direction::auto_close::PROTOCOL,
                 protocol_version: crate::IPC_PROTOCOL_VERSION,
                 server: server.socket_path.display().to_string(),
                 pid: std::process::id(),
                 generation,
+                initial_snapshot_ready: ipc_metrics.initial_snapshot_ready.load(Ordering::Acquire),
                 ipc_in_flight: ipc_metrics.in_flight.load(Ordering::Relaxed),
                 ipc_peak_in_flight: ipc_metrics.peak_in_flight.load(Ordering::Relaxed),
                 ipc_accepted: ipc_metrics.accepted.load(Ordering::Relaxed),
@@ -1415,6 +1450,10 @@ fn handle(
         }),
         "client.attachment" => parse_params::<ClientAttachmentParams>(request.params).and_then(|params| {
             let state = state.read().expect("state poisoned");
+            // Older client serve processes also resolve notification clicks here.
+            if !state.config.notifications.enabled {
+                return Err("native desktop notifications are disabled".into());
+            }
             let attachment = state.clients.attachment(&params.endpoint_id)?;
             Ok(json!({"attachment": attachment}))
         }),
@@ -1472,6 +1511,9 @@ fn handle(
                 let changed = low_churn != state.config.detection.low_process_churn;
                 state.config = config;
                 state.manifests = manifests;
+                if !state.config.notifications.enabled {
+                    refresh_notifications(&mut state, now_unix_ms());
+                }
                 if changed {
                     state.detector.wake();
                     state.attached_focus.last_sync = None;
