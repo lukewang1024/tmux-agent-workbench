@@ -36,9 +36,9 @@ An ordinary PR without a version change does not create a release.
 
 | Selection | Required targets | Optional targets |
 | --- | --- | --- |
-| Standard release | Termux arm64 (`aarch64-linux-android`), Linux x64 (`x86_64-unknown-linux-gnu`), Apple Silicon macOS (`aarch64-apple-darwin`) | iSH i586 (`i586-unknown-linux-musl`) when its compatibility code changes |
+| Standard release | Termux arm64 (`aarch64-linux-android`), Linux x64 GNU and musl, Apple Silicon macOS (`aarch64-apple-darwin`) | iSH i586 (`i586-unknown-linux-musl`) when its compatibility code changes |
 | `windows-companion/` changed | Windows x64 client | Windows ARM64 client on a full release |
-| Full release | The same three standard targets | Intel macOS, Linux musl x64, iSH i586, Linux ARM64, Android x64, and Windows ARM64 when its client code changed |
+| Full release | The same four standard targets | Intel macOS, iSH i586, Linux ARM64, Android x64, and Windows ARM64 when its client code changed |
 
 The release workflow compares the tagged source with the previous release.
 Rust artifacts run only when Rust source, Cargo metadata, or files packaged
@@ -49,6 +49,11 @@ Standard targets and a changed Windows x64 client are required. Extra targets
 run at low priority: their failures do not block publication, and only their
 successful archives are included. Windows ARM64 starts after Windows x64 has
 completed.
+
+The Linux x64 installer selects `x86_64-unknown-linux-musl` for both standard
+installation and release-only upgrades. The static musl asset supports Linux
+hosts with older glibc. The GNU asset is also available for manual installation
+on systems with a compatible glibc.
 
 The iSH i586 binary serves iSH's 32-bit x86 Linux environment on iOS; iSH
 provides that environment through user-mode x86 emulation ([iSH project](https://github.com/ish-app/ish)).

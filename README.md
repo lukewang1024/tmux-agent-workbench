@@ -140,7 +140,9 @@ tmux-agent-workbench doctor
 
 The POSIX installer first downloads the matching macOS/Linux x86_64/aarch64
 or iSH i586 musl release and falls back to `cargo build --release` when no release asset is
-available. It installs executables under `~/.local/bin` by default, stages the
+available. On Linux x86_64 it uses the static musl asset, including for prereleases,
+so installation works on hosts with older glibc. It installs executables under
+`~/.local/bin` by default, stages the
 binary before replacing it, and signs the staged Mach-O on macOS. The installer
 then hands off running daemons and resident sidebars in the current runtime
 directory. Sidebar panes retain their IDs, layout and focus, and installation
