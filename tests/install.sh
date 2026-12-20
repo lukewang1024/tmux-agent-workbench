@@ -2,7 +2,10 @@
 set -eu
 
 repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-sh "$repo/tests/core-selection.sh"
+linux_musl_archive=${1-}
+if [ -z "$linux_musl_archive" ]; then
+  sh "$repo/tests/core-selection.sh"
+fi
 test_root=$(mktemp -d "${TMPDIR:-/tmp}/workbench-install-test.XXXXXX")
 installer_runtime_root=$(mktemp -d "${TMPDIR:-/tmp}/wb-install-run.XXXXXX")
 installer_cargo_home=${CARGO_HOME:-$HOME/.cargo}
@@ -26,12 +29,43 @@ export XDG_RUNTIME_DIR=$installer_runtime_root
 unset TMUX TMUX_PANE TMUX_AGENT_WORKBENCH_TMUX_SOCKET TMUX_AGENT_WORKBENCH_BIN
 export TMUX_AGENT_WORKBENCH_INSTALL_SOURCE=1
 mkdir -p "$HOME" "$test_root/bin"
+install_version=$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' "$repo/Cargo.toml" | head -1)
+
+if [ -n "$linux_musl_archive" ]; then
+  # Verify the exact archive destined for publication through the real Linux
+  # installer. Redirect only the network download; retain release-only mode.
+  archive_path=$(realpath "$linux_musl_archive")
+  mkdir "$test_root/tools"
+  cat > "$test_root/tools/curl" <<'SH'
+#!/bin/sh
+set -eu
+test "$2" = "https://github.com/lukewang1024/tmux-agent-workbench/releases/download/$TMUX_AGENT_WORKBENCH_RELEASE_TAG/tmux-agent-workbench-x86_64-unknown-linux-musl.tar.gz"
+cp "$WORKBENCH_TEST_LINUX_MUSL_ARCHIVE" "$4"
+SH
+  chmod +x "$test_root/tools/curl"
+  unset TERMUX_VERSION PREFIX TMUX_AGENT_WORKBENCH_INSTALL_SOURCE
+  export PATH="$test_root/tools:$PATH"
+  export TMUX_AGENT_WORKBENCH_TMUX_SOCKET="$test_root/no-server.sock"
+  export TMUX_AGENT_WORKBENCH_RELEASE_ONLY=1
+  export TMUX_AGENT_WORKBENCH_RELEASE_TAG="v$install_version"
+  export WORKBENCH_TEST_LINUX_MUSL_ARCHIVE="$archive_path"
+  "$repo/install" "$test_root/bin" --no-git >/dev/null
+  test "$("$test_root/bin/tmux-agent-workbench" --version)" = "tmux-agent-workbench $install_version"
+  installed_core="$XDG_DATA_HOME/tmux-agent-workbench/bin/tmux-agent-workbench-core"
+  LC_ALL=C readelf -h -l -d "$installed_core" > "$test_root/elf.txt"
+  grep -Eq 'Machine:.*X86-64' "$test_root/elf.txt"
+  if grep -Eq 'INTERP|\(NEEDED\)' "$test_root/elf.txt"; then
+    echo 'The Linux x64 musl release must be statically linked' >&2
+    exit 1
+  fi
+  printf '%s\n' 'Linux x64 musl release-only installer: ok'
+  exit 0
+fi
 
 "$repo/install" "$test_root/bin" --no-git >/dev/null
 test -x "$test_root/bin/tmux-agent-workbench"
 "$test_root/bin/tmux-agent-workbench" --version | grep 'tmux-agent-workbench' >/dev/null
 installed_core="$XDG_DATA_HOME/tmux-agent-workbench/bin/tmux-agent-workbench-core"
-install_version=$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' "$repo/Cargo.toml" | head -1)
 cat > "$test_root/stale-core" <<SH
 #!/bin/sh
 case \$1 in

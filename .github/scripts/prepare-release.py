@@ -27,7 +27,7 @@ RUST_TARGETS = [
     {'os': 'ubuntu-24.04', 'target': 'x86_64-unknown-linux-gnu',
      'android': False, 'priority': 'high'},
     {'os': 'ubuntu-24.04', 'target': 'x86_64-unknown-linux-musl',
-     'android': False, 'priority': 'low'},
+     'android': False, 'priority': 'high'},
     {'os': 'ubuntu-24.04', 'target': 'i586-unknown-linux-musl',
      'android': False, 'priority': 'low'},
     {'os': 'ubuntu-24.04-arm', 'target': 'aarch64-unknown-linux-gnu',
@@ -42,6 +42,7 @@ RUST_TARGETS = [
 STANDARD_TARGETS = {
     'aarch64-apple-darwin',
     'x86_64-unknown-linux-gnu',
+    'x86_64-unknown-linux-musl',
     'aarch64-linux-android',
 }
 
@@ -125,7 +126,7 @@ def prepare():
     windows_companion = '*' in paths or any(
         path.startswith('windows-companion/') for path in paths)
     windows_arm64 = full_matrix and windows_companion
-    required_assets = (3 if rust_changed else 0) + (2 if windows_companion else 0)
+    required_assets = (len(STANDARD_TARGETS) if rust_changed else 0) + (2 if windows_companion else 0)
     rust_matrix = rust_target_matrix(full_matrix, rust_changed, ish_target)
     if repair_ish_only:
         # Do not ship iSH binaries for tags from before the runtime supported it.
