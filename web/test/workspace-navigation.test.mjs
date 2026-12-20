@@ -4874,7 +4874,7 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
   const agent = { id: 'toolbar-agent', title: 'Toolbar fixture', kind: 'claude', state: 'idle',
     chat: true, conversation: 'terminal', pane };
   for (const mobile of [false, true]) {
-    const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: mobile ? 320 : 1200, height: 800 },
+    const page = await browser.newPage({ serviceWorkers: 'block', colorScheme: 'dark', viewport: { width: mobile ? 320 : 1200, height: 800 },
       isMobile: mobile, hasTouch: mobile });
     if (mobile) await setToolbarSafeArea(page);
     page.setDefaultTimeout(6500);
@@ -4883,7 +4883,7 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
     agent.state = 'idle';
     await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
       id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
-      sidebar: { colors: { idle: '#176733', working: '#b46d19' } },
+      palette: { appearance: 'dark', full: true, roles: { accent: '#176733', warning: '#b46d19' } },
     }] } }));
     await page.routeWebSocket('**/api/terminal?*', (socket) => {
       socket.onMessage((message) => received[JSON.parse(message).type]?.resolve());
@@ -7774,7 +7774,10 @@ test('the conversation switcher aligns Executor roles and shares Sidebar badges 
   const archived = { id: 'archive', title: 'Archived Executor', kind: 'claude', direction, state: 'done',
     terminatedAt: Date.now(), parentPane: hosted.pane.pane };
   const node = (id, name, agents, colors) => ({
-    id, name, agents, state: 'online', snapshotAvailable: true, sidebar: { colors },
+    id, name, agents, state: 'online', snapshotAvailable: true,
+    palette: { appearance: 'dark', full: true, roles: {
+      accent: colors.idle, warning: colors.working, alert: colors.blocked,
+    } },
     sessions: [{ id: '$2', title: name, pane: agents[0].pane, windows: [{
       id: '@3', panes: agents.map(({ pane }) => pane),
     }] }],
@@ -7793,7 +7796,7 @@ test('the conversation switcher aligns Executor roles and shares Sidebar badges 
     const peer = node('peer', 'Hosting machine', [hosted, reviewer, finished], { working: '#cc8833', blocked: '#aa3355' });
     let remote = { ...peer, terminatedAgents: [archived] };
     let ownerMachine = local;
-    const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
+    const page = await browser.newPage({ serviceWorkers: 'block', colorScheme: 'dark', isMobile: mobile, hasTouch: mobile,
       viewport: { width, height: mobile ? 680 : 900 } });
     page.setDefaultTimeout(6500);
     await page.addInitScript(({ thread }) => {
@@ -7852,6 +7855,14 @@ test('the conversation switcher aligns Executor roles and shares Sidebar badges 
       const { rightGap: sidebarGap, ...sidebarLayout } = await itemLayout(hostedRow);
       assert.ok(sidebarGap > 0);
       assert.equal(sidebarLayout.dotColor, 'rgb(204, 136, 51)');
+      const hostedDot = hostedRow.locator('.state-dot');
+      const dotColor = () => hostedDot.evaluate((dot) => getComputedStyle(dot).backgroundColor);
+      await page.emulateMedia({ colorScheme: 'light' });
+      await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+      assert.equal(await dotColor(), 'rgb(193, 132, 1)');
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+      assert.equal(await dotColor(), 'rgb(204, 136, 51)');
       await act(hostedRow.getByRole('button', { name: /Hosted Executor.*Working/ }));
       if (mobile) await act(switcher);
       else await switcher.press('Enter');
