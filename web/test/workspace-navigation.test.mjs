@@ -11269,7 +11269,7 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       page.setDefaultTimeout(7000);
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText('Shell owner', { exact: true }).click();
-      const commandTerminal = page.getByRole('button', { name: 'Side terminal' });
+      const commandTerminal = page.getByRole('button', { name: 'Side terminal', exact: true });
       if (mobile) await commandTerminal.tap();
       else { await commandTerminal.focus(); await page.keyboard.press('Enter'); }
       const panel = page.locator('#link-panel .side-terminal:visible');
@@ -11294,7 +11294,7 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       await page.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true }).click();
       await panel.waitFor();
       if (mobile) await page.locator('#back-link-panel:visible').click();
-      await page.getByRole('button', { name: 'Side terminal' }).click();
+      await page.getByRole('button', { name: 'Side terminal', exact: true }).click();
       await panel.waitFor();
       if (!mobile) assert.equal(await page.locator('#link-tabs [role="tab"]').count(), 2);
       assert.equal((await local.panes()).filter((pane) => pane.sidebarShellFor).length, 1);
@@ -11303,7 +11303,7 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       await page.locator('#groups').getByText('Other chat', { exact: true }).click();
       if (mobile) await page.locator('#back').click();
       await page.locator('#groups').getByText('Shell owner', { exact: true }).click();
-      await page.getByRole('button', { name: 'Side terminal' }).click();
+      await page.getByRole('button', { name: 'Side terminal', exact: true }).click();
       await panel.waitFor();
       assert.equal((await local.panes()).find((pane) => pane.sidebarShellFor).key, shell.key);
     } finally { await page.close(); }
