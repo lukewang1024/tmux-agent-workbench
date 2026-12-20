@@ -43,6 +43,19 @@ test('setup allocates a unique PWA identity while leaving the displayed name edi
   assert.equal(second.config.appId, '/personal-workbench-2');
 });
 
+test('Termux setup can reuse a named instance without changing its URL or identity', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'workbench-instance-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const options = { directory: join(root, 'config'), states: join(root, 'state'),
+    ask: false, detectSocket: false, reuseExisting: true };
+  const values = { purpose: 'personal', instance: 'phone', port: '7081' };
+  const first = await setupInstance(values, options);
+  const second = await setupInstance({ ...values, port: '7082' }, options);
+  assert.equal(second.reused, true);
+  assert.deepEqual(second.config, first.config);
+  assert.equal(second.path, first.path);
+});
+
 test('setup keeps the initial prompts focused on purpose and stable PWA identity', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'workbench-instance-'));
   t.after(() => rm(root, { recursive: true, force: true }));

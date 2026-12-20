@@ -78,7 +78,7 @@ async function tmuxSocket() {
   }
 }
 
-export async function setupInstance(values, { directory = configDirectory(), states = stateDirectory(), ask = true, detectSocket = true } = {}) {
+export async function setupInstance(values, { directory = configDirectory(), states = stateDirectory(), ask = true, detectSocket = true, reuseExisting = false, startPort = 7080 } = {}) {
   let rl;
   const needPrompt = ask && stdin.isTTY && (!values.purpose || !values.instance);
   if (needPrompt) rl = createInterface({ input: stdin, output: stderr });
@@ -109,6 +109,7 @@ export async function setupInstance(values, { directory = configDirectory(), sta
       try {
         await readFile(path);
         if (values.force && explicitName) break;
+        if (reuseExisting) return { ...(await loadInstance(path, directory)), reused: true };
         if (explicitName) throw new Error('Instance already exists: ' + path + ' (choose another --instance or use --force).');
         slug = baseSlug.slice(0, 44) + '-' + suffix;
       } catch (error) {
@@ -117,7 +118,7 @@ export async function setupInstance(values, { directory = configDirectory(), sta
       }
     }
 
-    const port = values.port ? Number(values.port) : await availablePort();
+    const port = values.port ? Number(values.port) : await availablePort(startPort);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Port must be between 1 and 65535.');
     const listen = values.listen || '127.0.0.1:' + port;
     const listenPort = Number(listen.split(':').at(-1));

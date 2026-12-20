@@ -29,7 +29,7 @@ layout:   reorganise batch-worker|snapshot|apply|restore
           auto-split status|finish
 titles:   title set [task-name] [--session <direction>] | title status
 clients:  attach, client serve|status|setup|open-url
-web:      web serve|invite|node
+web:      web setup|start|serve|invite|node
 ui:       menu, sidebar, popup, switch window|session|agent|pane, pick repo|project|session|agent
 tmux:     resurrect save|restore|status|clean|relaunch candidates|seed|add
 system:   conventions, status, doctor, config, hooks, rules, daemon
@@ -107,6 +107,25 @@ case $command_name in
   attach) need_core; exec "$core" client attach "$@" ;;
   client) need_core; exec "$core" client "$@" ;;
   web)
+    termux_web_setup=0
+    case ${PREFIX:-} in
+      /data/data/com.termux/*) termux_web_setup=1 ;;
+    esac
+    [ -z "${TERMUX_VERSION:-}" ] || termux_web_setup=1
+    if [ "$termux_web_setup" = 1 ] && [ "${1:-}" = setup ]; then
+      configure_only=0
+      for option do
+        case $option in
+          --help) termux_web_setup=0 ;;
+          --configure-only) configure_only=1 ;;
+        esac
+      done
+      if [ "$termux_web_setup" = 1 ]; then
+        need_core
+        . "$plugin_dir/lib/termux-web-setup.sh"
+        workbench_termux_web_dependencies "$plugin_dir" "$configure_only"
+      fi
+    fi
     node_command=${TMUX_AGENT_WORKBENCH_NODE:-}
     if [ -z "$node_command" ]; then
       if command -v node >/dev/null 2>&1; then
