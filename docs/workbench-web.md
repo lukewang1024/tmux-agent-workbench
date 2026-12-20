@@ -109,20 +109,19 @@ module requires Node.js 22 or newer and the dependencies in its lockfile.
 
 ### Named PWA instances
 
-Use setup to create a separate installable app for personal, work, or another
-purpose. The wizard asks for the purpose and a stable instance ID, then chooses
-a free localhost port and creates separate XDG config and state directories.
+Use setup to create a separate installable app. It asks for a stable instance
+ID (default `default`), then chooses a free localhost port and creates separate
+XDG config and state directories. Pass `--instance ID` to skip the prompt.
 The app name and its blue, green, amber, violet or custom icon color are changed
 later from **Settings → App name and icon**. The install ID remains stable, so
 the browser keeps this PWA separate from other Workbench instances.
 
     tmux-agent-workbench web setup
-    tmux-agent-workbench web start personal-workbench
+    tmux-agent-workbench web start default
 
-For scripts or services, provide the purpose and instance ID as options:
+For scripts or services, pass the instance ID as an option:
 
-    tmux-agent-workbench web setup --purpose work \
-      --instance work --socket /absolute/path/to/tmux.sock
+    tmux-agent-workbench web setup --instance work --socket /absolute/path/to/tmux.sock
     tmux-agent-workbench web start work
 
 Use `tmux-agent-workbench web list` to inspect configured instances and
@@ -143,7 +142,7 @@ ask you to review the identity change before applying it to the installed PWA.
 
 After installing the Workbench core and enabling its tmux plugin, run:
 
-    tmux-agent-workbench web setup --purpose personal --instance personal
+    tmux-agent-workbench web setup
 
 Setup installs missing Termux packages and the pinned npm dependencies, creates
 the instance, and starts it through Termux's service manager. It prints the

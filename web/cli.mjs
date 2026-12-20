@@ -13,9 +13,9 @@ process.env.TMUX_AGENT_WORKBENCH_WEB_DIR ??= dirname(fileURLToPath(import.meta.u
 
 const usage = 'Usage: tmux-agent-workbench web COMMAND\n\n'
   + '  setup                          Configure a named, isolated PWA instance\n'
-  + '       [--purpose personal|work|other] [--instance ID] [--port PORT] [--socket PATH]\n'
+  + '       [--instance ID] [--port PORT] [--socket PATH]\n'
   + '       On Termux, install dependencies and start a tmux-managed service unless --configure-only is set.\n'
-  + '       App name and icon color can be changed later in Settings.\n'
+  + '       The default instance ID is default. Change the name and icon later in Settings.\n'
   + '  start [INSTANCE]               Start an instance created by setup\n'
   + '  list                           List configured Web instances\n'
   + '  serve [--config PATH] [--origin URL] [--listen 127.0.0.1:PORT] [--name NAME] [--socket PATH]\n'
