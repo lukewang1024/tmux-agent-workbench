@@ -10750,7 +10750,8 @@ test('mobile terminal entries use the available character grid at a readable siz
           sizes = await screen.evaluate((element) => {
             const xterm = window.testTerminal;
             const grid = xterm.element.querySelector('.xterm-screen');
-            const row = [...grid.querySelectorAll('.xterm-rows > div')].find((line) => /界$/.test(line.textContent));
+            const renderedRows = grid.querySelectorAll('.xterm-rows > div');
+            const row = renderedRows[2];
             const rect = grid.getBoundingClientRect();
             const fitRight = element.getBoundingClientRect().right - parseFloat(getComputedStyle(element).paddingRight);
             const rowRange = document.createRange();
@@ -10759,13 +10760,17 @@ test('mobile terminal entries use the available character grid at a readable siz
               viewport: [visualViewport.width, visualViewport.height], inner: [innerWidth, innerHeight],
               fontFamily: xterm.options.fontFamily, scrollbar: xterm.element.querySelector('.scrollbar.vertical')?.offsetWidth,
               grid: [rect.width, rect.height], usableWidth: fitRight - rect.left, spare: fitRight - rect.right,
-              edge: row ? rowRange.getBoundingClientRect().right - fitRight : null,
+              edge: row?.lastChild ? rowRange.getBoundingClientRect().right - fitRight : null,
+              renderedBoundary: row?.textContent, renderedStatus: renderedRows[3]?.textContent,
               text: xterm.buffer.active.getLine(xterm.buffer.active.baseY + 3)?.translateToString(true),
               covered: getComputedStyle(xterm.element).visibility !== 'visible',
               fixed: element.hasAttribute('data-fixed-grid') };
           });
           assert.equal(await geometry(), `${sizes.cols}x${sizes.rows}`);
           assert.equal(sizes.text, `终端状态 ${sizes.cols}×${sizes.rows}`);
+          // xterm updates its buffer before its DOM renderer paints the resized rows.
+          assert.equal(sizes.renderedStatus, sizes.text);
+          assert.equal(sizes.renderedBoundary, '宽'.repeat(Math.floor(sizes.cols / 2) - 1) + (sizes.cols % 2 ? 'W' : '') + '界');
           assert.notEqual(sizes.edge, null);
           assert.ok(changed(sizes));
         }, { timeout: 7000, interval: 60 });
@@ -11241,20 +11246,20 @@ test('command terminal opens an independent real tmux shell on desktop and phone
   const socket = join(directory, 'tmux.sock');
   const run = promisify(execFile);
   const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
-  t.after(async () => { await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
   const owner = await tmux('-f', '/dev/null', 'new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'sandbox', '-x', '160', '-y', '40', '-c', directory, '/bin/sh');
   await tmux('set-option', '-g', 'default-shell', '/bin/sh');
   const session = await tmux('display-message', '-p', '-t', owner, '#{session_id}');
   const window = await tmux('display-message', '-p', '-t', owner, '#{window_id}');
   const sibling = await tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', session, '-c', directory, '/bin/sh');
   const siblingWindow = await tmux('display-message', '-p', '-t', sibling, '#{window_id}');
-  const local = new LocalNode({ socket });
   const agents = [[owner, window, 'Shell owner'], [sibling, siblingWindow, 'Other chat']].map(([pane, win, label], index) => ({ instance_id: 'fixture-' + index, label, kind: 'codex', display_state: 'idle', base_state: 'idle', hook_session_id: randomUUID(), target: { pane_id: pane, session_id: session, session_name: 'Sandbox', window_id: win } }));
   local.snapshot = async () => ({ agents, sessions: [{ session_id: session, session_name: 'Sandbox', last_active_pane_id: owner, rollup_state: 'idle', agent_count: 2 }] });
   local.supportsSubdirectionCreation = local.supportsAgentMove = local.supportsGroupClose = local.supportsConfirmationSkip = async () => false;
   local.confirmationCounts = async () => null;
   const request = local.request.bind(local);
-  local.request = (method, args) => ['catalog', 'sidebar-shell', 'open', 'read', 'input', 'close'].includes(method)
+  local.request = (method, args) => ['catalog', 'sidebar-shell', 'open', 'read', 'resize', 'input', 'close'].includes(method)
     ? request(method, args) : method === 'history' ? { messages: [] } : {};
   const { origin, browser } = await fixture(t, undefined, { local });
   let shell;
@@ -11302,6 +11307,11 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       await panel.waitFor();
       assert.equal((await local.panes()).find((pane) => pane.sidebarShellFor).key, shell.key);
     } finally { await page.close(); }
+    // Closing the page starts the asynchronous lease release and tmux detach.
+    await t.waitFor(async () => {
+      assert.equal(local.watches.size, 0);
+      assert.equal(await tmux('display-message', '-p', '-t', shell.session, '#{session_attached}'), '0');
+    }, { timeout: 5000, interval: 50 });
   }
 });
 
