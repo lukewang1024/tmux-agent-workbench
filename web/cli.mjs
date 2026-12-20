@@ -13,8 +13,9 @@ process.env.TMUX_AGENT_WORKBENCH_WEB_DIR ??= dirname(fileURLToPath(import.meta.u
 
 const usage = 'Usage: tmux-agent-workbench web COMMAND\n\n'
   + '  setup                          Configure a named, isolated PWA instance\n'
-  + '       [--purpose personal|work|other] [--instance ID] [--port PORT] [--socket PATH]\n'
-  + '       App name and icon color can be changed later in Settings.\n'
+  + '       [--instance ID] [--port PORT] [--socket PATH]\n'
+  + '       On Termux, install dependencies and start a tmux-managed service unless --configure-only is set.\n'
+  + '       The default instance ID is default. Change the name and icon later in Settings.\n'
   + '  start [INSTANCE]               Start an instance created by setup\n'
   + '  list                           List configured Web instances\n'
   + '  serve [--config PATH] [--origin URL] [--listen 127.0.0.1:PORT] [--name NAME] [--socket PATH]\n'
@@ -40,7 +41,7 @@ function configuration(args) {
       state: { type: 'string' }, gateway: { type: 'string' },
       config: { type: 'string' }, instance: { type: 'string' }, purpose: { type: 'string' },
       'app-name': { type: 'string' }, 'app-id': { type: 'string' }, profile: { type: 'string' },
-      color: { type: 'string' }, port: { type: 'string' }, force: { type: 'boolean' },
+      color: { type: 'string' }, port: { type: 'string' }, force: { type: 'boolean' }, 'configure-only': { type: 'boolean' },
       'fabric-node': { type: 'string', multiple: true },
       'observe-snapshot': { type: 'boolean' }, 'trusted-proxy': { type: 'boolean' },
       'shared-tasks': { type: 'boolean' },
@@ -95,9 +96,21 @@ async function main() {
   const { values, positionals } = configuration(args);
 
   if (verb === 'setup' && positionals.length === 0) {
-    const { config, path } = await setupInstance(values);
-    process.stdout.write('Created ' + config.appName + ' (' + config.instance + ', ' + config.profile + ', ' + config.color + ').\n'
-      + 'Config: ' + path + '\nState:  ' + config.state + '\nStart:  tmux-agent-workbench web start ' + config.instance + '\n');
+    const prefix = process.env.PREFIX;
+    const termuxService = Boolean(prefix && (process.env.TERMUX_VERSION || prefix.startsWith('/data/data/com.termux/'))
+      && !values['configure-only']);
+    const { config, path, reused } = await setupInstance(values, { reuseExisting: termuxService, startPort: termuxService ? 7081 : 7080 });
+    process.stdout.write((reused ? 'Using ' : 'Created ') + config.appName
+      + ' (' + config.instance + ', ' + config.profile + ', ' + config.color + ').\n'
+      + 'Config: ' + path + '\nState:  ' + config.state + '\n');
+    if (termuxService) {
+      const { enableTermuxWebService } = await import('./termux-service.mjs');
+      const service = await enableTermuxWebService(prefix, config, path, { restart: values.force });
+      process.stdout.write('Running at ' + config.origin + '/\n'
+        + 'Termux service: ' + service + ' (starts with tmux)\n');
+    } else {
+      process.stdout.write('Start:  tmux-agent-workbench web start ' + config.instance + '\n');
+    }
     return;
   }
   if (verb === 'list' && positionals.length === 0) {

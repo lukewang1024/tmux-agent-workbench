@@ -109,20 +109,19 @@ module requires Node.js 22 or newer and the dependencies in its lockfile.
 
 ### Named PWA instances
 
-Use setup to create a separate installable app for personal, work, or another
-purpose. The wizard asks for the purpose and a stable instance ID, then chooses
-a free localhost port and creates separate XDG config and state directories.
+Use setup to create a separate installable app. It asks for a stable instance
+ID (default `default`), then chooses a free localhost port and creates separate
+XDG config and state directories. Pass `--instance ID` to skip the prompt.
 The app name and its blue, green, amber, violet or custom icon color are changed
 later from **Settings → App name and icon**. The install ID remains stable, so
 the browser keeps this PWA separate from other Workbench instances.
 
     tmux-agent-workbench web setup
-    tmux-agent-workbench web start personal-workbench
+    tmux-agent-workbench web start default
 
-For scripts or services, provide the purpose and instance ID as options:
+For scripts or services, pass the instance ID as an option:
 
-    tmux-agent-workbench web setup --purpose work \
-      --instance work --socket /absolute/path/to/tmux.sock
+    tmux-agent-workbench web setup --instance work --socket /absolute/path/to/tmux.sock
     tmux-agent-workbench web start work
 
 Use `tmux-agent-workbench web list` to inspect configured instances and
@@ -139,11 +138,24 @@ origin. The selected color appears in the generated 192 px and 512 px icons.
 Changing an installed app's name or icon updates its manifest. The browser may
 ask you to review the identity change before applying it to the installed PWA.
 
-On Termux, install Node.js 22 or newer and run `npm ci --omit=dev --prefix web`
-from the checkout. Services sometimes start with a smaller `PATH` than an
-interactive shell; the launcher checks `$PREFIX/bin/node` automatically. To
-choose a particular Node executable explicitly, set
-`TMUX_AGENT_WORKBENCH_NODE=/absolute/path/to/node` in the service environment.
+### Termux setup and startup
+
+After installing the Workbench core and enabling its tmux plugin, run:
+
+    tmux-agent-workbench web setup
+
+Setup installs missing Termux packages and the pinned npm dependencies, creates
+the instance, and starts it through Termux's service manager. It prints the
+local URL to open in Chrome. Automatic port selection on Termux starts at
+7081, leaving 7080 available for an existing SSH tunnel. Re-running setup for
+an existing instance keeps its URL and PWA identity.
+
+Starting Termux alone leaves the gateway down. When the Workbench tmux plugin
+loads or a tmux session starts, the hook starts only the configured gateways
+bound to that server's socket. To save the instance without preparing the npm
+dependencies or registering a service, pass `--configure-only`. The manual
+`web start INSTANCE` command stays available for foreground troubleshooting
+when the supervised gateway is stopped.
 
 Run the service as the user who owns the tmux server. To choose a specific
 server, pass its absolute Unix socket to --socket. Inside tmux, get the current

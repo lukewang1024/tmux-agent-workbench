@@ -43,15 +43,28 @@ test('setup allocates a unique PWA identity while leaving the displayed name edi
   assert.equal(second.config.appId, '/personal-workbench-2');
 });
 
-test('setup keeps the initial prompts focused on purpose and stable PWA identity', async (t) => {
+test('Termux setup can reuse a named instance without changing its URL or identity', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'workbench-instance-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const { config } = await setupInstance({ purpose: 'personal' }, {
+  const options = { directory: join(root, 'config'), states: join(root, 'state'),
+    ask: false, detectSocket: false, reuseExisting: true };
+  const values = { purpose: 'personal', instance: 'phone', port: '7081' };
+  const first = await setupInstance(values, options);
+  const second = await setupInstance({ ...values, port: '7082' }, options);
+  assert.equal(second.reused, true);
+  assert.deepEqual(second.config, first.config);
+  assert.equal(second.path, first.path);
+});
+
+test('setup defaults to a neutral display name and stable default instance ID', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'workbench-instance-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { config } = await setupInstance({}, {
     directory: join(root, 'config'), states: join(root, 'state'), ask: false, detectSocket: false,
   });
-  assert.equal(config.instance, 'personal');
-  assert.equal(config.appId, '/personal');
-  assert.equal(config.appName, 'Personal Workbench');
+  assert.equal(config.instance, 'default');
+  assert.equal(config.appId, '/default');
+  assert.equal(config.appName, 'Agent Workbench');
   assert.equal(config.profile, 'blue');
 });
 

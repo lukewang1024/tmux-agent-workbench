@@ -60,14 +60,6 @@ async function promptValue(rl, label, fallback) {
   return answer || fallback;
 }
 
-async function promptChoice(rl, label, choices, fallback) {
-  for (;;) {
-    const answer = await promptValue(rl, label, fallback);
-    if (choices.includes(answer)) return answer;
-    stderr.write('Choose one of: ' + choices.join(', ') + '.\n');
-  }
-}
-
 async function tmuxSocket() {
   try {
     const { execFileSync } = await import('node:child_process');
@@ -78,16 +70,15 @@ async function tmuxSocket() {
   }
 }
 
-export async function setupInstance(values, { directory = configDirectory(), states = stateDirectory(), ask = true, detectSocket = true } = {}) {
+export async function setupInstance(values, { directory = configDirectory(), states = stateDirectory(), ask = true, detectSocket = true, reuseExisting = false, startPort = 7080 } = {}) {
   let rl;
-  const needPrompt = ask && stdin.isTTY && (!values.purpose || !values.instance);
+  const needPrompt = ask && stdin.isTTY && !values.instance && !values['app-name'];
   if (needPrompt) rl = createInterface({ input: stdin, output: stderr });
   try {
-    let purpose = values.purpose;
-    if (!purpose && rl) purpose = await promptChoice(rl, 'Purpose (personal/work/other)', [...purposes], 'personal');
-    if (!purpose) purpose = 'personal';
+    const purpose = values.purpose || 'other';
     if (!purposes.has(purpose)) throw new Error('Use --purpose personal, work, or other.');
-    const defaults = defaultsForPurpose(purpose);
+    const defaults = values.purpose ? defaultsForPurpose(purpose)
+      : { instance: 'default', name: 'Agent Workbench', profile: 'blue' };
     const instanceName = values.instance || (values['app-name'] ? values['app-name'] : rl
       ? await promptValue(rl, 'Instance ID (keeps this PWA separate)', defaults.instance)
       : defaults.instance);
@@ -109,6 +100,7 @@ export async function setupInstance(values, { directory = configDirectory(), sta
       try {
         await readFile(path);
         if (values.force && explicitName) break;
+        if (reuseExisting) return { ...(await loadInstance(path, directory)), reused: true };
         if (explicitName) throw new Error('Instance already exists: ' + path + ' (choose another --instance or use --force).');
         slug = baseSlug.slice(0, 44) + '-' + suffix;
       } catch (error) {
@@ -117,7 +109,7 @@ export async function setupInstance(values, { directory = configDirectory(), sta
       }
     }
 
-    const port = values.port ? Number(values.port) : await availablePort();
+    const port = values.port ? Number(values.port) : await availablePort(startPort);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Port must be between 1 and 65535.');
     const listen = values.listen || '127.0.0.1:' + port;
     const listenPort = Number(listen.split(':').at(-1));

@@ -365,6 +365,14 @@ else
   tmux display-message "tmux-agent-workbench: attention binary missing; run ./install"
 fi
 
+# A configured Termux Web gateway starts with its tmux server.
+case ${PREFIX:-} in
+  /data/data/com.termux/*)
+    sh "$CURRENT_DIR/lib/termux-web-hook.sh" register
+    tmux run-shell -b "sh '$CURRENT_DIR/lib/termux-web-hook.sh' start"
+    ;;
+esac
+
 # Layer 2 ships with this plugin and self-gates on @workbench-disable-git.
 # Source it here so one TPM plugin entry is a complete installation.
 if [ -f "$CURRENT_DIR/git/workbench-git.tmux" ]; then
