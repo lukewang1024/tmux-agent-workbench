@@ -1465,7 +1465,7 @@ button { touch-action: manipulation; }
 .link-document:has(> .mermaid-figure) { container-type: size; }
 .link-document > .mermaid-figure { margin-block: 0; }
 .link-document > .mermaid-figure .diagram-image { display: block; }
-.link-document > .mermaid-figure .diagram-viewport { display: block; overflow-x: auto; }
+.link-document > .mermaid-figure .diagram-viewport { display: block; inline-size: 100%; overflow-x: auto; }
 .link-document > .mermaid-figure .diagram-image img {
   /* Reserve the frame and source disclosure. Scroll instead of shrinking labels. */
   inline-size: clamp(var(--diagram-width), min(100%, (100cqh - 56px) * var(--diagram-ratio)), var(--diagram-width) * 1.5);
