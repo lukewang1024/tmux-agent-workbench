@@ -129,7 +129,8 @@ button:disabled { opacity: .51; cursor: default; }
 .pin-divider {
   position: sticky; inset-block-start: var(--pin-edge); z-index: 3;
   display: grid; place-items: center; block-size: 10px;
-  margin-inline: calc(-1 * var(--list-pad-start)) calc(-1 * var(--list-pad-end));
+  /* The active scrollbar changes containers. Keep the grip on the original track. */
+  margin-inline: calc(-1 * var(--scroll-content-pad-start)) calc(-1 * var(--scroll-content-pad-end));
   background: var(--quiet); cursor: row-resize; touch-action: none; user-select: none;
 }
 .pin-divider::before {

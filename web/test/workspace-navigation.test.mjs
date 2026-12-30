@@ -1966,7 +1966,7 @@ for (const touch of [false, true]) test('Pinned divider resizes, persists and re
   }));
   const { origin, browser } = await fixture(t, (method) => method === 'catalog' ? {
     agents, pinnedAgents: agents.slice(0, 15),
-  } : {});
+  } : {}, { showScrollbars: true });
   const page = await browser.newPage({ serviceWorkers: 'block', hasTouch: touch, isMobile: touch,
     viewport: { width: touch ? 390 : 1280, height: 800 } });
   page.setDefaultTimeout(4500);
@@ -1987,6 +1987,21 @@ for (const touch of [false, true]) test('Pinned divider resizes, persists and re
         await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: delta === null ? [] : [{ x, y: y + delta }] });
       }
     } else {
+      for (const direction of ['ltr', 'rtl']) {
+        await page.evaluate((dir) => { document.documentElement.dir = dir; }, direction);
+        const bounds = await divider.boundingBox();
+        const center = bounds.x + bounds.width / 2;
+        await page.mouse.move(center, y + 32);
+        await page.locator('#groups:not([data-pin-scroll])').waitFor();
+        const outer = await divider.boundingBox();
+        await page.mouse.move(center, y - 32);
+        await page.locator('#groups[data-pin-scroll]').waitFor();
+        assert.deepEqual(await divider.boundingBox(), outer, direction);
+        await page.mouse.move(center, y);
+        await page.locator('#groups:not([data-pin-scroll])').waitFor();
+        assert.deepEqual(await divider.boundingBox(), outer, direction);
+      }
+      await page.evaluate(() => { document.documentElement.dir = 'ltr'; });
       await page.mouse.move(x, y);
       await page.mouse.down();
       await page.mouse.move(x, y + 140, { steps: 4 });
