@@ -2035,6 +2035,9 @@ test('many Agent pins leave ordinary rows visible and the last pin reachable aft
         const panel = document.querySelector('#agent-pins');
         return panel.clientHeight > 0 && panel.tabIndex === 0 && panel.clientHeight <= panel.parentElement.clientHeight / 3 + 1;
       });
+      await page.locator('#agent-rows .record-row').first().waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      await settleLayoutFrames(page);
       await rail.press('End');
       // A responsive layout change can replace the rows between separate
       // Playwright calls. Check the entire visible layout in one frame.
@@ -5532,7 +5535,7 @@ test('terminal input across devices reports ownership and waits for an admitted 
     await control(phone, 'Enable input').waitFor();
     assert.equal(await control(phone, 'Enable input').evaluate((button) => button.style.getPropertyValue('--state-color')), '');
     const screen = phone.locator('.terminal-screen');
-    await settleTerminalLayout(screen.page());
+    await settleLayoutFrames(screen.page());
     assert.equal(await screen.evaluate((element) => {
       const terminal = element.querySelector('.xterm');
       return parseFloat(terminal.style.fontSize) >= 13 && element.scrollWidth > element.clientWidth;
@@ -6170,7 +6173,7 @@ function lastVisibleTerminalRow(screen) {
   return buffer.getLine(buffer.viewportY + Math.max(0, visibleRows - 1))?.translateToString(true);
 }
 
-function settleTerminalLayout(page) {
+function settleLayoutFrames(page) {
   return page.evaluate(() => new Promise((resolve) =>
     requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
 }
@@ -6237,13 +6240,13 @@ test('the main Terminal keeps a wrapped history line through resize snapshots', 
     }, 'Repaint ' + count);
     await waitForRepaint(1);
     await page.waitForFunction(() => !document.querySelector('#term-screen').hasAttribute('data-resize-pending'));
-    await settleTerminalLayout(page);
+    await settleLayoutFrames(page);
     terminalSocket.send(JSON.stringify({ data: base64('\x1b[2J\x1b[H' + output.join('\r\n') + '\r\nHistory ready') }));
     await page.waitForFunction(() => {
       const buffer = window.testTerminal.buffer.active;
       return buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true) === 'History ready';
     });
-    await settleTerminalLayout(page);
+    await settleLayoutFrames(page);
     await screen.hover();
     await page.mouse.wheel(0, -120);
     const anchor = await t.waitFor(async () => {
@@ -6251,7 +6254,7 @@ test('the main Terminal keeps a wrapped history line through resize snapshots', 
         const terminal = window.testTerminal;
         terminal.scrollToLine(Math.floor(terminal.buffer.active.baseY / 2));
       });
-      await settleTerminalLayout(page);
+      await settleLayoutFrames(page);
       assert.ok(await page.evaluate(() => {
         const buffer = window.testTerminal.buffer.active;
         return buffer.viewportY < buffer.baseY - 40;
@@ -6322,7 +6325,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       const actions = previewActions(page);
       await page.waitForFunction(() => window.testTerminal?.buffer.active.baseY > 170);
       await screen.evaluate(() => window.testTerminal.scrollToLine(60));
-      await settleTerminalLayout(page);
+      await settleLayoutFrames(page);
       const anchor = await screen.evaluate(lastVisibleTerminalRow);
       assert.match(anchor, /^Terminal history \d{3}$/);
       for (const change of [
@@ -6338,7 +6341,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
         },
       ]) {
         await change();
-        await settleTerminalLayout(page);
+        await settleLayoutFrames(page);
         await t.waitFor(async () => assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor), { timeout: 3000, interval: 25 });
       }
       if (mobile) {
@@ -6349,11 +6352,11 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
           visualViewport.dispatchEvent(new Event('resize'));
         }, height);
         await keyboard(520);
-        await settleTerminalLayout(page);
+        await settleLayoutFrames(page);
         assert.ok(await screen.evaluate((element) => element.clientHeight) < initialHeight);
         await t.waitFor(async () => assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor), { timeout: 3000, interval: 25 });
         await keyboard(0);
-        await settleTerminalLayout(page);
+        await settleLayoutFrames(page);
         await t.waitFor(async () => assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor), { timeout: 3000, interval: 25 });
       }
       await screen.evaluate((element) => { element.scrollTop = element.scrollHeight; window.testTerminal.scrollToBottom(); });
@@ -6367,9 +6370,9 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
         await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y - 10 }] });
         await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
       }
-      await settleTerminalLayout(page);
+      await settleLayoutFrames(page);
       await page.setViewportSize({ width, height: 620 });
-      await settleTerminalLayout(page);
+      await settleLayoutFrames(page);
       assert.equal(await screen.evaluate(lastVisibleTerminalRow), line(240));
       terminalSocket.send(JSON.stringify({ data: base64('\r\n' + line(241)) }));
       await screen.getByText(line(241), { exact: true }).waitFor();
@@ -6434,7 +6437,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       const alternateRow = await screen.evaluate(lastVisibleTerminalRow);
       assert.equal(alternateRow, 'Alternate row 58');
       await page.setViewportSize({ width, height: 545 });
-      await settleTerminalLayout(page);
+      await settleLayoutFrames(page);
       assert.equal(await screen.evaluate(lastVisibleTerminalRow), alternateRow);
       assert.deepEqual(sent, ['take', 'release']);
     } finally { await page.close(); }
@@ -6617,7 +6620,7 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   await page.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
   const zoom = await page.context().newCDPSession(page);
   await zoom.send('Emulation.setDeviceMetricsOverride', { width: 1248, height: 720, deviceScaleFactor: 1.25, mobile: false });
-  await settleTerminalLayout(page);
+  await settleLayoutFrames(page);
   await page.keyboard.down('Control');
   await page.mouse.click(...await point(7, 0));
   await page.keyboard.up('Control');
@@ -6795,7 +6798,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await page.waitForFunction((cols) => window.testTerminal.cols > cols, narrow[0]);
   await waitForFit();
   const wide = await geometry();
-  await settleTerminalLayout(page);
+  await settleLayoutFrames(page);
   assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
   assert.deepEqual(await webGeometry(), wide);
   assert.ok(wide[0] > narrow[0]);
@@ -6803,7 +6806,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await page.waitForFunction((cols) => window.testTerminal.cols < cols, wide[0]);
   await waitForFit();
   const phone = await geometry();
-  await settleTerminalLayout(page);
+  await settleLayoutFrames(page);
   assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
   assert.deepEqual(await webGeometry(), phone);
   assert.ok(phone[0] < wide[0] && phone[1] < wide[1]);
@@ -10349,7 +10352,11 @@ test('machine headings keep Agent and Session counts with node status in the toa
       await page.getByRole('group', { name: 'Agent states' }).getByRole('button', { name: /^Done,/ }).click();
       await expectCount(1);
       const row = group.locator('.record-row .record-open');
+      await page.keyboard.press('Escape');
+      await row.waitFor();
+      await settleLayoutFrames(page);
       const before = await row.boundingBox();
+      assert.ok(before);
       catalogStale = true;
       await page.reload();
       const notice = page.locator('#toast[data-node-status]');
@@ -10359,6 +10366,8 @@ test('machine headings keep Agent and Session counts with node status in the toa
       const listRight = await group.evaluate((element) => element.closest('#list').getBoundingClientRect().right);
       const desktop = await notice.boundingBox();
       assert.ok(desktop.x >= listRight);
+      await row.waitFor();
+      await settleLayoutFrames(page);
       assert.deepEqual(await row.boundingBox(), before);
       await row.click({ button: 'right', trial: true });
       await page.setViewportSize({ width: 390, height: 844 });
@@ -10998,7 +11007,7 @@ test('mobile main Terminal reflows a detached tmux window and keeps a shared win
   // Xterm may synchronize the viewport on a later animation frame. Start
   // the fine-grained gesture only after it has reached the actual live edge.
   await page.waitForFunction(() => window.testTerminal.buffer.active.viewportY === window.testTerminal.buffer.active.baseY);
-  await settleTerminalLayout(page);
+  await settleLayoutFrames(page);
   const pixelStart = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
   assert.ok(pixelStart > 10);
   const p = { ...point, id: 2 };
@@ -11010,13 +11019,13 @@ test('mobile main Terminal reflows a detached tmux window and keeps a shared win
   await page.waitForFunction((line) => window.testTerminal.buffer.active.viewportY < line, pixelStart);
   const rowsMoved = pixelStart - await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
   assert.ok(rowsMoved <= 10, '80 pixels of touch movement should not jump ' + rowsMoved + ' lines');
-  await settleTerminalLayout(page);
+  await settleLayoutFrames(page);
   await page.evaluate(() => window.testTerminal.scrollToLine(15));
   const anchor = await screen.evaluate(lastVisibleTerminalRow);
   assert.match(anchor, /^history-\d{3}$/);
   await page.setViewportSize({ width: 700, height: 390 });
   await page.waitForFunction((cols) => window.testTerminal.cols > cols, narrow);
-  await settleTerminalLayout(page);
+  await settleLayoutFrames(page);
   await t.waitFor(async () => assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor), { timeout: 3000, interval: 25 });
   const wide = Number(await tmux('display-message', '-p', '-t', id, '#{pane_width}'));
   assert.ok(wide > narrow);
@@ -11084,7 +11093,7 @@ test('mobile Agent terminal preview reflows safely and keeps shared output reada
   await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 70);
   await screen.getByText('preview-150', { exact: true }).waitFor();
   await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
-  await settleTerminalLayout(page);
+  await settleLayoutFrames(page);
   await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'),
     await page.evaluate(() => `${window.testTerminal.cols}x${window.testTerminal.rows}`)), { timeout: 5000 });
   await page.waitForFunction(() => window.testTerminal.buffer.active.viewportY === window.testTerminal.buffer.active.baseY);
@@ -11166,7 +11175,7 @@ test('mobile older connector does not resize an unverified shared window', {
   await page.waitForFunction(() => document.querySelector('#term-screen').scrollTop > 0);
   const anchor = await screen.evaluate(lastVisibleTerminalRow);
   await page.setViewportSize({ width: 390, height: 700 });
-  await settleTerminalLayout(page);
+  await settleLayoutFrames(page);
   await t.waitFor(async () => assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor), { timeout: 3000, interval: 25 });
   await page.close();
 });
@@ -11264,7 +11273,7 @@ test('mobile fitted Terminal swipes reach interactive applications and respect i
   const unavailable = sessionActions(page).getByRole('button', { name: 'Pan to view the screen. Enable input to scroll within the application.', exact: true });
   for (let attempt = 0; attempt < 8 && !await unavailable.isVisible(); attempt++) {
     await swipe(3 + attempt);
-    await settleTerminalLayout(page);
+    await settleLayoutFrames(page);
   }
   await unavailable.waitFor();
   assert.deepEqual(inputs, []);
@@ -11309,7 +11318,7 @@ test('mobile touch scroll reaches an interactive program through real tmux', {
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   const touch = await page.context().newCDPSession(page);
   async function swipe(id) {
-    await settleTerminalLayout(page);
+    await settleLayoutFrames(page);
     const box = await page.locator('#term-screen').boundingBox();
     const point = { x: box.x + box.width / 2, y: box.y + box.height / 2, id };
     await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
@@ -11403,13 +11412,13 @@ test('exclusive mobile tmux view fits while read-only and restores on close', { 
   const point = { x: box.x + box.width / 2, y: box.y + box.height / 2, id: 1 };
   async function measureSwipe(touchId, label) {
     await waitForFittedTerminal(t, screen, tmux, id);
-    await settleTerminalLayout(page);
+    await settleLayoutFrames(page);
     await page.waitForFunction(() => {
       const { buffer } = window.testTerminal;
       if (buffer.active.viewportY === buffer.active.baseY) return true;
       window.testTerminal.scrollToBottom();
     });
-    await settleTerminalLayout(page);
+    await settleLayoutFrames(page);
     await new Promise((resolve) => setTimeout(resolve, 250));
     const startLine = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
     await page.evaluate(() => {
@@ -12083,7 +12092,7 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
       await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
       await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 60);
       await page.locator('#term-screen .terminal-initial').waitFor({ state: 'detached' });
-      await settleTerminalLayout(page);
+      await settleLayoutFrames(page);
       await page.waitForTimeout(500);
       const visibleGrid = () => page.locator('#term-screen .xterm-screen').evaluate((element) => {
         const grid = element.getBoundingClientRect();
