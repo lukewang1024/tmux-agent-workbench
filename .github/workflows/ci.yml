@@ -24,6 +24,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Web runtime for Agent folder integration tests
+        run: npm ci --omit=dev
+        working-directory: web
       - name: Install P0 test dependencies
         run: |
           sh .github/scripts/install-ci-linux-test-deps.sh libevent-dev libncurses-dev bison pkg-config

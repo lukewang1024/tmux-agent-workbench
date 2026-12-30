@@ -17,6 +17,10 @@ a regression can affect another task or leave a background process behind.
 P1 and P2 cover broader UI behavior, platform differences, packaging, and less
 common integration paths without extending the required PR gate.
 
+Native P0 exercises Agent folder moves through the Web runtime. With Node 24
+and tmux installed, run `(cd web && npm ci --omit=dev)` before `sh tests/p0.sh`.
+A full Web dependency installation also works.
+
 To run the Web job locally with Node 24 and tmux installed:
 
 ```sh
