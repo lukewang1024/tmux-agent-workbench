@@ -1,12 +1,42 @@
-const chatMinimum = 430;
-const separatorSize = 1;
-const limits = {
-  list: { min: 304, max: 480, fraction: 0.25 },
-  preview: { min: 320, max: Infinity, fraction: 0.36 },
+// Browser capabilities and available space are independent. Keep the viewport
+// query used for navigation in sync with the measured panel budget below.
+export const media = {
+  touch: '(pointer: coarse)',
+  anyTouch: '(any-pointer: coarse)',
+  mouse: '(hover: hover) and (pointer: fine)',
+  anyMouse: '(any-hover: hover) and (any-pointer: fine)',
+  bottomSheet: '(width < 650px), (pointer: coarse) and (height < 500px)',
+  split: '(horizontal-viewport-segments: 2)',
 };
-const twoColumnsAt = Math.max(768, chatMinimum + Math.max(limits.list.min, limits.preview.min) + separatorSize);
-const threeColumnsAt = chatMinimum + limits.list.min + limits.preview.min + 2 * separatorSize;
-export const singleColumnQuery = '(width < ' + twoColumnsAt + 'px)';
+const separatorSize = 1;
+function profile(twoColumnsAt, chatMinimum, previewMinimum) {
+  const limits = {
+    list: { min: 304, max: 480, fraction: 0.25 },
+    preview: { min: previewMinimum, max: Infinity, fraction: 0.36 },
+  };
+  const threeColumnsAt = chatMinimum + limits.list.min + limits.preview.min + 2 * separatorSize;
+  return { twoColumnsAt, threeColumnsAt, chatMinimum, limits };
+}
+const standard = profile(768, 430, 320);
+const compact = profile(680, 360, 280);
+export const singleColumnQuery = '(width < ' + compact.twoColumnsAt + 'px), (width < '
+  + standard.twoColumnsAt + 'px) and (not ' + media.touch + '), (width < ' + standard.twoColumnsAt + 'px) and (height < 500px)';
+
+export function sheetPresentation(anchor) {
+  if (matchMedia(media.bottomSheet).matches) return 'bottom';
+  return anchor && matchMedia(media.mouse).matches ? 'anchored' : 'centered';
+}
+
+export function fitVisualViewport(app, viewport) {
+  // A keyboard can shrink only the visual viewport, even in multi-column mode.
+  // Don't double-apply a layout resize or interpret pinch zoom as a keyboard.
+  const reduced = !!viewport && viewport.height > 0 && viewport.scale < 1.05
+    && window.innerHeight - viewport.height > 1;
+  app.toggleAttribute('data-ime', reduced);
+  if (reduced) app.style.setProperty('--ime-height', viewport.height + 'px');
+  else app.style.removeProperty('--ime-height');
+  return reduced;
+}
 
 const storageKey = 'workbench.panel-widths';
 const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
@@ -16,6 +46,20 @@ export function mountWorkspaceLayout(workspace) {
   const separators = [...workspace.querySelectorAll('[data-resize-panel]')];
   let preference = {};
   try { preference = JSON.parse(localStorage.getItem(storageKey)) || {}; } catch {}
+  const single = matchMedia(singleColumnQuery);
+  const touch = matchMedia(media.touch);
+  const split = matchMedia(media.split);
+  const toggle = workspace.querySelector('#toggle-preview-list');
+  function showList(open) {
+    workspace.toggleAttribute('data-show-list', open);
+    toggle.setAttribute('aria-pressed', String(open));
+  }
+  toggle.addEventListener('click', () => showList(!workspace.hasAttribute('data-show-list')));
+  workspace.querySelector('#list').addEventListener('click', (event) => {
+    if (event.target.closest('.record-open')) showList(false);
+  });
+  let current;
+  let limits;
   let width = 0;
   let sizes = {};
   let budget = 0;
@@ -34,22 +78,36 @@ export function mountWorkspaceLayout(workspace) {
   }
 
   function refresh() {
+    document.documentElement.toggleAttribute('data-single-column', single.matches);
     const measuredWidth = workspace.getBoundingClientRect().width;
     if (!measuredWidth) { endDrag(); return; }
+    const next = touch.matches && measuredWidth < standard.threeColumnsAt ? compact : standard;
+    const { twoColumnsAt, threeColumnsAt, chatMinimum } = next;
+    const segmented = !single.matches && split.matches && measuredWidth >= twoColumnsAt;
     let layout = 'single';
     let sides = [];
     const favorites = workspace.dataset.module === 'favorites';
-    if (measuredWidth >= twoColumnsAt && favorites) {
+    if (!single.matches && measuredWidth >= twoColumnsAt && favorites) {
       sides = ['list'];
       layout = 'list-preview';
-    } else if (measuredWidth >= twoColumnsAt) {
-      sides = preview.hidden || workspace.dataset.module === 'kanban' ? ['list'] : measuredWidth < threeColumnsAt ? ['preview'] : ['list', 'preview'];
+    } else if (!single.matches && measuredWidth >= twoColumnsAt) {
+      sides = preview.hidden || workspace.dataset.module === 'kanban' ? ['list'] : segmented || measuredWidth < threeColumnsAt ? ['preview'] : ['list', 'preview'];
       layout = sides.length === 2 ? 'three' : sides[0];
     }
-    if (measuredWidth === width && layout === workspace.dataset.layout) return;
+    if (measuredWidth === width && layout === workspace.dataset.layout && current === next
+        && segmented === workspace.hasAttribute('data-segmented')) return;
     endDrag();
+    current = next;
+    limits = current.limits;
+    if (layout !== 'preview') showList(false);
+    workspace.toggleAttribute('data-segmented', segmented);
     width = measuredWidth;
     workspace.dataset.layout = layout;
+    if (segmented) {
+      // The physical hinge fixes both widths. Never store them as user choices.
+      sizes = {};
+      return;
+    }
     budget = width - chatMinimum - sides.length * separatorSize;
     const minimum = sides.reduce((sum, name) => sum + limits[name].min, 0);
     const preferred = sides.map((name) => {
@@ -123,6 +181,8 @@ export function mountWorkspaceLayout(workspace) {
       remember();
     });
   }
+  for (const query of [single, touch, split]) query.addEventListener('change', refresh);
+  refresh();
   new ResizeObserver(refresh).observe(workspace);
   return { refresh };
 }

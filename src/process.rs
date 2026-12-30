@@ -86,6 +86,15 @@ pub(crate) fn is_live_agent(agent: &AgentProcess) -> bool {
     matches_live_process(agent, |_| true)
 }
 
+/// ACP pane titles belong to the wrapper, not a native AGY that later reused
+/// its pane. Check the current process before trusting those titles.
+pub(crate) fn is_antigravity_workbench_wrapper(agent: &AgentProcess) -> bool {
+    agent.kind == AgentKind::Antigravity
+        && matches_live_process(agent, |process| {
+            crate::dsh::is_antigravity_workbench_process(process.cmd())
+        })
+}
+
 /// Whole-pane closes also support foreground CLIs whose state is verified from the pane.
 pub(crate) fn can_close_foreground(agent: &AgentProcess) -> bool {
     foreground_ids_for_pids(&[agent.fingerprint.pid]).contains(&agent.fingerprint.pid)
@@ -121,9 +130,88 @@ fn sandbox_tool_helper(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
             .is_some_and(|arg| arg == "--sandbox-policy-cwd" || arg == "--daemon-control-directory")
 }
 
+fn antigravity_acp_command(args: &[std::ffi::OsString]) -> bool {
+    match args.get(1..) {
+        Some([command, ..]) if command == "acp" => true,
+        Some([option, command, ..]) => {
+            option == "--dangerously-skip-permissions" && command == "acp"
+        }
+        _ => false,
+    }
+}
+
+fn antigravity_native_workbench_command(args: &[std::ffi::OsString]) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let [_, option, data, tail @ ..] = args else {
+        return false;
+    };
+    if option != "--settings"
+        || tail.iter().any(|argument| {
+            let value = argument.to_string_lossy();
+            matches!(
+                value.as_ref(),
+                "acp" | "server" | "models" | "login" | "-p" | "--prompt"
+            ) || value.starts_with("--prompt=")
+        })
+    {
+        return false;
+    }
+    let Ok(paths) = crate::paths::Paths::discover_read_only() else {
+        return false;
+    };
+    let recorder = paths.state_dir.join("agy-live/status.mjs");
+    let Some(recorder) = recorder.to_str() else {
+        return false;
+    };
+    let Some(data) = data
+        .to_str()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+    else {
+        return false;
+    };
+    let statusline = &data["statusLine"];
+    let Some(command) = statusline["command"]
+        .as_str()
+        .and_then(|value| value.strip_prefix("exec "))
+    else {
+        return false;
+    };
+    let binding = format!(
+        " {} antigravity managed",
+        crate::status_menu::shell_quote(recorder)
+    );
+    let Some((node, remaining)) = command.split_once(&binding) else {
+        return false;
+    };
+    statusline["type"] == "command"
+        && statusline["enabled"] == true
+        && node.starts_with('\'')
+        && node.ends_with('\'')
+        && (remaining.is_empty()
+            || remaining.strip_prefix(' ').is_some_and(|ids| {
+                let ids: Vec<_> = ids.split(' ').collect();
+                (ids.len() == 2
+                    || (ids.len() == 3
+                        && matches!(
+                            ids[2],
+                            "'default'" | "'accept-edits'" | "'auto'" | "'plan'" | "'yolo'"
+                        )))
+                    && ids[..2].iter().all(|id| {
+                        id.strip_prefix('\'')
+                            .and_then(|id| id.strip_suffix('\''))
+                            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                    })
+            }))
+}
+
 fn workflow_command(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
     match kind {
-        AgentKind::Antigravity => crate::dsh::is_antigravity_workbench_process(args),
+        AgentKind::Antigravity => {
+            crate::dsh::is_antigravity_workbench_process(args)
+                || antigravity_native_workbench_command(args)
+        }
         AgentKind::Dsh => crate::dsh::is_workbench_process(args),
         AgentKind::Pi => !args.iter().skip(1).any(|arg| {
             let arg = arg.to_string_lossy();
@@ -587,6 +675,29 @@ pub struct ProcessTree {
     system: System,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ExecutorChildKind {
+    BotmuxMcp,
+    PlaywrightMcp,
+    CodexCodeMode,
+    Work,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExecutorChild {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub parent: u32,
+    pub group: i32,
+    pub executable: PathBuf,
+    pub name: String,
+    pub kind: ExecutorChildKind,
+}
+
 impl ProcessTree {
     // Check the full pane subtree before closing it. The normal inventory
     // publishes only one agent per pane. CLI wrappers and their children
@@ -632,27 +743,129 @@ impl ProcessTree {
         })
     }
 
-    pub(crate) fn pane_has_no_other_jobs(&self, root: u32, agent: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    fn other_pane_jobs(&self, root: u32, agent: u32) -> Option<Vec<&Process>> {
         let root = Pid::from_u32(root);
         let mut parents = HashSet::new();
         let mut pid = Pid::from_u32(agent);
         loop {
             if !parents.insert(pid) {
-                return false;
+                return None;
             }
             if pid == root {
                 break;
             }
-            let Some(parent) = self.system.process(pid).and_then(Process::parent) else {
-                return false;
-            };
-            pid = parent;
+            pid = self.system.process(pid).and_then(Process::parent)?;
         }
         let roots = HashSet::from([root]);
-        self.system
-            .processes()
-            .keys()
-            .all(|&pid| parents.contains(&pid) || nearest_root(&self.system, pid, &roots).is_none())
+        Some(
+            self.system
+                .processes()
+                .values()
+                .filter(|process| {
+                    let pid = process.pid();
+                    !parents.contains(&pid) && nearest_root(&self.system, pid, &roots).is_some()
+                })
+                .collect(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn executor_children(
+        &self,
+        root: u32,
+        agent: u32,
+        aliases: &HashMap<String, AgentKind>,
+    ) -> Option<Vec<ExecutorChild>> {
+        use std::os::unix::fs::MetadataExt;
+        let executor = Pid::from_u32(agent);
+        let executor_exe = self.system.process(executor)?.exe()?;
+        let group = unsafe { libc::getpgid(agent as libc::pid_t) };
+        let session = unsafe { libc::getsid(agent as libc::pid_t) };
+        if group <= 0 || session <= 0 {
+            return None;
+        }
+        let jobs = self.other_pane_jobs(root, agent)?;
+        let executor_roots = HashSet::from([executor]);
+        if self.system.processes().values().any(|process| {
+            process.status() != sysinfo::ProcessStatus::Zombie
+                && (unsafe { libc::getpgid(process.pid().as_u32() as libc::pid_t) == group })
+                && nearest_root(&self.system, process.pid(), &executor_roots).is_none()
+        }) {
+            return None;
+        }
+        let mut children = Vec::new();
+        for job in jobs {
+            // An exited child can remain visible until its parent reaps it.
+            if job.status() == sysinfo::ProcessStatus::Zombie {
+                continue;
+            }
+            let pid = job.pid().as_u32();
+            let parent = job.parent()?;
+            let child_group = unsafe { libc::getpgid(pid as libc::pid_t) };
+            if child_group <= 0
+                || unsafe { libc::getsid(pid as libc::pid_t) } != session
+                || std::fs::metadata(format!("/proc/{pid}")).ok()?.uid()
+                    != unsafe { libc::geteuid() }
+                || nearest_root(&self.system, job.pid(), &executor_roots).is_none()
+            {
+                return None;
+            }
+            let executable = job.exe()?;
+            // Codex starts its own services in separate process groups that
+            // still belong to this terminal session and parent.
+            let kind = (parent == executor)
+                .then(|| executor_companion_kind(executor_exe, executable, job.cmd()))
+                .flatten();
+            // A nested interactive agent can have a separate conversation
+            // and history even if it shares the original terminal.
+            if kind.is_none()
+                && identify(job, aliases).is_some_and(|kind| interactive_command(kind, job.cmd()))
+            {
+                return None;
+            }
+            children.push(ExecutorChild {
+                pid,
+                start_ticks: read_proc_start_ticks(job.pid())?,
+                parent: parent.as_u32(),
+                group: child_group,
+                executable: executable.to_path_buf(),
+                name: job
+                    .name()
+                    .to_string_lossy()
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(40)
+                    .collect(),
+                kind: kind.unwrap_or(ExecutorChildKind::Work),
+            });
+        }
+        children.sort_unstable_by_key(|entry| entry.pid);
+        Some(children)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn executor_companion_kind(
+    executor: &Path,
+    executable: &Path,
+    args: &[std::ffi::OsString],
+) -> Option<ExecutorChildKind> {
+    use ExecutorChildKind::*;
+    match executable.file_name()?.to_str()? {
+        "botmux" if args.len() == 3 && args[1] == "mcp" && args[2] == "serve" => Some(BotmuxMcp),
+        "node" => {
+            let script = Path::new(args.get(1)?);
+            if !script.is_absolute() {
+                return None;
+            }
+            std::fs::canonicalize(script)
+                .ok()?
+                .ends_with("node_modules/@playwright/mcp/cli.js")
+                .then_some(PlaywrightMcp)
+        }
+        "codex-code-mode-host" if executable.parent() == executor.parent() => Some(CodexCodeMode),
+        _ => None,
     }
 }
 
@@ -754,8 +967,13 @@ pub fn current_agent_ancestor(kind: AgentKind) -> Option<u32> {
     None
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DirectionCaller {
-    Agent { kind: AgentKind, pid: u32 },
+    Agent {
+        kind: AgentKind,
+        fingerprint: ProcessFingerprint,
+        kernel_start: Option<u64>,
+    },
     CodexTool(String),
 }
 
@@ -819,9 +1037,7 @@ pub(crate) fn direction_caller_from(start: u32) -> Result<Option<DirectionCaller
             // AGY tools are children of the provider ACP process. Only its
             // Workbench terminal wrapper owns a session. A standalone ACP
             // process must never inherit a different caller's authority.
-            if kind == AgentKind::Antigravity
-                && process.cmd().get(1).is_some_and(|arg| arg == "acp")
-            {
+            if kind == AgentKind::Antigravity && antigravity_acp_command(process.cmd()) {
                 let Some(parent) = process.parent().filter(|parent| *parent != pid) else {
                     break;
                 };
@@ -835,7 +1051,8 @@ pub(crate) fn direction_caller_from(start: u32) -> Result<Option<DirectionCaller
             }
             return Ok(Some(DirectionCaller::Agent {
                 kind,
-                pid: pid.as_u32(),
+                fingerprint: fingerprint(process).ok_or("could not verify the calling agent")?,
+                kernel_start: read_proc_start_ticks(pid),
             }));
         }
         let Some(parent) = process.parent().filter(|parent| *parent != pid) else {
@@ -904,11 +1121,6 @@ fn find_agents(
     }
     best.into_iter()
         .filter_map(|(root, (_, process, kind))| {
-            let proc_start_ticks = if uses_wsl1_proc_clock() {
-                Some(read_proc_start_ticks(process.pid())?)
-            } else {
-                None
-            };
             Some((
                 root.as_u32(),
                 AgentProcess {
@@ -916,20 +1128,29 @@ fn find_agents(
                     resume_session_id: (kind == AgentKind::Codex)
                         .then(|| explicit_codex_resume(process.cmd()))
                         .flatten(),
-                    fingerprint: ProcessFingerprint {
-                        pid: process.pid().as_u32(),
-                        started_at_ticks: process_started_at(process),
-                        proc_start_ticks,
-                        executable: process
-                            .exe()
-                            .unwrap_or_else(|| Path::new(process.name()))
-                            .display()
-                            .to_string(),
-                    },
+                    fingerprint: fingerprint(process)?,
                 },
             ))
         })
         .collect()
+}
+
+fn fingerprint(process: &Process) -> Option<ProcessFingerprint> {
+    let proc_start_ticks = if uses_wsl1_proc_clock() {
+        Some(read_proc_start_ticks(process.pid())?)
+    } else {
+        None
+    };
+    Some(ProcessFingerprint {
+        pid: process.pid().as_u32(),
+        started_at_ticks: process_started_at(process),
+        proc_start_ticks,
+        executable: process
+            .exe()
+            .unwrap_or_else(|| Path::new(process.name()))
+            .display()
+            .to_string(),
+    })
 }
 
 fn explicit_codex_resume(args: &[std::ffi::OsString]) -> Option<String> {
@@ -983,17 +1204,10 @@ fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<A
     let exe_name = executable.and_then(Path::file_name).unwrap_or(name);
     let args = process.cmd();
     identify_token(exe_name, aliases).or_else(|| {
-        // The installer preserves the inode of a running AGY when replacing the launcher.
-        if name == "agy"
-            && args.first().and_then(|arg| Path::new(arg).file_name()) == Some(OsStr::new("agy"))
-            && exe_name.to_str().is_some_and(|file| {
-                file.strip_prefix("agy.")
-                    .and_then(|file| file.strip_suffix(".old"))
-                    .is_some_and(|stamp| {
-                        !stamp.is_empty() && stamp.bytes().all(|byte| byte.is_ascii_digit())
-                    })
-            })
-        {
+        // Updating an AGY binary can rename the inode still used by a live
+        // process. Require the original process name and argv[0] as well as
+        // the installer's exact timestamped backup filename.
+        if is_preserved_agy(name, args, exe_name) {
             return aliases.get("agy").copied();
         }
         // Termux and Android expose multicall utilities such as coreutils or
@@ -1048,7 +1262,24 @@ fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<A
     })
 }
 
-fn is_versioned_claude(executable: &Path) -> bool {
+fn is_preserved_agy(name: &OsStr, args: &[std::ffi::OsString], exe_name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if !matches!(name, "agy" | "agy.real")
+        || args.first().and_then(|arg| Path::new(arg).file_name()) != Some(OsStr::new(name))
+    {
+        return false;
+    }
+    exe_name
+        .to_str()
+        .and_then(|file| file.strip_prefix(name))
+        .and_then(|file| file.strip_prefix('.'))
+        .and_then(|file| file.strip_suffix(".old"))
+        .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(crate) fn is_versioned_claude(executable: &Path) -> bool {
     executable
         .parent()
         .is_some_and(|dir| dir.ends_with("claude/versions"))
@@ -1088,6 +1319,31 @@ fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recognizes_the_two_managed_antigravity_acp_invocations() {
+        use super::antigravity_acp_command;
+        use std::ffi::OsString;
+
+        for (arguments, expected) in [
+            (&["agy", "acp"][..], true),
+            (&["agy", "--dangerously-skip-permissions", "acp"][..], true),
+            (
+                &["agy", "--dangerously-skip-permissions", "chat"][..],
+                false,
+            ),
+            (&["agy", "--unknown", "acp"][..], false),
+            (&["agy", "chat", "acp"][..], false),
+            (&["agy"][..], false),
+        ] {
+            let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+            assert_eq!(
+                antigravity_acp_command(&arguments),
+                expected,
+                "{arguments:?}"
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn codex_resume_requires_the_unique_open_primary_writer() {
@@ -1135,6 +1391,44 @@ mod tests {
             !owns_resume_rollout(&proc, &roots, &id),
             "the rollout was not a primary interactive CLI session"
         );
+    }
+
+    #[test]
+    fn recognizes_only_matching_timestamped_agy_backup_processes() {
+        use std::ffi::{OsStr, OsString};
+        let args = |name: &str| vec![OsString::from(name)];
+        assert!(super::is_preserved_agy(
+            OsStr::new("agy.real"),
+            &args("/home/user/.local/bin/agy.real"),
+            OsStr::new("agy.real.1798104838806767986.old")
+        ));
+        assert!(super::is_preserved_agy(
+            OsStr::new("agy"),
+            &args("agy"),
+            OsStr::new("agy.123.old")
+        ));
+        for exe in [
+            "agy.real.old",
+            "agy.real.x123.old",
+            "agy.real.123.old.exe",
+            "other.123.old",
+        ] {
+            assert!(!super::is_preserved_agy(
+                OsStr::new("agy.real"),
+                &args("agy.real"),
+                OsStr::new(exe)
+            ));
+        }
+        assert!(!super::is_preserved_agy(
+            OsStr::new("other"),
+            &args("agy.real"),
+            OsStr::new("agy.real.123.old")
+        ));
+        assert!(!super::is_preserved_agy(
+            OsStr::new("agy.real"),
+            &args("other"),
+            OsStr::new("agy.real.123.old")
+        ));
     }
 
     #[test]

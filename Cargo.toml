@@ -1,6 +1,6 @@
 [package]
 name = "tmux-agent-workbench"
-version = "2.0.0-beta.87"
+version = "2.0.0-beta.88"
 edition = "2024"
 license = "MIT"
 description = "Local tmux agent discovery and attention system"
@@ -15,7 +15,8 @@ libc = "0.2"
 regex = "1.11"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
 semver = "1.0"
 sha2 = "0.10"
 sysinfo = "0.37"

@@ -1,3 +1,4 @@
+import { document, securityInventory, securityFiles, securityTransaction } from './state-db.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -22,6 +23,11 @@ export class Failure extends Error {
 }
 
 export function readJson(path, fallback = null) {
+  const doc = document(path);
+  if (doc) {
+    const row = doc.db.get.get(doc.key);
+    return row ? JSON.parse(row.body) : fallback;
+  }
   try {
     return JSON.parse(readFileSync(path, 'utf8'));
   } catch (error) {
@@ -31,6 +37,11 @@ export function readJson(path, fallback = null) {
 }
 
 export function writeJson(path, contents, { durable = false } = {}) {
+  const doc = document(path);
+  if (doc) {
+    doc.db.put.run(doc.key, JSON.stringify(contents));
+    return;
+  }
   const temporary = path + '.' + secret();
   writeFileSync(temporary, JSON.stringify(contents, null, 2) + '\n', { flag: 'wx', mode: 0o600, flush: durable });
   try {
@@ -45,6 +56,8 @@ export function writeJson(path, contents, { durable = false } = {}) {
 }
 
 function remove(path) {
+  const doc = document(path);
+  if (doc) return doc.db.remove.run(doc.key).changes > 0;
   try {
     unlinkSync(path);
     return true;
@@ -127,7 +140,7 @@ export class Store {
       : { node: value ?? null };
     const token = secret();
     // Keep a bounded inventory when an operator repeatedly regenerates invitations.
-    for (const file of readdirSync(this.invites)) {
+    for (const file of securityFiles(this.invites, readdirSync)) {
       if (!/^[0-9a-f]{64}\.json$/.test(file)) continue;
       const path = join(this.invites, file);
       if ((readJson(path)?.expires ?? 0) < Date.now()) remove(path);
@@ -141,6 +154,10 @@ export class Store {
   }
 
   invitation(token, kind, consume = false) {
+    return securityTransaction(this.directory, () => this.#invitation(token, kind, consume));
+  }
+
+  #invitation(token, kind, consume = false) {
     if (!isSecret(token)) {
       throw new Failure(403, 'Invitation is invalid or expired.');
     }
@@ -159,6 +176,10 @@ export class Store {
   }
 
   enroll(token) {
+    return securityTransaction(this.directory, () => this.#enroll(token));
+  }
+
+  #enroll(token) {
     const invite = this.invitation(token, 'node');
     const name = nodeName(invite.node);
     if (this.enrolled(name)) throw new Failure(409, 'Revoke the existing node before pairing again.');
@@ -188,14 +209,16 @@ export class Store {
   }
 
   pendingNodes() {
-    return new Set(readdirSync(this.invites).filter((file) => /^[0-9a-f]{64}\.json$/.test(file))
-      .map((file) => readJson(join(this.invites, file)))
-      .filter((invite) => invite?.kind === 'node' && invite.expires > Date.now())
+    const pending = securityInventory(this.directory, 'invites') ?? securityFiles(this.invites, readdirSync).filter((file) => /^[0-9a-f]{64}\.json$/.test(file))
+      .map((file) => readJson(join(this.invites, file)));
+    return new Set(pending.filter((invite) => invite?.kind === 'node' && invite.expires > Date.now())
       .map(({ node }) => node));
   }
 
   listNodes() {
-    return readdirSync(this.nodes)
+    const nodes = securityInventory(this.directory, 'nodes');
+    if (nodes) return nodes.filter((record) => record?.id && /^[0-9a-f]{64}$/.test(record.digest));
+    return securityFiles(this.nodes, readdirSync)
       .filter((file) => file.endsWith('.json'))
       .map((file) => readJson(join(this.nodes, file)))
       .filter((record) => record?.id && /^[0-9a-f]{64}$/.test(record.digest))
@@ -206,6 +229,10 @@ export class Store {
   }
 
   revokeNode(name) {
+    return securityTransaction(this.directory, () => this.#revokeNode(name));
+  }
+
+  #revokeNode(name) {
     const record = this.enrolled(name);
     if (!remove(join(this.nodes, nodeName(name) + '.json'))) return false;
     if (record && /^[0-9a-f]{64}$/.test(record.digest)) remove(this.#connectionPath(record));

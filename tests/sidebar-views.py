@@ -15,6 +15,7 @@ import tempfile
 import termios
 import time
 import unicodedata
+import uuid
 
 from daemon_fixture import running_daemon
 from terminal_screen import screen_rows
@@ -23,7 +24,7 @@ core = str(Path(sys.argv[1]).resolve())
 repo = Path(__file__).resolve().parents[1]
 fixture = str(repo / 'target/debug/examples/codex')
 language = sys.argv[2] if len(sys.argv) > 2 else 'en'
-# Keep the pinned count visible alongside the four Agent-state filters.
+# Keep the pinned count visible alongside the Agent toolbar.
 # Narrow header fallbacks and touch geometry are covered by sidebar-mouse.py.
 sidebar_columns = os.environ.get('WORKBENCH_TEST_SIDEBAR_WIDTH', '54')
 board_icon, filter_icon = '󱂬', ''
@@ -79,7 +80,10 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
     def open_header_board(sort_icon, *labels):
         header = screen()[0]
         controls = header[header.index(sort_icon):].replace(' ', '')
-        assert controls.startswith(f'{sort_icon}{board_icon}'), header
+        if '' in header:
+            assert controls.startswith(f'{sort_icon}{board_icon}+'), header
+        else:
+            assert controls.startswith(f'{sort_icon}{board_icon}'), header
         drain(.1)
         click(column_of(header, board_icon), 1)
         expect_output('Kanban', 'WB_BACKDROP', *labels)
@@ -93,6 +97,9 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
     def exercise_agent_sort():
         for current, target in (('', ''), ('', '')):
             click(column_of(screen()[0], current), 1)
+            if '' in screen()[0]:
+                wait(lambda: ('排序' if language == 'zh' else 'Sort') in screen()[1], 'sort popover')
+                click(4, 4 if target == '' else 3)
             wait(lambda: target in screen()[0], 'sort control changes the grouping')
 
     def click_view(index):
@@ -162,8 +169,166 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
              and 'Priority task' in screen()[1], 'initial Agent view and its pinned task')
         assert not any('b-shell' in line for line in screen()), screen()
         client_name = tmux('list-clients', '-F', '#{client_name}').splitlines()[0]
+        if language == 'en' and sidebar_columns == '54':
+            # Both sidebars stay unfocused. Only the window coming to the
+            # foreground should reload the latest disclosure preferences.
+            window = tmux('display-message', '-p', '-t', main, '#{window_id}')
+            second = tmux('new-window', '-d', '-t', 'z-source', '-n', 'Group witness',
+                          '-P', '-F', '#{pane_id}', shlex.quote(fixture))
+            other_window = tmux('display-message', '-p', '-t', second, '#{window_id}')
+            other = tmux('split-window', '-d', '-b', '-h', '-l', sidebar_columns, '-t', second,
+                         '-P', '-F', '#{pane_id}', shlex.quote(core) + ' sidebar')
+            tmux('set-option', '-p', '-t', other, '@pane_role', 'sidebar')
+            tmux('select-pane', '-t', main)
+            tmux('set-option', '-g', 'focus-events', 'off')
+            tmux('set-hook', '-g', 'session-window-changed[920]',
+                 f"""run-shell -b '{repo}/bin/workbench-responsive-maintain "{core}" "#{{client_name}}"'""")
+
+            def pinned(pane):
+                return 'Priority task' in tmux('capture-pane', '-pt', pane)
+
+            def switch_to(target, pane, expected):
+                tmux('bind-key', '-n', 'F6', 'select-window', '-t', target)
+                start = time.monotonic()
+                os.write(master, b'\x1b[17~')
+                while time.monotonic() - start < 1.0:
+                    if pinned(pane) == expected and tmux('list-clients', '-F', '#{window_id}') == target:
+                        print('PASS foreground reload', target, round((time.monotonic() - start) * 1000), 'ms', flush=True)
+                        return
+                    drain(.005)
+                raise AssertionError((target, tmux('list-clients', '-F', '#{window_id}'), tmux('capture-pane', '-pt', pane)))
+
+            def expanded(pane):
+                return 'Group witness' in tmux('capture-pane', '-pt', pane)
+
+            wait(lambda: pinned(other) and expanded(other) and expanded(sidebar), 'second sidebar ready')
+            tmux('send-keys', '-t', sidebar, 'P')
+            wait(lambda: not pinned(sidebar), 'collapse pins in foreground')
+            drain(1.2)
+            assert pinned(other), 'inactive window was updated in the background'
+            switch_to(other_window, other, False)
+            tmux('send-keys', '-t', other, 'g', 'End', 'Enter', 'Escape')
+            wait(lambda: not expanded(other), 'fold group on second sidebar')
+            tmux('send-keys', '-t', other, 'P')
+            wait(lambda: pinned(other), 'expand pins in second window')
+            assert not pinned(sidebar) and expanded(sidebar)
+            switch_to(window, sidebar, True)
+            assert not expanded(sidebar), 'group and pin changes must arrive in one frame'
+            tmux('send-keys', '-t', sidebar, 'g', 'End', 'Enter', 'Escape')
+            wait(lambda: expanded(sidebar), 'expand group after returning')
+            tmux('unbind-key', '-n', 'F6')
+            tmux('set-hook', '-gu', 'session-window-changed[920]')
+            tmux('set-option', '-g', 'focus-events', 'on')
+            tmux('kill-window', '-t', other_window)
+        if language == 'zh' and sidebar_columns == '48':
+            # A second, narrower window must not constrain a drag in this one.
+            tmux('new-session', '-d', '-s', 'narrow', '-x', '109', '-y', '24', 'exec sleep 120')
+            other = tmux('split-window', '-b', '-h', '-l', '22', '-t', 'narrow',
+                         '-P', '-F', '#{pane_id}', 'exec sleep 120')
+            tmux('set-option', '-p', '-t', other, '@pane_role', 'sidebar')
+            tmux('bind-key', '-T', 'root', 'MouseDragEnd1Border', 'run-shell', '-b',
+                 shlex.quote(core) + ' sidebar-control remember "#{?mouse_pane,#{mouse_pane},#{pane_id}}"')
+            for start, end in [(49, 57), (57, 49)]:
+                os.write(master, f'\x1b[<0;{start};7M\x1b[<32;{start};7M'.encode())
+                drain(.1)
+                os.write(master, f'\x1b[<32;{end};7M\x1b[<0;{end};7m'.encode())
+                wait(lambda: tmux('show-option', '-gqv', '@sidebar_width') == str(end - 1),
+                     'drag saves preferred width')
+                wait(lambda: tmux('display-message', '-p', '-t', other, '#{pane_width}') == '28',
+                     'narrow window reserves main pane width')
+            tmux('kill-session', '-t', 'narrow')
+            print('PASS: border drag respects independent window sizes', flush=True)
+        assert ' / ' not in screen()[1]
+        click(column_of(screen()[0], ''), 1)
+        wait(lambda: '▏' in screen()[1], 'mouse focuses Agent search')
+        tmux('send-keys', '-t', sidebar, '-l', 'pRiOrItY')
+        wait(lambda: 'pRiOrItY' in screen()[1] and 'Priority task' in screen()[2], 'search matches pin')
+        tmux('send-keys', '-t', sidebar, 'x', 'Enter')
+        wait(lambda: not any('Priority task' in line or 'pRiOrItY' in line for line in screen()), 'hide search and filter unmatched pin')
+        tmux('send-keys', '-t', sidebar, '/')
+        wait(lambda: 'pRiOrItYx' in screen()[1], 'reopen search with saved query')
+        click(column_of(screen()[1], '×'), 2)
+        wait(lambda: 'Priority task' in screen()[1], 'closing search restores pin')
         open_header_board('', '(0)')
         exercise_agent_sort()
+        for icon, label in [('', '反选标签' if language == 'zh' else 'Invert tags'),
+                            ('', '全部收起' if language == 'zh' else 'Collapse all'),
+                            ('', '通知' if language == 'zh' else ('Alerts' if int(sidebar_columns) < 27 else 'Notifications'))]:
+            click(column_of(screen()[0], icon), 1)
+            wait(lambda: any(label in row for row in screen()), 'switch Agent popover to ' + label)
+        click(column_of(screen()[1], '×'), 2)
+        wait(lambda: 'Priority task' in screen()[1], 'close notifications')
+        click(column_of(screen()[0], ''), 1)
+        wait(lambda: '×' in screen()[1], 'reopen notifications')
+        click(column_of(screen()[0], ''), 1)
+        wait(lambda: 'Priority task' in screen()[1], 'repeated trigger closes menu')
+        tmux('send-keys', '-t', sidebar, '/')
+        wait(lambda: '×' in screen()[1], 'open search from keyboard')
+        tmux('send-keys', '-t', sidebar, 'Escape')
+        wait(lambda: 'Priority task' in screen()[1], 'escape restores first pin')
+
+        tmux('send-keys', '-t', sidebar, 'f')
+        wait(lambda: ('显示全部' if language == 'zh' else 'Show all') in screen()[1], 'keyboard opens filters')
+        tmux('send-keys', '-t', sidebar, 'Space', 'Escape')
+        wait(lambda: not any('Priority task' in line for line in screen()), 'only show blocked agents')
+        tmux('send-keys', '-t', sidebar, '!')
+        wait(lambda: 'Priority task' in screen()[1], 'reset filters restores pin')
+        if language == 'en' and sidebar_columns == '54':
+            # The plus opens the creation menu. Dismiss it without creating a session.
+            drain(.15)
+            click(column_of(screen()[0], '+'), 1)
+            expect_output('Create', 'New session with Agent')
+            os.write(master, b'\x1b')
+            drain(.5)
+            for label in ['Collapse all', 'Expand all']:
+                click(column_of(screen()[0], ''), 1)
+                wait(lambda: any(label in line for line in screen()), 'group action ' + label)
+                index = next(i for i, line in enumerate(screen()) if label in line)
+                click(4, index + 1)
+                wait(lambda: 'Priority task' in screen()[1], 'group menu closes')
+            click(column_of(screen()[0], filter_icon), 1)
+            wait(lambda: any('Other Agents' in line for line in screen()), 'tag available')
+            index = next(i for i, line in enumerate(screen()) if 'Other Agents' in line)
+            click(4, index + 1)
+            wait(lambda: '✓' in screen()[index], 'tag selected')
+            invert = next(i for i, line in enumerate(screen()) if 'Invert tags' in line)
+            click(4, invert + 1)
+            wait(lambda: '✓' not in screen()[index], 'tag selection inverted')
+            tmux('send-keys', '-t', sidebar, 'Escape')
+            wait(lambda: 'Priority task' in screen()[1], 'filters closed')
+            print('PASS: create, expand/collapse and tag inversion', flush=True)
+        if language == 'en' and sidebar_columns == '54':
+            pane = tmux('display-message', '-p', '-t', 'a-target', '#{pane_id}')
+
+            def fixture_agent():
+                data = json.loads(subprocess.check_output([core, 'snapshot', '--json'], env=env, text=True))
+                return next(a for a in data['agents'] if a['target']['pane_id'] == pane)
+
+            data = json.dumps({'session_id': str(uuid.uuid4()), 'agent_pid': fixture_agent()['process']['pid']})
+            for event in ['SessionStart', 'UserPromptSubmit', 'Stop']:
+                subprocess.check_output([core, 'hook', 'ingest', 'codex', event], env=env, text=True, input=data)
+                if event == 'UserPromptSubmit':
+                    wait(lambda: fixture_agent()['display_state'] == 'working', 'start fixture turn')
+            wait(lambda: fixture_agent()['display_state'] == 'done', 'fixture turn completed')
+            click(column_of(screen()[0], ''), 1)
+            wait(lambda: any('done' in line for line in screen()[2:]), 'notification appears while open')
+            click(4, 2)
+            drain(.2)
+            assert not fixture_agent()['attention']['seen']
+            click(column_of(screen()[1], '×'), 2)
+            wait(lambda: 'Clear all' not in screen()[1], 'close without acknowledgement')
+            assert not fixture_agent()['attention']['seen']
+            click(column_of(screen()[0], ''), 1)
+            wait(lambda: 'Clear all' in screen()[1], 'clear action available')
+            click(column_of(screen()[1], 'Clear all'), 2)
+            wait(lambda: fixture_agent()['attention']['seen'], 'notification acknowledged')
+            wait(lambda: 'Clear all' not in screen()[1], 'clear closes panel')
+            click(column_of(screen()[0], ''), 1)
+            wait(lambda: 'Clear all' in screen()[1], 'reopen immediately')
+            assert 'No notifications' in screen()[2], screen()
+            tmux('send-keys', '-t', sidebar, 'Escape')
+            wait(lambda: 'Clear all' not in screen()[1], 'close notification panel')
+            print('PASS: notification arrival, close, clear and immediate reopen', flush=True)
         if language == 'en' and sidebar_columns == '26':
             drain(.1)
             tmux('send-keys', '-t', sidebar, 'K')
@@ -255,7 +420,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
             cards = {i: dict(id=i, revision=1, title=f'Card {i}',
                              description=f'Description for card {i}', state=state, history=[])
                      for i, state in enumerate(states, 1)}
-            (kanban / 'tasks.json').write_text(json.dumps(dict(tasks=cards, retrospectives=[])))
+            (kanban / 'tasks.json').write_text(json.dumps(dict(schema='peer-v2', tasks=cards, reviews=[])))
 
             def task_rows():
                 return [line for line in screen() if 'Card ' in line]
@@ -368,7 +533,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
             for card, state in enumerate(('blocked', 'todo', 'backlog'), 7):
                 cards[card] = dict(id=card, revision=1, title=f'Card {card}',
                                    description=f'Description for card {card}', state=state, history=[])
-            (kanban / 'tasks.json').write_text(json.dumps(dict(tasks=cards, retrospectives=[])))
+            (kanban / 'tasks.json').write_text(json.dumps(dict(schema='peer-v2', tasks=cards, reviews=[])))
 
             def web(*args):
                 return json.loads(subprocess.check_output([core, *args], env=env, text=True))

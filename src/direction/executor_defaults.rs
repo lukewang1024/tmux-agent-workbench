@@ -151,6 +151,7 @@ impl Settings {
     pub(crate) fn resolve(
         &self,
         policy: &Policy,
+        machine_cli: Option<Tool>,
         direction: Uuid,
         role: MemberRole,
         tier: Tier,
@@ -162,7 +163,14 @@ impl Settings {
             return Err("Enter a valid Executor scene ID.".into());
         }
         let legacy = policy.profile(tier);
-        if capabilities().is_none() {
+        let capabilities = capabilities();
+        let supports_machine = capabilities
+            .as_ref()
+            .is_some_and(|value| value["machineCliDefault"] == true);
+        if machine_cli.is_some() && !supports_machine && explicit.is_none() {
+            return Err("Update Agent Team on this node to resolve its machine Executor default, or select a verified profile for this launch.".into());
+        }
+        if capabilities.is_none() {
             let configured = self.defaults.is_some() || scene.is_some();
             if configured && explicit.is_none() {
                 return Err("Update Agent Team on this node to resolve the direction or scene, or select a verified profile for this launch.".into());
@@ -180,12 +188,15 @@ impl Settings {
                     Source::Global
                 },
                 revision: self.revision,
-                strict: configured,
+                strict: configured || machine_cli.is_some(),
                 scene: scene.map(str::to_owned),
             });
         }
-        let request = json!({"direction": direction, "role": role, "tier": tier, "scene": scene,
+        let mut request = json!({"direction": direction, "role": role, "tier": tier, "scene": scene,
             "defaults": self.defaults, "override": explicit, "legacy": legacy});
+        if supports_machine && let Some(cli) = machine_cli {
+            request["machine_cli"] = json!(cli);
+        }
         let resolution: Resolution =
             serde_json::from_value(reply(agent_team("resolve", Some(&request)))?)
                 .map_err(|_| "Agent Team returned an invalid dispatch selection.")?;
@@ -203,7 +214,7 @@ impl Settings {
             source: resolution.source,
             recommended: resolution.recommended,
             selected: resolution.selected,
-            strict: !resolution.legacy || self.defaults.is_some(),
+            strict: !resolution.legacy || self.defaults.is_some() || machine_cli.is_some(),
             revision: self.revision,
             scene: resolution.scene,
         })
@@ -218,11 +229,34 @@ pub fn preview(
     scene: Option<&str>,
     settings: &Settings,
 ) -> Result<Value, String> {
-    let selection = settings.resolve(&Policy::load(paths)?, direction, role, tier, scene, None)?;
-    Ok(
-        json!({ "profile": selection.selected, "source": selection.source,
-        "scene": selection.scene, "revision": selection.revision, "requiresVerification": selection.strict }),
-    )
+    let selection = settings.resolve(
+        &Policy::load(paths)?,
+        cli_defaults::executor_cli(paths, false)?,
+        direction,
+        role,
+        tier,
+        scene,
+        None,
+    )?;
+    let cli = &selection.selected.cli;
+    let launch = LaunchSettings::for_dispatch(&selection.selected, tier);
+    let issue = launch
+        .and_then(|profile| {
+            profile
+                .direction_available()
+                .map_err(|error| error.to_string())
+        })
+        .err()
+        .or_else(|| {
+            (selection.strict && !verified_executor_startup(cli))
+                .then(|| format!("This node cannot verify {cli} before its first task."))
+        });
+    let mut result = json!({ "profile": selection.selected, "source": selection.source,
+        "scene": selection.scene, "revision": selection.revision, "requiresVerification": selection.strict });
+    if let Some(issue) = issue {
+        result["issue"] = json!(issue);
+    }
+    Ok(result)
 }
 
 fn apply(paths: &Paths, direction: Uuid, mut update: Update) -> Result<Settings, String> {

@@ -52,13 +52,9 @@ function writeSlot(defaults, role, scene, value) {
   if (defaults.roles && !Object.keys(defaults.roles).length) delete defaults.roles;
 }
 
-function profileFields(t, profile, set, { tier = false, inheritedCLI }) {
+function profileFields(t, profile, set, { tier = false, inheritedCLI, providers, setPicker }) {
   const element = make('div', 'workspace-form');
-  const cli = make('select');
-  cli.add(new Option(t('executorDefaultsInherit'), ''));
-  for (const [id, name] of cliNames) cli.add(new Option(name, id));
-  if (profile.cli && !cliNames.has(profile.cli)) cli.add(new Option(profile.cli, profile.cli));
-  cli.value = profile.cli || '';
+  const cli = make('button', 'picker-button');
   element.append(labeledControl(t('launchCLI'), cli));
   const controls = {};
   for (const [key, label] of [['model', 'model'], ['effort', 'launchReasoning'], ['speed', 'chatSpeed'],
@@ -87,16 +83,28 @@ function profileFields(t, profile, set, { tier = false, inheritedCLI }) {
     element.append(field);
   }
   function update() {
-    const provider = cli.value || inheritedCLI();
+    const inherited = inheritedCLI();
+    const options = [{ value: '', label: inherited
+      ? t('executorDefaultsInheritCLI', { cli: executorCLIName(inherited) }) : t('executorDefaultsInherit') }];
+    for (const item of providers) {
+      options.push({ value: item.id, label: executorCLIName(item.id),
+        detail: item.available === false ? t('executorDefaultsCLINotInstalled')
+          : item.executorVerifiedLaunch === false ? t('executorVerificationUnavailable') : '' });
+    }
+    if (profile.cli && !options.some(({ value }) => value === profile.cli)) {
+      options.push({ value: profile.cli, label: executorCLIName(profile.cli), detail: t('executorDefaultsCLINotInstalled') });
+    }
+    setPicker(cli, t('launchCLI'), options, profile.cli || '', chooseCLI, { wrap: true });
+    const provider = profile.cli || inherited;
     for (const [key, { field, input }] of Object.entries(controls)) {
       if (key === 'speed' || key === 'recommendation') field.hidden = provider !== 'codex' && !profile[key];
       if (key === 'preset') field.hidden = !['traex', 'claude', 'opencode'].includes(provider) && !profile[key];
-      input.disabled = !tier && !cli.value;
+      input.disabled = !tier && !profile.cli;
     }
   }
-  cli.addEventListener('change', () => {
-    if (cli.value) {
-      profile = { cli: cli.value };
+  function chooseCLI(value) {
+    if (value) {
+      profile = { cli: value };
       for (const { input } of Object.values(controls)) input.value = '';
     } else if (tier) {
       delete profile.cli;
@@ -106,13 +114,13 @@ function profileFields(t, profile, set, { tier = false, inheritedCLI }) {
     }
     set(profile);
     update();
-  });
+  }
   update();
   return { element, update };
 }
 
 export function directionDefaultsEditor({
-  t, name, scene, defaults, previewRole, previewTier, effectiveCLI, recommendation, save, back, reload,
+  t, name, scene, defaults, previewRole, previewTier, effectiveCLI, providers, setPicker, recommendation, save, back, reload,
 }) {
   const form = make('form', 'workspace-form executor-defaults-editor');
   const heading = make('h3', '', t('executorDefaultsEditTitle', { name }));
@@ -165,7 +173,7 @@ export function directionDefaultsEditor({
       value.default = next.cli ? next : undefined;
       commit();
       for (const editor of editors) editor.update();
-    }, { inheritedCLI: () => effectiveCLI });
+    }, { inheritedCLI: () => effectiveCLI, providers, setPicker });
     for (const tier of dispatchTiers) {
       const group = make('fieldset', 'workspace-form');
       const editor = profileFields(t, { ...value.tiers?.[tier] }, (next) => {
@@ -174,7 +182,7 @@ export function directionDefaultsEditor({
         else delete changes[tier];
         value.tiers = Object.keys(changes).length ? changes : undefined;
         commit();
-      }, { tier: true, inheritedCLI: () => value.default?.cli || effectiveCLI });
+      }, { tier: true, inheritedCLI: () => value.default?.cli || effectiveCLI, providers, setPicker });
       editors.push(editor);
       group.append(make('legend', '', dispatchTierLabel(tier)), editor.element);
       tiers.append(group);

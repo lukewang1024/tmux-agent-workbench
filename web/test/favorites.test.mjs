@@ -82,7 +82,7 @@ async function fixture(t) {
       { id: 1, role: 'assistant', text: message, time: '2026-11-01T12:00:00Z' },
     ] };
     if (method === 'favorite-file-resolve') {
-      assert.deepEqual(args, { agent: agent.id, thread: agent.thread, pane: agent.pane.key, path: './fixture.md' });
+      assert.deepEqual(args, { agent: agent.id, thread: agent.thread, pane: agent.pane.key, path: './fixture.md', message: 1 });
       return { path: '/fixture/fixture.md' };
     }
     if (method === 'file-preview' || method === 'favorite-file-preview') {
@@ -123,8 +123,8 @@ test('Favorites uses the same link preference and browser-only domains as chat',
 }, async (t) => {
   const { origin, cookies, call } = await fixture(t);
   for (const [name, url] of [
-    ['Feishu', 'https://bytedance.feishuapp.cn/baseapp/example'],
-    ['Cloud', 'https://cloud.bytedance.net/goofy/channel/example'],
+    ['Feishu', 'https://team.feishuapp.cn/baseapp/example'],
+    ['Cloud', 'https://team.larkoffice.com/channel/example'],
     ['Unknown', 'https://preview-fixture.test/page'],
   ]) assert.equal((await call('owner-a', 'POST', { name, url })).status, 200);
   const browser = await playwright.chromium.launch();
@@ -369,8 +369,7 @@ test('Favorites close shortcut works from the list and previews with standalone 
   await standalone.routeWebSocket('**/api/terminal?*', (socket) => {
     socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
   });
-  await standalone.locator('#chat-menu').click();
-    await standalone.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true }).click();
+  await standalone.locator('#chat-header-terminal').click();
   const terminal = panel(standalone).locator('.terminal-screen');
   await terminal.focus();
   await standalone.keyboard.press('Meta+w');
@@ -645,6 +644,7 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await popup(a.page).getByLabel('Link URL or absolute file path').waitFor();
   assert.equal(await add(a.page).getAttribute('aria-expanded'), 'true');
   assert.ok(await popup(a.page).evaluate((dialog) => dialog.matches(':popover-open')));
+  await popup(a.page).evaluate((dialog) => Promise.all(dialog.getAnimations().map((animation) => animation.finished)));
   const floating = await popup(a.page).boundingBox();
   assert.ok(floating.y >= anchor.y + anchor.height);
   assert.ok(Math.abs(floating.x + floating.width - anchor.x - anchor.width) <= 8);

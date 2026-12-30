@@ -222,6 +222,15 @@ pub fn move_agent(
     server: &ServerIdentity,
     request: AgentMove<'_>,
 ) -> Result<(TmuxTarget, Option<AgentHandoff>), String> {
+    move_checked(paths, server, request, None)
+}
+
+pub(crate) fn move_checked(
+    paths: &crate::paths::Paths,
+    server: &ServerIdentity,
+    request: AgentMove<'_>,
+    folder: Option<&str>,
+) -> Result<(TmuxTarget, Option<AgentHandoff>), String> {
     let AgentMove {
         pane,
         key,
@@ -240,7 +249,7 @@ pub fn move_agent(
         || !session_id(source)
         || !session_id(destination)
         || source == destination
-        || uuid::Uuid::parse_str(direction).is_err()
+        || (folder.is_none() && uuid::Uuid::parse_str(direction).is_err())
     {
         return Err(CHANGED.into());
     }
@@ -250,7 +259,11 @@ pub fn move_agent(
     {
         return Err(CHANGED.into());
     }
-    let destination_format = "#{session_id}|#{@workbench_direction}";
+    let destination_format = if folder.is_some() {
+        "#{session_id}|#{@workbench_direction}|#{@workbench_agent_folder}|#{session_grouped}"
+    } else {
+        "#{session_id}|#{@workbench_direction}"
+    };
     if tmux(
         server,
         &[
@@ -260,11 +273,16 @@ pub fn move_agent(
             destination,
             destination_format,
         ],
-    )? != format!("{destination}|{direction}")
-    {
+    )? != folder.map_or_else(
+        || format!("{destination}|{direction}"),
+        |f| format!("{destination}||{f}|0"),
+    ) {
         return Err(CHANGED.into());
     }
-    let destination_owner = crate::direction::owner_target(server, destination)?;
+    let destination_owner = folder
+        .is_none()
+        .then(|| crate::direction::owner_target(server, destination))
+        .transpose()?;
     let source_row = tmux(
         server,
         &[
@@ -281,6 +299,14 @@ pub fn move_agent(
     }
     let source_direction = fields.next().ok_or(CHANGED)?;
     let source_name = fields.next().ok_or(CHANGED)?.to_owned();
+    if folder.is_some()
+        && (!source_direction.is_empty()
+            || source_name.starts_with("Previous Agent ")
+            || source_name.starts_with("__workbench_")
+            || at.session_id != source)
+    {
+        return Err(CHANGED.into());
+    }
     let prior_direction = if source_direction.is_empty() {
         None
     } else {
@@ -307,7 +333,8 @@ pub fn move_agent(
             return Err(CHANGED.into());
         };
         pane_ids.insert((*id).to_owned());
-        if !team.is_empty()
+        if (folder.is_some() && *id != pane && *role != "sidebar")
+            || !team.is_empty()
             || !team_role.is_empty()
             || !legacy_owner.is_empty()
             || crate::direction::keeps_direction(server, id)?
@@ -374,7 +401,11 @@ pub fn move_agent(
             } else {
                 uuid::Uuid::new_v4()
             };
-            let destination_name = destination_owner.session_name.clone();
+            let destination_name = destination_owner
+                .as_ref()
+                .ok_or(CHANGED)?
+                .session_name
+                .clone();
             Ok::<_, String>((
                 format!("{receipt_prefix}{move_id}"),
                 AgentHandoff {

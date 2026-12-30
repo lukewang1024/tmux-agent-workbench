@@ -17,6 +17,45 @@ export function archivedAcpSource(source, thread, kind) {
   return source.filename === path ? { id: thread, filename: path, acpArchive: true } : null;
 }
 
+export function parseAcpHistory(text) {
+    const messages = [];
+    const byId = new Map();
+    for (const line of text.split('\n').slice(0, -1)) {
+      try {
+        const row = JSON.parse(line);
+        if (!Number.isSafeInteger(row.id)) continue;
+        if (['user', 'assistant'].includes(row.role) && typeof row.text === 'string') {
+          messages.push(row);
+          byId.set(row.id, row);
+        } else {
+          const message = byId.get(row.target);
+          const update = row.update;
+          if (message?.role !== 'assistant' || !update) continue;
+          if (update.type === 'text' && typeof update.text === 'string') message.text = (message.text + update.text).slice(0, 32000);
+          if (update.type === 'finish') for (const tool of message.tools || []) {
+            if (tool.state === 'running') tool.state = 'unconfirmed';
+          }
+          if (update.type === 'tool' && typeof update.toolCallId === 'string') {
+            message.tools ||= [];
+            let tool = message.tools.find((item) => item.callId === update.toolCallId);
+            if (!tool) {
+              if (message.tools.length >= 64) continue;
+              tool = { id: row.id, callId: update.toolCallId, name: 'Tool', state: 'running' };
+              message.tools.push(tool);
+            }
+            if (typeof update.title === 'string') tool.name = update.title;
+            if (typeof update.input === 'string') { tool.invocation = update.input; tool.invocationTruncated = update.inputTruncated === true; }
+            if (typeof update.output === 'string') { tool.output = update.output; tool.outputTruncated = update.outputTruncated === true; }
+            if (update.status === 'completed') tool.state = 'finished';
+            else if (update.status === 'failed') tool.state = 'failed';
+            else if (['pending', 'in_progress'].includes(update.status)) tool.state = 'running';
+          }
+        }
+      } catch { /* An incomplete chunk does not produce a visible row. */ }
+    }
+    return messages;
+}
+
 async function records(source) {
   if (!source.acpArchive) await sessionControl(source, 'status');
   const path = await realpath(source.filename).catch(() => null);
@@ -31,13 +70,7 @@ async function records(source) {
     if (size > readLimit) throw new Failure(409, 'Agent history exceeds the read limit.');
     const bytes = Buffer.alloc(size);
     const { bytesRead } = await file.read(bytes);
-    return bytes.toString('utf8', 0, bytesRead).split('\n').slice(0, -1).flatMap((line) => {
-      try {
-        const row = JSON.parse(line);
-        if (Number.isSafeInteger(row.id) && ['user', 'assistant'].includes(row.role) && typeof row.text === 'string') return [row];
-      } catch { /* An incomplete chunk does not produce a visible row. */ }
-      return [];
-    });
+    return parseAcpHistory(bytes.toString('utf8', 0, bytesRead));
   } finally { await file.close(); }
 }
 
@@ -51,8 +84,8 @@ export const acpWorkbenchSession = Object.freeze({
   },
   async page(source, before) {
     const messages = (await records(source)).filter(({ id }) => !(before > 0) || id < before);
-    const page = messages.slice(-35).map(({ id, role, text, time, attachments }) => ({
-      id, role, text, time, ...(attachments?.length && { images: attachments.length, imagePlaceholderIds: [] }),
+    const page = messages.slice(-35).map(({ id, role, text, time, attachments, tools }) => ({
+      id, role, text, time, ...(tools?.length && { tools }), ...(attachments?.length && { images: attachments.length, imagePlaceholderIds: [] }),
     }));
     return { messages: page, before: page.length < messages.length ? page[0].id : null };
   },

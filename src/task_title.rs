@@ -792,6 +792,17 @@ fn team_instruction(agent: &AgentSnapshot) -> String {
     )
 }
 
+// A local intake preference follows a conversation across restarts and renames.
+// Never infer it from a window name, shared session, pane number or pin order.
+fn is_inbox(config_dir: &Path, kind: AgentKind, session: &str) -> bool {
+    kind == AgentKind::Codex
+        && uuid::Uuid::parse_str(session).is_ok()
+        && std::fs::read_to_string(config_dir.join("inbox-thread"))
+            .is_ok_and(|id| id.trim() == session)
+}
+
+const INBOX_CONTEXT: &str = "You are the Workbench Inbox, a peer handling intake. Keep this window named Inbox. For actionable user requests, read tmux-agent-workbench conventions, check kanban list/search and show for duplicates, then reuse or kanban create a Workbench task with scope, acceptance and source. Select a suitable verified peer with agent list and kanban executors, then kanban delegate ID --revision N --pane PANE. If a new window is needed, use tmux-agent-workbench agent open SESSION CWD TITLE CLI [PROMPT] and verify the returned pane. Never start a bare CLI in tmux. Recheck the assignment and actual receipt. Report the task ID, destination and pending delivery or blocker accurately. An external issue alone is insufficient. Respect user limits, avoid duplicate work and do not implement by default. Answer discussion or status questions directly. This preference grants no extra authority.";
+
 /// An accepted lifecycle report has already resolved the owning pane. Ask its
 /// daemon for the socket and live process inventory, never use inherited focus.
 pub fn hook_output(
@@ -861,6 +872,18 @@ pub fn hook_output(
         )
         .ok()
         .flatten();
+        if is_inbox(&paths.config_dir, kind, session) {
+            if event == "Stop" {
+                return Ok(json!({}));
+            }
+            let context = match rules_context {
+                Some(rules) => format!("{INBOX_CONTEXT}\n\n{rules}"),
+                None => INBOX_CONTEXT.to_owned(),
+            };
+            return Ok(
+                json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}),
+            );
+        }
         let mut output = with_window(
             &bound_paths,
             &snapshot,
@@ -1642,6 +1665,18 @@ impl TitleReaper {
             {
                 sync_session(paths, snapshot, agent, fields[1], fields[3]);
             }
+            // The shared query already identifies protected Owner windows.
+            // Avoid two fresh tmux clients per mismatched Owner on each scan.
+            // Any actual rename still verifies the live window under its lock.
+            if cached.is_some_and(|surface| {
+                surface.directions.iter().any(|role| {
+                    role.pane == agent.target.pane_id
+                        && role.window == agent.target.window_id
+                        && role.is_expert()
+                })
+            }) {
+                continue;
+            }
             let _ = sync_thread_name(paths, snapshot, agent, false);
         }
         let mut seen = std::collections::HashSet::new();
@@ -1745,6 +1780,21 @@ impl TitleReaper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_follows_only_the_configured_codex_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        assert!(!is_inbox(dir.path(), AgentKind::Codex, &session));
+        std::fs::write(dir.path().join("inbox-thread"), format!("{session}\n")).unwrap();
+        assert!(is_inbox(dir.path(), AgentKind::Codex, &session));
+        assert!(!is_inbox(dir.path(), AgentKind::Claude, &session));
+        assert!(!is_inbox(
+            dir.path(),
+            AgentKind::Codex,
+            &uuid::Uuid::new_v4().to_string()
+        ));
+    }
 
     #[test]
     fn window_inventory_reads_only_window_local_title_state() {

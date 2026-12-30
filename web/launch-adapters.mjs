@@ -1,3 +1,4 @@
+import { antigravityModelChoices } from './public/antigravity-models.js';
 import { execFile, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
@@ -8,9 +9,30 @@ const run = promisify(execFile);
 const modelId = /^(?!-)[a-z0-9._/+:@-]{1,128}$/i;
 export const modelLoadMaxAge = 15_000;
 const plain = (text) => text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '');
-const command = async (tool, args, env) => (await run(tool, args, {
-  cwd: homedir(), env, encoding: 'utf8', timeout: 3500, maxBuffer: 256 * 1024,
+const command = async (tool, args, env, cwd = homedir(), timeout = 3500) => (await run(tool, args, {
+  cwd, env, encoding: 'utf8', timeout, maxBuffer: 256 * 1024,
 })).stdout;
+
+function commandFromFd(fd, args, env, cwd, timeout) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('/proc/self/fd/3', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe', fd] });
+    const chunks = [];
+    let size = 0, failure;
+    const timer = setTimeout(() => { failure = new Error('Model query timed out'); child.kill('SIGKILL'); }, timeout);
+    child.stdout.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 256 * 1024) { failure = new Error('Model query output too large'); child.kill('SIGKILL'); }
+      else chunks.push(chunk);
+    });
+    child.stderr.resume();
+    child.on('error', (error) => { failure = error; });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (failure || code !== 0) reject(failure || new Error('Model query failed'));
+      else resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+  });
+}
 
 function queryModels(tool, args, env, initialize, read, cwd = homedir()) {
   return new Promise((resolve) => {
@@ -120,37 +142,20 @@ async function opencodeModels(env) {
     .filter((id) => id.includes('/')).map((id) => ({ id }));
 }
 
-async function antigravityModels(env, executable = 'agy') {
+async function antigravityModels(env, executable = 'agy', fd) {
   // Each row is an installed CLI model ID, including variants whose IDs carry an effort.
-  const output = await command(executable, ['models'], env);
+  const queryEnv = { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+  const output = fd == null ? await command(executable, ['models'], queryEnv, env.HOME || homedir(), 4800)
+    : await commandFromFd(fd, ['models'], queryEnv, env.HOME || homedir(), 4800);
   return plain(output).split('\n').flatMap((line) => {
     const [, id, label] = /^\s*([a-z0-9][a-z0-9._:-]*)(?:\t+| {2,})(\S.*)$/i.exec(line) || [];
     return id && id.toLowerCase() !== 'id' && id.toLowerCase() !== 'slug' ? [{ id, label }] : [];
   });
 }
 
-export async function readAntigravityConversationModels(env, executable) {
-  const models = new Map();
-  const levels = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
-  for (const { id, label } of await antigravityModels(env, executable)) {
-    if (!modelId.test(id)) continue;
-    const match = /^(.*?) \((none|low|medium|high|xhigh|max)\)$/i.exec(label);
-    const effort = match?.[2].toLowerCase();
-    if (!effort || !id.endsWith('-' + effort)) {
-      models.set(id, { id, label, efforts: [] });
-      continue;
-    }
-    const base = id.slice(0, -effort.length - 1);
-    const model = models.get(base) || { id: base, label: match[1], presets: {}, effortLabelKey: 'thinkingLevel' };
-    if (!model.presets) continue;
-    model.presets[effort] = id;
-    models.set(base, model);
-  }
-  return [...models.values()].map((model) => {
-    if (!model.presets) return model;
-    const efforts = levels.filter((level) => Object.hasOwn(model.presets, level));
-    return { ...model, efforts, defaultEffort: efforts.includes('high') ? 'high' : efforts[0] };
-  });
+export async function readAntigravityConversationModels(env, executable, fd) {
+  const rows = await antigravityModels(env, executable, fd);
+  return antigravityModelChoices(rows.filter(({ id }) => modelId.test(id)));
 }
 
 async function piModels(env) {

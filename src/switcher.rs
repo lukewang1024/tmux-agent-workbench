@@ -181,8 +181,9 @@ fn entries(kind: Kind, scope: &Scope, panes: &[Pane], snapshot: Option<&Snapshot
                 DisplayState::Blocked => 0,
                 DisplayState::Working => 1,
                 DisplayState::Done => 2,
-                DisplayState::Idle => 3,
-                DisplayState::Unknown => 4,
+                DisplayState::Background => 3,
+                DisplayState::Idle => 4,
+                DisplayState::Unknown => 5,
             })
             .unwrap_or(DisplayState::Unknown)
     };

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -15,10 +16,24 @@ export default function workbenchSession(pi) {
   let context;
   let server;
   let busy = false;
+  let turn;
+  let interruptResult;
+  const liveTurn = () => turn && turn.thread === identity().id && !turn.stopping && !context.isIdle();
+  pi.on('agent_start', (_event, ctx) => {
+    if (!context || ctx.sessionManager.getSessionId() !== identity().id) return;
+    turn = { id: randomUUID(), thread: identity().id, sent: new Set() };
+  });
+  pi.on('agent_end', (event, ctx) => {
+    if (!turn || turn.thread !== ctx.sessionManager.getSessionId()) return;
+    if (turn.stopping) interruptResult = { id: turn.id,
+      state: event.messages?.at(-1)?.stopReason === 'aborted' ? 'cancelled' : 'unconfirmed' };
+    turn = undefined;
+  });
   const deliveries = new Map();
 
   const identity = () => ({ id: context.sessionManager.getSessionId(), filename: context.sessionManager.getSessionFile(),
-    pid: process.pid, cwd: context.cwd, startedAt });
+    pid: process.pid, cwd: context.cwd, startedAt,
+    features: { steering: true, followUp: true, interrupt: typeof context.abort === 'function', interruptRequiresTurn: true } });
   const modelId = (model) => model && model.provider + '/' + model.id;
   const availableModels = () => context.scopedModels?.length
     ? context.scopedModels.map(({ model }) => model) : context.modelRegistry.getAvailable();
@@ -27,11 +42,32 @@ export default function workbenchSession(pi) {
     return mapped !== null && (mapped !== undefined || !['xhigh', 'max'].includes(level));
   }) : [];
   const status = () => ({ model: modelId(context.model), label: context.model?.id, effort: pi.getThinkingLevel(),
+    interruptTurnId: liveTurn() ? turn.id : null, interruptResult,
+    ...(liveTurn() && !busy && !context.ui.getEditorText().trim() && {
+      steerReady: true, steerTurnId: turn.id, followUpReady: true,
+    }),
     leaf: context.sessionManager.getLeafId(), inputReady: !busy && context.isIdle() && !context.ui.getEditorText().trim() });
 
   async function handle(request) {
     if (!context || request.thread !== identity().id) return { error: 'session_changed' };
     if (request.method === 'status') return status();
+    if (request.method === 'steer' || request.method === 'interrupt') {
+      if (!liveTurn() || request.turnId !== turn.id || busy || context.ui.getEditorText().trim()) return { error: 'turn_changed' };
+      const current = turn;
+      if (request.method === 'interrupt') {
+        if (typeof context.abort !== 'function') return { error: 'unsupported' };
+        current.stopping = true;
+        context.abort();
+        return { accepted: true, interruptResult };
+      }
+      if (typeof request.text !== 'string' || !request.text.trim() || Buffer.byteLength(request.text) > 16384
+          || !/^[a-f0-9-]{36}$/i.test(request.deliveryId) || current.sent.has(request.deliveryId)) return { error: 'invalid_prompt' };
+      current.sent.add(request.deliveryId);
+      await pi.sendUserMessage([{ type: 'text', text: request.text }], {
+        deliverAs: request.followUp === true ? 'followUp' : 'steer', expandPromptTemplates: false,
+      });
+      return { accepted: true, turnId: current.id };
+    }
     if (request.method === 'models') {
       const models = await availableModels();
       const pinned = process.env.WORKBENCH_TRAE_BRIDGE_MODEL;
@@ -114,6 +150,7 @@ export default function workbenchSession(pi) {
   pi.on('session_start', (_event, ctx) => {
     if (!ctx.hasUI) return;
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    turn = interruptResult = undefined;
     context = ctx;
     const temp = metadata + '.tmp';
     writeFileSync(temp, JSON.stringify(identity()), { mode: 0o600 });
@@ -121,6 +158,7 @@ export default function workbenchSession(pi) {
     if (!server) listen();
   });
   pi.on('session_shutdown', async () => {
+    turn = interruptResult = undefined;
     context = null;
     deliveries.clear();
     rmSync(metadata, { force: true });

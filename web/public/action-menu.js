@@ -1,15 +1,11 @@
-import { singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
+import { media, sheetPresentation, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
 
-function sheetPresentation(anchor) {
-  if (matchMedia('(width < 650px), (pointer: coarse) and (height < 500px)').matches) return 'bottom';
-  return anchor && matchMedia('(hover: hover) and (pointer: fine)').matches ? 'anchored' : 'centered';
-}
 const margin = 8;
 
 export function actionMenuAnchor(event, element) {
   if (event?.type === 'click') return element;
   if (!event || event.pointerType === 'touch'
-      || (!event.pointerType && !matchMedia('(any-hover: hover) and (any-pointer: fine)').matches)) return null;
+      || (!event.pointerType && !matchMedia(media.anyMouse).matches)) return null;
   if (event.type === 'contextmenu' && (event.clientX || event.clientY)) return { x: event.clientX, y: event.clientY };
   return element;
 }
@@ -34,16 +30,28 @@ export function openContextMenu(event, element, show) {
 
 export function mountSheet(dialog, { root } = {}) {
   const panel = dialog.querySelector('.sheet');
+  const heading = panel.querySelector(':scope > .sheet-head');
+  // A menu can hide its heading on desktop or wrap it in a narrow drawer.
+  function syncHeading() {
+    panel.style.setProperty('--sheet-header-height', heading.offsetHeight + 'px');
+  }
+  if (heading) new ResizeObserver(syncHeading).observe(heading, { box: 'border-box' });
+
   const choices = () => [...panel.querySelectorAll(':is(.sheet-row, [data-menu-choice]):not(:disabled)')]
     .filter((row) => row.closest('dialog') === dialog && row.getClientRects().length);
   const isPopover = () => dialog.matches(':popover-open');
   const isOpen = () => dialog.open || isPopover();
+  const single = matchMedia(singleColumnQuery);
+  let adaptiveOptions;
+  let followColumns;
   let anchor;
   let invoker;
   let align;
 
   function place() {
-    if (!anchor || !isOpen()) return;
+    if (!isOpen()) return;
+    if (invoker?.isConnected) dialog.style.setProperty('--menu-anchor-width', invoker.getBoundingClientRect().width + 'px');
+    if (!anchor) return;
     const atButton = anchor instanceof Element;
     if (atButton && (!anchor.isConnected || !anchor.getClientRects().length)) return close();
     const { left, right, top, bottom, width: anchorWidth } = atButton ? anchor.getBoundingClientRect() : {
@@ -55,6 +63,7 @@ export function mountSheet(dialog, { root } = {}) {
     const below = innerHeight - bottom - gap - margin;
     const above = top - gap - margin;
     const flip = Math.max(height, panel.scrollHeight) > below && above > below;
+    dialog.toggleAttribute('data-above', flip);
     const maxHeight = Math.max(0, flip ? above : below);
     const x = atButton ? (align === 'start' ? left : right - width)
       : left + width <= innerWidth - margin ? left : left - width;
@@ -69,6 +78,7 @@ export function mountSheet(dialog, { root } = {}) {
     source?.setAttribute('aria-expanded', 'false');
     delete dialog.dataset.drawer;
     delete dialog.dataset.presentation;
+    adaptiveOptions = undefined;
     anchor = undefined;
     invoker = undefined;
     if (source) setTimeout(() => {
@@ -96,7 +106,31 @@ export function mountSheet(dialog, { root } = {}) {
       || (dialog.open && pressedBackdrop && event.target === dialog)) close();
     pressedBackdrop = false;
   });
-  window.addEventListener('resize', place);
+  function reflow() {
+    if (!isOpen()) return;
+    if (followColumns) dialog.toggleAttribute('data-drawer', single.matches);
+    const next = adaptiveOptions && sheetPresentation(adaptiveOptions.anchor);
+    if (!next || next === dialog.dataset.presentation) {
+      place();
+      return;
+    }
+    if (!isPopover() && next !== 'anchored') {
+      // Avoid a focus cycle (and keyboard dismissal) between two modal layouts.
+      dialog.dataset.presentation = next;
+      dialog.toggleAttribute('data-drawer', next === 'bottom' && !!adaptiveOptions.menu);
+      return;
+    }
+    // Keep the same form, selection and scroll position across a fold or rotation.
+    const focused = document.activeElement;
+    const scroll = panel.scrollTop;
+    sheet.open(adaptiveOptions);
+    if (panel.contains(focused)) focused.focus({ preventScroll: true });
+    panel.scrollTop = scroll;
+  }
+  window.addEventListener('resize', reflow);
+  single.addEventListener('change', reflow);
+  matchMedia(media.mouse).addEventListener('change', reflow);
+  matchMedia(media.bottomSheet).addEventListener('change', reflow);
   window.addEventListener('scroll', (event) => {
     if (anchor instanceof Element && event.target.contains?.(anchor)) place();
   }, true);
@@ -111,7 +145,7 @@ export function mountSheet(dialog, { root } = {}) {
     event.preventDefault();
     items[next[event.key]].focus();
   });
-  return {
+  const sheet = {
     get isOpen() { return isOpen(); },
     get isMenu() { return isOpen() && dialog.hasAttribute('data-menu'); },
     get anchor() { return anchor; },
@@ -128,16 +162,20 @@ export function mountSheet(dialog, { root } = {}) {
         if (!dismissedByPointer) open(event);
       });
     },
-    open({ anchor: target, trigger, menu = false, position, drawer, adaptive = false,
-      presentation = adaptive ? sheetPresentation(target) : undefined, align: side = 'end' } = {}) {
+    open(options = {}) {
+      let { anchor: target, trigger, menu = false, position, drawer, adaptive = false,
+        presentation = adaptive ? sheetPresentation(target) : undefined, align: side = 'end' } = options;
       const source = trigger || (target instanceof Element ? target : undefined);
       if (presentation && presentation !== 'anchored') target = undefined;
-      drawer ??= menu && (presentation ? presentation === 'bottom' : !target && !position && matchMedia(singleColumnQuery).matches);
+      followColumns = drawer === 'single' || (drawer == null && menu && !presentation && !target && !position);
+      if (followColumns) drawer = single.matches;
+      else drawer ??= menu && presentation === 'bottom';
       if (isOpen() && (anchor !== target || invoker !== source || Boolean(target) !== isPopover())) close();
       if (root) {
         const host = source?.closest('dialog:is([open], :popover-open)') || root;
         if (dialog.parentElement !== host) host.append(dialog);
       }
+      adaptiveOptions = adaptive ? options : undefined;
       anchor = target;
       invoker = source;
       align = side;
@@ -159,6 +197,7 @@ export function mountSheet(dialog, { root } = {}) {
         }
       }
       place();
+      if (heading) syncHeading();
       if (menu && drawer) {
         panel.focus({ preventScroll: true });
         return;
@@ -168,4 +207,5 @@ export function mountSheet(dialog, { root } = {}) {
       (initial || panel).focus({ preventScroll: true });
     },
   };
+  return sheet;
 }

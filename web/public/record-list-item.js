@@ -1,8 +1,9 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-function recordStateBadge(label) {
+function recordStateBadge({ label, stale }) {
   const badge = make('span', 'record-state');
   badge.setAttribute('aria-hidden', 'true');
+  badge.toggleAttribute('data-stale', Boolean(stale));
   if (label) badge.dataset.tooltip = label;
   badge.append(make('span', 'state-dot'));
   return badge;
@@ -20,15 +21,28 @@ export function preserveRecordListFocus(root, dismissMenu, fallback) {
     if (active && active !== document.body && active !== document.documentElement) return;
     const control = root.querySelector('[data-list-item-focus="' + CSS.escape(key) + '"]') || fallback;
     control?.focus({ preventScroll: true });
+    const pins = control?.closest('.pinned-list');
+    if (pins?.clientHeight) {
+      const row = control.getBoundingClientRect();
+      const { top, bottom } = pins.getBoundingClientRect();
+      const heading = control.closest('.pinned-records')?.querySelector(':scope > .subheading');
+      if (row.top < Math.max(top, heading?.getBoundingClientRect().bottom ?? top) || row.bottom > bottom) {
+        control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    }
   };
 }
 
 export function recordListItem({
   className = '', openClass = '', title, subtitle, detail, icon, open, href, current,
-  state, grip, menu, disclosure, expanded, focusId, menuChoice,
+  state, grip, menu, disclosure, expanded, focusId, menuChoice, count, disabled = false,
 }) {
-  const row = make('div', 'record-row ' + className);
-  const primary = href ? make('a', 'record-open ' + openClass) : button('', 'record-open ' + openClass, open);
+  // Keep record selectors scoped to navigable entries, not their section headings.
+  const section = count !== undefined;
+  const row = make('div', 'record-item ' + (section ? '' : 'record-row ') + className);
+  const control = 'record-primary ' + (section ? '' : 'record-open ') + openClass;
+  const primary = href ? make('a', control) : button('', control, open);
+  if (disabled) primary.disabled = true;
   if (href) {
     primary.href = href;
     primary.addEventListener('click', (event) => {
@@ -52,7 +66,7 @@ export function recordListItem({
   row.append(group);
   if (disclosure?.position === 'after-title') row.append(disclosure.control);
 
-  if (grip || state || menu) {
+  if (grip || state || section || menu) {
     const actions = make('div', 'record-actions');
     if (grip) {
       const handle = make('button', 'row-action pin-grip');
@@ -65,13 +79,19 @@ export function recordListItem({
       actions.append(handle);
       if (focusId) handle.dataset.listItemFocus = focusId + '/grip';
     }
+    if (section) {
+      const badge = make('span', 'record-count', String(count));
+      badge.setAttribute('aria-hidden', 'true');
+      actions.append(badge);
+      primary.append(make('span', 'sr-only', String(count)));
+    }
     if (state) {
       row.style.setProperty('--state-color', state.color);
-      actions.append(recordStateBadge(state.label));
+      actions.append(recordStateBadge(state));
       if (state.label) primary.append(make('span', 'sr-only', state.label));
     }
     row.append(actions);
-    menu?.(row, actions);
+    menu?.(row, actions, primary);
   }
   row.addEventListener('click', (event) => {
     if (!event.target.closest('button, a, input')) primary.click();

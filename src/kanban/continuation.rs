@@ -54,6 +54,7 @@ enum Outcome {
 pub(super) struct Receipt {
     revision: u64,
     choice: Choice,
+    #[serde(rename = "assignee")]
     executor: Executor,
     outcome: Outcome,
     notice: Uuid,
@@ -84,7 +85,7 @@ fn intake_source(actor: &Actor, request: Uuid) -> Option<String> {
     Some(format!(
         "owner/{}/{}/intake/{request}",
         actor.node.as_deref().unwrap_or("local"),
-        actor.direction?
+        actor.direction.or(actor.thread)?
     ))
 }
 
@@ -94,7 +95,7 @@ fn claim_request(
     request: Uuid,
     task: Option<u64>,
 ) -> Result<(), String> {
-    let direction = actor.direction.expect("checked direction Owner");
+    let direction = actor.direction.or(actor.thread).ok_or("unverified agent")?;
     let path = paths
         .state_dir
         .join("kanban")
@@ -234,15 +235,16 @@ fn evaluate<'a>(task: &'a Task, title: &str, query: &BTreeSet<String>) -> Option
 
 pub(super) fn intake(
     paths: &Paths,
-    server: Option<&ServerIdentity>,
+    _server: Option<&ServerIdentity>,
     actor: &Actor,
-    paired_owner: Option<Owner>,
+    _paired_owner: Option<Owner>,
     request: Intake,
 ) -> Result<Value, String> {
     let direction = actor
         .direction
-        .filter(|_| actor.role == ActorRole::Owner)
-        .ok_or("Only a direction Owner can accept new work into its task history.")?;
+        .or(actor.thread)
+        .filter(|_| actor.is_agent())
+        .ok_or("Verify the calling Agent before intake.")?;
     let title = text(&request.title, 240, "an intake title")?;
     let description = request
         .description
@@ -275,7 +277,7 @@ pub(super) fn intake(
         if let Some(prior) = board
             .tasks
             .values()
-            .find(|task| task.source.as_ref() == Some(&source) && task.primary(actor))
+            .find(|task| task.source.as_ref() == Some(&source) && actor.is_agent())
         {
             if prior.title != title
                 || description
@@ -289,7 +291,7 @@ pub(super) fn intake(
             );
         }
         if board.tasks.values().any(|task| {
-            task.primary(actor)
+            actor.is_agent()
                 && task
                     .continuations
                     .iter()
@@ -310,7 +312,7 @@ pub(super) fn intake(
         let mut candidates: Vec<_> = board
             .tasks
             .values()
-            .filter(|task| task.primary(actor))
+            .filter(|_| actor.is_agent())
             .filter_map(|task| evaluate(task, &normalized, &terms))
             .collect();
         candidates.sort_unstable_by_key(|candidate| {
@@ -331,7 +333,7 @@ pub(super) fn intake(
                     else { "shared-task-content" };
                 json!({
                     "id": task.id, "revision": task.revision, "title": task.title, "state": task.state,
-                    "executor": task.executor, "preview": card_preview(&task.description),
+                    "assignee": task.executor, "preview": card_preview(&task.description),
                     "match": label, "matchedFields": candidate.fields,
                     "keywords": candidate.keywords.iter().take(12).collect::<Vec<_>>(),
                     "historyPreview": candidate.history_preview.map(card_preview),
@@ -345,14 +347,6 @@ pub(super) fn intake(
     if request.preview {
         return Ok(json!({"status": "new-task", "candidates": []}));
     }
-    let mut owner = if actor.node.is_none() {
-        shared::local_owner(server.ok_or("Select the Workbench direction.")?, direction)?
-    } else {
-        paired_owner
-            .filter(|owner| owner.direction == direction && owner.node == actor.node)
-            .ok_or("Reconnect the Owner's paired node before creating a card.")?
-    };
-    owner.session.clear();
     let id = request.request_id.expect("checked intake request ID");
     claim_request(paths, actor, id, None)?;
     let task = create_task_checked(
@@ -360,8 +354,8 @@ pub(super) fn intake(
         actor,
         &title,
         &description.expect("checked intake scope"),
-        Some(format!("intake/{id}")),
-        Some((owner, None)),
+        intake_source(actor, id),
+        None,
         !request.separate,
     )?;
     Ok(json!({"status": "created", "id": task.id, "revision": task.revision, "state": task.state}))
@@ -417,7 +411,7 @@ pub(super) fn search(
     Ok(
         json!({ "tasks": hits.into_iter().map(|(task, history)| json!({
         "id": task.id, "revision": task.revision, "title": task.title, "state": task.state,
-        "executor": task.executor, "owner": task.owner, "preview": card_preview(&task.description),
+        "assignee": task.executor, "preview": card_preview(&task.description),
         "historyPreview": history,
     })).collect::<Vec<_>>(), "next": next }),
     )
@@ -427,8 +421,8 @@ fn read_task<'a>(board: &'a State, actor: &Actor, id: u64) -> Result<&'a Task, S
     board
         .tasks
         .get(&id)
-        .filter(|task| task.primary(actor))
-        .ok_or("Only this task's current direction Owner can continue it.".into())
+        .filter(|_| actor.is_agent())
+        .ok_or("Verify the calling Agent to continue the task.".into())
 }
 
 fn recorded<'a>(
@@ -459,8 +453,8 @@ fn check_task(
     task: &Task,
     revision: u64,
 ) -> Result<(), String> {
-    if task.state == Status::Backlog {
-        return Err("Assign the task to its direction before continuing it.".into());
+    if task.state.ended() {
+        return Err("Ask the user to reopen the closed task before starting a follow-up.".into());
     }
     if task.revision != revision {
         return Err(
@@ -612,11 +606,9 @@ pub(super) fn pending(
         if paired != (job.actor.node.is_some() || job.executor.node.is_some()) {
             continue;
         }
-        let Some(task) = board
-            .tasks
-            .get(&job.task)
-            .filter(|task| task.primary(&job.actor))
-        else {
+        let Some(task) = board.tasks.get(&job.task).filter(|task| {
+            job.actor.is_agent() && !matches!(task.state, Status::Cancelled | Status::Archived)
+        }) else {
             forget(
                 paths,
                 Some(server),
@@ -677,7 +669,7 @@ pub(super) fn advance_local(paths: &Paths, server: &ServerIdentity) -> Result<()
                 if check_task(paths, Some(server), &board, task, job.revision).is_err() {
                     return Ok(());
                 }
-                let owner = task.owner.as_ref().expect("authorized task Owner");
+                let owner = task.routing_contact();
                 let settings = shared::executor_defaults(paths, &job.actor, None)?;
                 let profile = profile_check(task, &settings);
                 let target = direction::continue_executor(
@@ -768,16 +760,9 @@ fn reserve(
     })
 }
 
-fn original(task: &Task, board: &State) -> Option<&'static str> {
+fn original(task: &Task, _board: &State) -> Option<&'static str> {
     match task.executor.as_ref() {
         None => Some("This card has no historical Executor."),
-        Some(executor)
-            if board
-                .ensure_executor_available(executor, Some(task.id))
-                .is_err() =>
-        {
-            Some("The historical Executor now has another active task.")
-        }
         _ => None,
     }
 }
@@ -819,7 +804,7 @@ pub(super) fn authorize_bridge(
     }
     check_task(paths, server, &board, task, revision)?;
     reserve(paths, actor, id, revision, &choice)?;
-    let owner = task.owner.as_ref().expect("authorized task Owner");
+    let owner = task.routing_contact();
     let executor = task
         .executor
         .as_ref()
@@ -883,7 +868,7 @@ pub(super) fn run(
     }
     check_task(paths, server, &board, task, revision)?;
     reserve(paths, actor, id, revision, &choice)?;
-    let owner = task.owner.as_ref().expect("authorized task Owner");
+    let owner = task.routing_contact();
     let profile = profile_check(task, &shared::executor_defaults(paths, actor, defaults)?);
     let server_required = || server.ok_or("Connect to the original Workbench node and retry.");
     let target = if let Some(reason) = original(task, &board) {

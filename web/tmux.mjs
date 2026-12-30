@@ -1,17 +1,35 @@
+import { orderWindows } from './window-order.mjs';
+import { placePin } from './public/pin-order.js';
+import { AgentOperations } from './agent-operations.mjs';
+import { readModelRoute } from './model-route.mjs';
+import { folderForGoal } from './agent-topics.mjs';
+import { CliLifecycle } from './cli-lifecycle.mjs';
+import { pickerCard, readPicker } from './cli-actions.mjs';
+import { PromptJournal, accepted, codexSteeringReady, queueReceipt, steer, steeringSocket } from './protocol/runtime.mjs';
+import { Osc7501Parser } from './protocol/osc7501.mjs';
+import { Queries } from './queries.mjs';
 import { ProviderUsage } from './usage-providers.mjs';
 import { DirectionMemberKind, LaunchRole, directionMemberKind, isDirectionOwner } from './public/agent-roles.js';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync } from 'node:fs';
-import { mkdir, readFile, readlink, rmdir } from 'node:fs/promises';
+import { mkdir, open, readFile, readlink, rmdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { sessionControl } from './local-agent-session.mjs';
-import { readAntigravityTurn } from './antigravity-session.mjs';
+import { antigravityImmediateKey, antigravityRunningComposer, antigravityIdleLines, antigravityManagedLaunch, antigravityQueueCheckpoint, antigravityReviewEnded, antigravitySelectionStyle,
+  matchesAntigravityInvocation, observeQueuedAntigravityInput, readAntigravitySidecar, readAntigravityTurn,
+  readAntigravityQuestionState } from './antigravity-session.mjs';
+import { antigravityQuestionAnswer, antigravityQuestionGuard, antigravityQuestionReview, changedAntigravityQuestion,
+  observedAntigravityQuestionAnswer, readAntigravityQuestionScreen, unconfirmedAntigravityQuestion } from './antigravity-question.mjs';
+import { claimAntigravityQuestionAttempt, readAntigravityQuestionAttempt } from './antigravity-question-attempt.mjs';
+import { withAntigravityInput } from './antigravity-native-terminal.mjs';
+import { AntigravityQueue } from './antigravity-queue.mjs';
+import { archivedPiSource } from './pi-session.mjs';
 import { archivedAcpSource } from './acp-workbench-session.mjs';
 import { archiveOpenCodeBinding, archivedOpenCodeSource, openCodeSessionId } from './opencode-session.mjs';
 import { readWorkspaceFile, validAbsolutePreviewPath, validRelativePreviewPath } from './file-preview.mjs';
@@ -23,10 +41,12 @@ import { pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections, trae
   traeQuestionFailure, traeQuestionFrame, traeQuestionPrompt, traeQuestionReceipt } from './trae-question.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
   readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
-import { legacyLaunchFallback, nativeLaunchProfile } from './launch-options.mjs';
+import { legacyLaunchFallback, nativeLaunchProfile, validOwnerDefaultsRevision, validMachineDefaultsUpdate } from './launch-options.mjs';
 import { CoreCapabilities, coreSnapshot, unknownCoreCommand, unsupportedNodeOperation } from './node-compat.mjs';
 import { conversationAdapter, terminalCommandDraft, terminalSlash } from './conversation-adapters.mjs';
 import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-control.mjs';
+import { codexDialog, codexDialogMatchesCommand } from './codex-dialog.mjs';
+import { CodexUpdates } from './codex-update.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
 import { Failure, nodeName, readJson, secret, workbenchState, writeJson } from './state.mjs';
 import { tmuxPalette } from './theme.mjs';
@@ -52,7 +72,7 @@ const paneFormat = [
   '@workbench_direction_subowner', '@workbench_direction_complete',
   '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for',
   '@workbench_direction_host_owner', 'pane_mode', '@workbench_direction_launch_state',
-  '@workbench_sidebar_shell_for', '@workbench_direction_rename_revision', 'window_name',
+  '@workbench_sidebar_shell_for', '@workbench_direction_rename_revision', '@workbench_agent_folder', '@workbench_initial_folder', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Ordinary clients can determine the size of any window in their session.
 // Workbench's control-mode observers opt out with ignore-size.
@@ -76,8 +96,9 @@ const usageRefreshInterval = 60_000;
 const maxBytes = 384 * 1024;
 const antigravityStopScrollback = 500;
 const ttl = 20_000;
-const sidebarStates = ['blocked', 'done', 'working', 'idle'];
-const promptStates = ['idle', 'done', 'working'];
+const sidebarStates = ['blocked', 'done', 'working', 'background', 'idle'];
+const readyStates = ['idle', 'done', 'background'];
+const promptStates = [...readyStates, 'working'];
 const closeStates = ['idle', 'done'];
 const webCommands = ['model', 'permissions', 'skills'].map((name) => ({ name, label: '/' + name, description: '' }));
 const terminalModes = new Set(['copy-mode', 'view-mode']);
@@ -180,6 +201,68 @@ function promptFingerprint(text, images, settings, queueTurnId) {
   return createHash('sha256').update(JSON.stringify([text, imageFingerprint(images), model, effort, permission, queueTurnId])).digest('hex');
 }
 
+function validatePromptText(text, images) {
+  if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > 16_384
+      || /[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/.test(text)) {
+    throw new Failure(400, 'Enter a text message under 16 KB.');
+  }
+}
+
+function antigravityOwnsPane(pane, identity) {
+  return Number(pane.key?.split('.').at(-1)) === identity?.pid;
+}
+
+// A restored AGY can be the foreground job of the original pane shell.
+// Require the managed session, direct parent, controlling TTY and live
+// foreground process group. Recheck the command at the tmux write as well.
+async function ownsAntigravityInput(pane, identity, source) {
+  if (antigravityOwnsPane(pane, identity)) return true;
+  if (!source?.nativeManaged || !identity?.pid || process.platform !== 'linux') return false;
+  const owner = Number(pane.key?.split('.').at(-1));
+  if (!Number.isSafeInteger(owner) || owner < 1) return false;
+  const fields = async (pid) => {
+    const text = await readFile('/proc/' + pid + '/stat', 'utf8');
+    return text.slice(text.lastIndexOf(')') + 1).trim().split(/\s+/);
+  };
+  try {
+    const [child, parent] = await Promise.all([fields(identity.pid), fields(owner)]);
+    return Number(child[1]) === owner && Number(child[2]) === identity.pid && child[2] === child[5]
+      && child[4] !== '0' && child[4] === parent[4] && parent[5] === child[5] && await sameProcess(identity);
+  } catch { return false; }
+}
+
+function unverifiedAntigravityQueueInput() {
+  return new Failure(409, 'Workbench could not verify the Antigravity input state.', 'agy_queued_input_unverified');
+}
+
+function antigravityInputLocation(pane, screen, unattended, cursorVisible = 1, bracketed = 1) {
+  const [server, started, , owner] = pane.key.split('.');
+  const fields = '#{session_id}.#{window_id}.#{pid}.#{start_time}.#{pane_id}.#{pane_pid}'
+    + '.#{cursor_x}.#{cursor_y}.#{pane_width}.#{bracket_paste_flag}.#{cursor_flag}.#{pane_in_mode}.#{pane_dead}'
+    + (unattended ? '.#{window_active_clients}' : '');
+  const expected = [pane.session, pane.window, server, started, pane.pane, owner, screen.x, screen.cursor,
+    screen.cols, bracketed, cursorVisible, 0, 0, ...(unattended ? [0] : [])].join('.');
+  const location = '#{==:' + fields + ',' + expected + '}';
+  return unattended && pane.agyChild ? '#{&&:' + location + ',#{m/r:^agy([.]real)?$,#{pane_current_command}}}' : location;
+}
+
+function antigravityInputGuard(pane, screen, unattended, lines = unattended && antigravityIdleLines(screen)) {
+  const location = antigravityInputLocation(pane, screen, unattended);
+  if (!unattended) return location;
+  if (!lines) return '0';
+  const { input, footer, hint } = lines;
+  // Only native placeholders or their known clipped forms reach this point.
+  // The cursor probe separately verifies that the hint is absent from the editor buffer.
+  const pattern = hint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const composer = `#{==:#{C/r:^>[[:space:]]*${pattern}[[:space:]]*$},${input}}`;
+  const expectedFooter = lines.running ? '[Ee]sc to (cancel|interrupt)' : '[?] for shortcuts';
+  const idle = `#{==:#{C/r:^${expectedFooter}([[:space:]]|$)},${footer}}`;
+  const base = `#{&&:${location},#{&&:${composer},${idle}}}`;
+  if (!lines.attached) return base;
+  const receipt = `#{==:#{C/r:^[[:space:]]*▸ 📎 ${lines.attached} media attached},${input - 2}}`;
+  return `#{&&:${base},${receipt}}`;
+}
+
 const traeQueueVersions = new Set(['0.211.1', '0.221.0']);
 const traeQueueUnavailable = () => new Failure(409, 'TraeX cannot queue this draft now. Wait for the turn to finish or check the terminal.', 'trae_queue_unavailable');
 const traeComposerCanStop = (composer) => composer === 'empty' || composer === 'placeholder';
@@ -187,7 +270,7 @@ const traeComposerCanStop = (composer) => composer === 'empty' || composer === '
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
-    directionHostOwner, paneMode, launchState, sidebarShellFor, renameRevision, ...windowName] = line.split('|');
+    directionHostOwner, paneMode, launchState, sidebarShellFor, renameRevision, folder, initialFolder, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || (!includeDead && dead === '1')) return null;
   const sidebar = role === 'sidebar';
@@ -208,6 +291,7 @@ function paneFrom(line, includeDead = false) {
     ...((team || teamRole) && { teamPane: true }),
     ...(linked === '1' && { linked: true }),
     ...(hasThread(renameRevision) && { renameRevision }),
+    ...(folder && { folder }), ...(initialFolder && { initialFolder }),
     ...(hasThread(direction) && {
       direction,
       directionExpert: expert === direction,
@@ -219,11 +303,6 @@ function paneFrom(line, includeDead = false) {
     }),
     windowIndex: Number(windowIndex), index: Number(paneIndex), windowName: windowName.join('|'),
   };
-}
-
-function prependFixedPins(fixed, pins, key) {
-  const fixedKeys = new Set(fixed.map(key));
-  return [...fixed, ...pins.filter((item) => !fixedKeys.has(key(item)))];
 }
 
 // tmux escapes control bytes and backslashes as octal inside %output notifications.
@@ -306,11 +385,21 @@ async function saveUsage(snapshot) {
   return latestUsage(snapshot);
 }
 
+function kanbanCompatibilityFailure(stderr = '') {
+  if (stderr.includes('Update Workbench to read this task board with cancelled history.')) {
+    return new Failure(409, 'Reload Workbench to read this task board with cancelled history.', 'kanban_cancelled_client');
+  }
+  if (/unknown variant `cancelled`|invalid value ['"]cancelled['"]/i.test(stderr)) {
+    return new Failure(409, 'Update Workbench on the task board host to use Cancelled.', 'kanban_cancelled_unsupported');
+  }
+}
+
 export class LocalNode {
   watches = new Map();
   recentSnapshot = null;
+  queries = new Queries();
+  operations = new AgentOperations();
   recentThreads = new WeakMap();
-  recentModels = null;
   agentProcesses = new WeakMap();
   terminalCatalog = modelCatalogCache();
   terminalControls = new Set();
@@ -319,11 +408,8 @@ export class LocalNode {
   agentHistories = new WeakMap();
   agentTraeProfiles = new WeakMap();
   promptReceipts = new Map();
-  queueReads = new Map();
-  conversationGoals = new Map();
-  commandLists = new Map();
-  coreCapabilities = new CoreCapabilities((args, options) => this.coreCommand(args, options));
-  confirmationRead = null;
+  journal = new PromptJournal(workbenchState);
+  coreCapabilities = new CoreCapabilities((args, options) => this.coreCommand(args, options), this.queries);
   providerUsage = new ProviderUsage();
   refreshingUsage = null;
   refreshedUsage = null;
@@ -331,13 +417,20 @@ export class LocalNode {
   usageFailureReason = null;
   nextUsageRefresh = 0;
   history = new History();
+  codexUpdates = new CodexUpdates();
+  cliLifecycle = new CliLifecycle(this);
 
   constructor({ socket, core, usage, observeSnapshot = false, sharedTasks = false }) {
     this.socket = socket || process.env.TMUX_AGENT_WORKBENCH_TMUX_SOCKET || process.env.TMUX?.split(',')[0];
     this.core = core || 'tmux-agent-workbench';
     const socketId = createHash('sha256').update(this.socket || '').digest('hex').slice(0, 16);
+    this.stateKey = socketId;
+    this.taskBoardDirectory = join(workbenchState, 'kanban');
     this.historySourcesPath = join(workbenchState, 'direction-history-' + socketId + '.json');
     this.traeQueueReceipts = join(workbenchState, 'trae-queue-receipts');
+    if (process.platform === 'linux') this.antigravityQueue = new AntigravityQueue(
+      join(workbenchState, 'agy-message-queue-' + socketId), (...args) =>
+        this.operations.run('deliver-queued', args[0], () => this.advanceAntigravityQueue(...args)));
     this.usageCommand = usage;
     this.observeSnapshot = observeSnapshot;
     this.sharedTasks = sharedTasks;
@@ -363,7 +456,7 @@ export class LocalNode {
     return this.socket || (await this.tmux(['display-message', '-p', '#{socket_path}'])).trim();
   }
 
-  async coreCommand(args, { useTmux = true, optionalTmux = false, input, timeout = 8000 } = {}) {
+  async coreCommand(args, { useTmux = true, optionalTmux = false, input, timeout = 8000, cancelledAware = false } = {}) {
     const socket = useTmux && await this.socketPath().catch((error) => {
       if (!optionalTmux) throw error;
     });
@@ -373,6 +466,8 @@ export class LocalNode {
       TMUX_AGENT_WORKBENCH_WEB_DIR: fileURLToPath(new URL('.', import.meta.url)),
       TMUX_AGENT_WORKBENCH_NODE: process.execPath,
     };
+    if (cancelledAware) env.TMUX_AGENT_WORKBENCH_KANBAN_SCHEMA = '2';
+    else delete env.TMUX_AGENT_WORKBENCH_KANBAN_SCHEMA;
     const command = run(this.core, args, {
       env, timeout, maxBuffer: 4 * 1024 * 1024,
     });
@@ -401,6 +496,8 @@ export class LocalNode {
           throw new Failure(409, 'Update Workbench on the task board host to edit relations.');
         }
       }
+      const compatibility = kanbanCompatibilityFailure(reason);
+      if (compatibility) throw compatibility;
       if (input.mode === 'set-status' && reason?.includes('current revision')) {
         throw new Failure(409, 'The task changed. Refresh and try again.');
       }
@@ -409,16 +506,17 @@ export class LocalNode {
       }
       throw new Failure(reason ? 400 : 502, reason || 'Could not complete the shared task operation.');
     } finally {
-      if (input.mode === 'answer-confirmation') this.confirmationRead = null;
+      if (input.mode === 'answer-confirmation') this.queries.invalidate('confirmations');
     }
   }
 
-  snapshot(fresh = false, hidden = []) {
+  snapshot(fresh = false, hidden = [], sidebar = true) {
+    const args = ['snapshot', '--json'];
+    if (this.observeSnapshot) args.push('--observe');
+    if (!sidebar) return this.coreCommand(args).then((stdout) => coreSnapshot(stdout));
     const states = sidebarStates.filter((state) => hidden.includes(state));
     const key = states.join(',');
     if (!fresh && this.recentSnapshot?.key === key && this.recentSnapshot.expires > Date.now()) return this.recentSnapshot.task;
-    const args = ['snapshot', '--json'];
-    if (this.observeSnapshot) args.push('--observe');
     const task = this.coreCapabilities.snapshot(args, states);
     this.recentSnapshot = { key, expires: Date.now() + 850, task };
     return task;
@@ -449,10 +547,7 @@ export class LocalNode {
 
   executorHandoffCapabilities() {
     if (!this.sharedTasks) return {};
-    if (this.executorHandoffProbe?.until > Date.now()) return this.executorHandoffProbe.task;
-    const task = this.kanbanCall({ mode: 'handoff-capabilities' }).catch(() => ({}));
-    this.executorHandoffProbe = { task, until: Date.now() + 30_000 };
-    return task;
+    return this.queries.read('handoff', '', () => this.kanbanCall({ mode: 'handoff-capabilities' })).catch(() => ({}));
   }
 
   async supportsExecutorHandoff() {
@@ -460,14 +555,8 @@ export class LocalNode {
   }
 
   confirmationCounts() {
-    if (this.confirmationRead?.until > Date.now()) return this.confirmationRead.task;
-    const receipt = { until: Date.now() + 850 };
-    receipt.task = this.coreCommand(['web-confirmations', 'counts']).then(JSON.parse).catch((error) => {
-      if (unknownCoreCommand(error)) receipt.until = Date.now() + 30_000;
-      return null;
-    });
-    this.confirmationRead = receipt;
-    return receipt.task;
+    return this.queries.read('confirmations', '', () =>
+      this.coreCommand(['web-confirmations', 'counts']).then(JSON.parse)).catch(() => null);
   }
 
   supportsConfirmationSkip() {
@@ -478,8 +567,24 @@ export class LocalNode {
     return this.coreCapabilities.supports(['close-group'], { useTmux: false });
   }
 
-  async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose, executorHandoff, hostedSubdirections, renameAgent] = await Promise.allSettled([
+  // History, queue and settings poll together. Share only the outstanding
+  // inventory read, never a completed result or a write check. The ordinary
+  // Core snapshot excludes the asynchronously built sidebar.
+  async chatInventory(id) {
+    const { snapshot, panes, projections } = await this.queries.read('inventory', '', () =>
+      Promise.allSettled([this.snapshot(true, [], false), this.panes(true)])
+        .then(([snapshot, panes]) => ({ snapshot: snapshot.value, panes: panes.value, projections: new Map() })));
+    const agent = snapshot?.agents?.find((item) => item.instance_id === id);
+    if (!agent?.target?.pane_id || agent.stale || agent.exited || !panes) return {};
+    // Share discovery for this agent within the read. Each caller owns its
+    // pane records, and another agent or the full catalog has a distinct key.
+    if (!projections.has(id)) projections.set(id, { agents: [agent] });
+    const inventory = panes.filter((pane) => pane.pane === agent.target.pane_id).map((pane) => ({ ...pane }));
+    return { data: projections.get(id), inventory };
+  }
+
+  async workspaceInventory(fresh, hidden) {
+    const [snapshot, panes, ...capabilities] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(true),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
@@ -491,9 +596,18 @@ export class LocalNode {
       this.coreCapabilities.supports(['direction', 'add-hosted-subdirection']),
       this.coreCapabilities.supportStatus(['web-rename-agent'], { useTmux: false }),
     ]);
-    const renameSupport = renameAgent.status === 'fulfilled' ? renameAgent.value : null;
-    const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
-    const inventory = panes.status === 'fulfilled' ? panes.value : [];
+    return { data: snapshot.value, inventory: panes.value ?? [], panesAvailable: panes.status === 'fulfilled', capabilities };
+  }
+
+  async catalog(fresh = false, hidden = [], chatId) {
+    const chatOnly = chatId !== undefined;
+    const { data, inventory, panesAvailable, capabilities = [] } = chatOnly
+      ? await this.chatInventory(chatId) : await this.workspaceInventory(fresh, hidden);
+    if (chatOnly && !data) return { agents: [] };
+    const [palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose,
+      executorHandoff, hostedSubdirections, renameAgent] = capabilities;
+    const renameSupport = renameAgent?.value ?? null;
+    const confirmationCounts = confirmations?.value ?? null;
     const live = inventory.filter((pane) => !pane.dead);
     const liveSessions = new Set(live.map((pane) => pane.session));
     const raw = live.filter((pane) => pane.key);
@@ -501,7 +615,6 @@ export class LocalNode {
     for (const { session, dead, key } of inventory) {
       if (dead && (key || !retained.has(session))) retained.set(session, key);
     }
-    const data = snapshot.status === 'fulfilled' ? snapshot.value : null;
     const sidebar = data?.sidebar;
     const byPane = new Map(raw.map((pane) => [pane.pane, pane]));
     const byLocation = new Map(raw.map((pane) => [pane.session + '/' + pane.pane, pane]));
@@ -520,7 +633,7 @@ export class LocalNode {
     const experts = new Set(sidebarRows.filter((item) => item.expert).map((item) => item.id));
     const workers = new Map(sidebarRows.filter((item) => item.worker?.direction).map(({ id, worker }) => [id, worker]));
     const directionSessions = new Map(raw.filter((pane) => isDirectionOwner(null, pane)).map((pane) => [pane.session, pane.direction]));
-    const movable = agentMove.status === 'fulfilled' && agentMove.value;
+    const movable = agentMove?.value;
     const windowAgents = new Map();
     if (movable) {
       for (const agent of data?.agents || []) {
@@ -558,7 +671,7 @@ export class LocalNode {
       const direction = location?.direction;
       const expert = direction ? location.directionExpert : experts.has(agent.instance_id);
       const manualTitle = direction && agent.direction_manual_title;
-      const title = manualTitle || (expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind);
+      const title = manualTitle || (target.folder && target.windowName) || (expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind);
       const worker = direction && !expert && !agent.exited && !agent.stale
         && (workers.get(agent.instance_id) || (directionSessions.has(location.session)
           && { direction: true, title: agent.thread_name?.trim() || title }));
@@ -576,6 +689,7 @@ export class LocalNode {
         ...(worker && { worker: manualTitle ? { ...worker, title: manualTitle } : worker }),
         ...(direction && { canRename: renameSupport === true && observedProcess && !agent.exited && !agent.stale
           && !agent.relay_focus && !location.launchPending && location.window === agent.target.window_id }),
+        ...(agent.background_tasks > 0 && { backgroundTasks: agent.background_tasks }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         ...(!agent.exited && !agent.stale && needsHookReview(agent) ? { blockedReason: 'hook_review' }
           : !agent.exited && !agent.stale && needsTraeSignIn(agent) ? { blockedReason: 'authentication' }
@@ -588,7 +702,7 @@ export class LocalNode {
         }),
         structured: Boolean(thread), chat: terminalChat || (hookThread && (Boolean(thread) || observedProcess)),
         ...(terminalChat && { conversation: 'terminal' }),
-        ...(adapter && { chatFeatures: adapter.features }),
+        ...(adapter && { chatFeatures: { ...adapter.features, ...(adapter.lifecycle && { cliLifecycle: true }) } }),
         ...(confirmationThread && confirmationCounts && {
           confirmationThread, confirmationCount: confirmationCounts[confirmationThread] || 0,
         }),
@@ -644,10 +758,10 @@ export class LocalNode {
         agent.structured = true;
       }
     }
-    for (const agent of agents) {
+    await Promise.all(agents.map(async (agent) => {
       const session = conversationAdapter(agent.kind)?.session;
       const source = this.agentHistories.get(agent);
-      if (source?.socket && source.id === agent.thread) {
+      if ((source?.socket || source?.nativeManaged) && source.id === agent.thread) {
         const taskThread = workflowThread(agent.kind, source.id);
         if (taskThread) {
           agent.taskThread = taskThread;
@@ -660,8 +774,30 @@ export class LocalNode {
       const features = session?.features?.(source);
       if (features) agent.chatFeatures = { ...agent.chatFeatures, ...features };
       if (this.traeQueueExecutable(agent)) agent.chatFeatures = { ...agent.chatFeatures, queue: true };
+      if (this.antigravityQueueSource(agent)) {
+        agent.chatFeatures = { ...agent.chatFeatures, queue: true, queueWhenIdle: true, queueFenced: true, queueSteering: Boolean(source.nativeManaged),
+          nativeSteering: Boolean(source.nativeManaged && this.journal.available()),
+          queueImages: true, queueNeedsOwner: !await ownsAntigravityInput(agent.pane, this.agentProcesses.get(agent), source) };
+      }
+      if (source?.format === 'antigravity' && source.nativeManaged && !agent.blockedReason) {
+        const live = await readAntigravitySidecar({ kind: agent.kind, process: this.agentProcesses.get(agent),
+          target: { pane_id: agent.pane.pane } }, this.env);
+        if (live?.managed && !live.resumeMismatch && !live.resumePermissionPending && live.status.approvalPending
+            && (live.workbenchId ?? live.id) === agent.thread) {
+          agent.state = 'blocked';
+          agent.blockedReason = 'agy_terminal_approval';
+        } else if (agent.state === 'working' && live?.managed && live.idle && live.status.inputReady !== false
+            && !live.resumeMismatch && !live.resumePermissionPending && !agent.stale && !agent.exited
+            && (live.workbenchId ?? live.id) === agent.thread && !agent.pane.inMode) {
+          // A background pane's last screen sample can predate the end of
+          // the turn. Resolve only conflicting observations, without polling.
+          // Submission still revalidates the live process and editor.
+          const screen = await this.agentScreen(agent.pane).catch(() => null);
+          if (screen?.bracketed && screen.cursorVisible === true && antigravityIdleLines(screen)) agent.state = 'idle';
+        }
+      }
       if (session?.required && !source) agent.chat = false;
-    }
+    }));
     const sources = agents.flatMap((agent) => {
       const source = this.agentHistories.get(agent);
       if (!agent.direction || !source) return [];
@@ -673,6 +809,7 @@ export class LocalNode {
       return hasThread(agent.thread) && archived ? [[agent.thread, { kind: agent.kind, source: archived }]] : [];
     });
     if (sources.length) this.rememberHistorySources(sources);
+    if (chatOnly) return { agents };
     const sessions = (data?.sessions || []).map((session) => {
       const id = session.session_id;
       const pane = byLocation.get(id + '/' + session.last_active_pane_id) || raw.find((pane) => pane.session === id);
@@ -692,30 +829,25 @@ export class LocalNode {
         pane,
       };
     });
-    const fixedExperts = agents.filter((agent) => agent.direction && isDirectionOwner(agent) && !agent.exited && !agent.stale
-      && agent.session === 'Inbox');
-    const fixedWindows = new Set(fixedExperts.map((agent) => agent.pane.window));
-    for (const agent of agents) {
-      if (fixedWindows.has(agent.pane.window)) agent.fixedPin = true;
-    }
     const pinnedAgents = (await Promise.all((sidebar?.pinnedAgents || []).map(async (card) => {
       const agent = agents.find((entry) => entry.id === card.agent);
       const pane = agent?.pane || byLocation.get(card.session + '/' + card.pane)
         || raw.find((target) => target.session === card.session && target.window === card.window);
       const session = sessions.find(({ id }) => id === card.session)?.title;
-      // Older cores include a synthetic Retrospective pin without an order key.
-      if (session === 'Retrospective' && isDirectionOwner(agent) && !card.orderKey && !card.assistant
+      // Older cores include synthetic Inbox/Retrospective pins without an order key.
+      if (['Inbox', 'Retrospective'].includes(session) && isDirectionOwner(agent) && !card.orderKey && !card.assistant
           && (await this.tmux(['show-option', '-wqv', '-t', pane.window, '@agent_focus']).catch(() => '')).trim() !== '1') return null;
       return {
         id: agent?.id || card.window, title: agent?.title || card.title, pane,
         ...(pane && card.orderKey && { pinOrderKey: card.orderKey }),
         ...(agent?.worker && { worker: agent.worker }),
-        ...(agent?.fixedPin && { fixedPin: true }),
         ...(agent?.directionMemberKind && { directionMemberKind: agent.directionMemberKind }),
-        state: (agent && (isDirectionOwner(agent) || agent.blockedReason || agent.conversation)) ? agent.state : card.state,
+        ...(agent?.backgroundTasks && { backgroundTasks: agent.backgroundTasks }),
+        state: (agent && (agent.backgroundTasks || isDirectionOwner(agent) || agent.blockedReason || agent.conversation)) ? agent.state : card.state,
         ...(agent?.blockedReason && { blockedReason: agent.blockedReason }),
         kind: agent?.kind || 'shell', session,
         structured: agent?.structured, chat: agent?.chat, conversation: agent?.conversation, canClose: agent?.canClose, thread: agent?.thread,
+        ...(agent?.chatFeatures && { chatFeatures: agent.chatFeatures }),
         assistant: card.assistant, completion: agent?.completion,
         expert: agent?.expert, canMove: agent?.canMove,
         canRename: agent?.canRename, manualTitle: agent?.manualTitle,
@@ -724,17 +856,16 @@ export class LocalNode {
         direction: agent?.direction,
       };
     }))).filter(Boolean);
-    const fixedPins = fixedExperts.map((agent) => pinnedAgents.find((item) => item.id === agent.id) || agent);
     const terminals = agents.filter(({ pane }) => !pane.owned)
       .map((agent) => ({ pane: agent.pane, title: agent.title, session: agent.session, kind: agent.kind }));
     terminals.push(...raw.filter(({ owned }) => owned).map((pane) => ({ pane, title: 'Shell ' + pane.pane, kind: 'shell' })));
     const catalog = {
       agents, sessions, terminals,
-      pinnedAgents: prependFixedPins(fixedPins, pinnedAgents, (agent) => agent.pane?.window || agent.id),
+      pinnedAgents,
       ...(typeof sidebar?.sharedPinOrder === 'boolean' && { sharedPinOrder: sidebar.sharedPinOrder }),
-      snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
+      snapshotAvailable: Boolean(data) && panesAvailable,
       agentRename: renameSupport,
-      imagePrompts: true, agentSessionCreation: true, terminalSessionCreation: true, chatSpeed: true, chatQueue: true,
+      imagePrompts: true, agentSessionCreation: true, agentGoalCreation: true, terminalSessionCreation: true, chatSpeed: true, chatQueue: true,
       chatInputReadiness: true,
       ...(executorHandoff.status === 'fulfilled' && executorHandoff.value && { executorHandoff: 1 }),
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
@@ -807,33 +938,50 @@ export class LocalNode {
     return {};
   }
 
-  async executorCloseCandidates(since) {
-    return JSON.parse(await this.coreCommand(['web-executor-close-candidates', '--since', String(since)]));
+  async executorCloseCandidates(since, forceThread) {
+    return JSON.parse(await this.coreCommand(['web-executor-close-candidates', '--since', String(since),
+      ...(forceThread ? ['--force-thread', forceThread] : [])]));
   }
 
   async recoverExecutorClose() {
     await this.coreCommand(['web-executor-auto-close', '--recover']);
   }
 
-  async autoCloseExecutor({ pane, ...request }) {
+  async #executorCloseCommand(request, inspect = false) {
     if (this.terminalControls.has(request.key) || [...this.watches.values()].some((watch) => watch.pane.key === request.key)) {
       throw new Failure(409, 'The Executor terminal is being viewed or has input control.');
     }
-    this.terminalControls.add(request.key);
+    if (!inspect) this.terminalControls.add(request.key);
     try {
       return JSON.parse(await this.coreCommand(['web-executor-auto-close'], {
-        input: JSON.stringify({ ...request, pane }), timeout: 14_000,
+        input: JSON.stringify(inspect ? { ...request, manual: true, inspectForce: true } : request), timeout: 14_000,
       }));
     } catch (error) {
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench(?:-core)?: /, '');
       if (!error.killed && typeof error.code === 'number' && reason) {
-        throw new Failure(409, reason.split('\n')[0].slice(0, 220));
+        if (inspect && reason.includes('unknown field `inspectForce`')) return {};
+        const message = reason.split('\n')[0].slice(0, 220);
+        const code = message.startsWith('Another process is outside the verified Executor') ? 'executor_force_other_processes'
+          : message === 'Codex still has queued work.' ? 'executor_force_queued'
+          : message.startsWith('The Executor still has a live sub-Agent.') ? 'executor_force_subagent' : undefined;
+        throw new Failure(409, message, code);
       }
+      if (inspect) throw new Failure(503, 'Workbench could not inspect the Executor processes.');
       throw new Failure(503, 'The close reply was lost. Workbench will verify the original pane before updating history.', 'executor_close_uncertain');
     } finally {
-      this.terminalControls.delete(request.key);
-      this.recentSnapshot = null;
+      if (!inspect) {
+        this.terminalControls.delete(request.key);
+        this.recentSnapshot = null;
+      }
     }
+  }
+
+  reviewExecutorForce(request) {
+    return this.#executorCloseCommand(request, true);
+  }
+
+  autoCloseExecutor(request) {
+    return this.operations.run('auto-close', { pane: request.key }, () => this.#executorCloseCommand(request));
   }
 
   async renameAgent(input) {
@@ -923,11 +1071,72 @@ export class LocalNode {
     return JSON.parse(stored);
   }
 
+  async orderAgentWindow({ agent, pane, relative, before }) {
+    const catalog = await this.catalog(true);
+    const pins = new Set(catalog.pinnedAgents.map((item) => item.pane?.window));
+    const invalid = () => new Failure(409, 'The Agent windows changed. Refresh and try again.', 'window_order_changed');
+    if (!catalog.snapshotAvailable || catalog.catalogStale || typeof before !== 'boolean') throw invalid();
+    const live = catalog.agents.filter((item) => item.pane && !item.exited && !item.stale
+      && !item.pane.linked && !item.pane.teamPane && !item.pane.launchPending && !pins.has(item.pane.window));
+    const source = live.find((item) => item.id === agent && item.pane.key === pane)?.pane;
+    const target = live.find((item) => item.id === relative?.agent && item.pane.key === relative.pane)?.pane;
+    if (!source || !target || source.session !== target.session || source.window === target.window) throw invalid();
+    const windows = new Map(live.filter((item) => item.pane.session === source.session)
+      .map(({ pane }) => [pane.window, pane]));
+    const slots = [...windows.values()].sort((a, b) => a.windowIndex - b.windowIndex);
+    await orderWindows((args) => this.tmux(args), placePin(slots,
+      { source: source.window, target: target.window, before }, (p) => p.window));
+    this.recentSnapshot = null;
+    return {};
+  }
+
   async movePinnedAgent({ active, source, target, before }) {
     await this.coreCommand(['sidebar-pin-order', 'move', '--active', JSON.stringify(active),
       '--source', source, '--target', target, '--before', String(before)]);
     this.recentSnapshot = null;
+    // Pins span sessions. Mirror their relative order within the moved
+    // window's session without moving windows into a different session.
+    const { pinnedAgents } = await this.catalog(true);
+    const moved = pinnedAgents.find((pin) => pin.pinOrderKey === source)?.pane;
+    if (moved && !moved.linked) {
+      const peers = pinnedAgents.filter(({ pane }) => pane?.session === moved.session && !pane.linked);
+      await orderWindows((args) => this.tmux(args), peers.map(({ pane }) => pane));
+      this.recentSnapshot = null;
+    }
     return {};
+  }
+
+  async switchAgent(input, commit = false, handoff = false) {
+    const { agent, pane: key, provider, requestId, review, profileReview, model } = input;
+    const identity = await this.pane(key);
+    const target = { agent, key, pane: identity.pane };
+    const request = commit ? { action: 'switch', input: { target, provider, requestId, review, profileReview,
+      ...(model && { model }),
+      ...(handoff && { handoffProtocol: 1 }) } }
+      : { action: 'options', target };
+    try {
+      const result = JSON.parse(await this.coreCommand(['web-switch-agent'], {
+        input: JSON.stringify(request), timeout: commit ? 45_000 : 22_000,
+      }));
+      if (result.paneId || result.setupPaneId) {
+        const panes = await this.panes();
+        const replacement = panes.find(({ pane }) => pane === (result.paneId || result.setupPaneId));
+        if (result.paneKey && replacement?.key !== result.paneKey) {
+          throw new Failure(409, 'The new Agent is starting. Refresh the Agent list.');
+        }
+        return { ...result, pane: replacement };
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof Failure) throw error;
+      if (unknownCoreCommand(error) || handoff && error.stderr?.includes('unknown field `handoffProtocol`')) {
+        throw unsupportedNodeOperation();
+      }
+      const message = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      throw new Failure(message ? 409 : 502, message || 'Could not verify the switch. Refresh the Agent list.', 'agent_switch_unverified');
+    } finally {
+      if (commit) this.recentSnapshot = null;
+    }
   }
 
   async coreLaunchOptions() {
@@ -937,8 +1146,25 @@ export class LocalNode {
   async launchOptions({ target }) {
     const options = await this.coreLaunchOptions();
     if (target === 'executor-defaults') return { directionExecutorDefaults: options.directionExecutorDefaults,
-      agentTeamDispatch: options.agentTeamDispatch };
-    return this.launchCatalog(options, target);
+      agentTeamDispatch: options.agentTeamDispatch, providers: options.providers };
+    const { machineCliDefaults, ...catalog } = options;
+    if (target === 'machine-defaults') return { machineCliDefaultsProtocol: 1, machineCliDefaults, providers: catalog.providers };
+    const result = await this.launchCatalog(catalog, target);
+    return target === 'direction' && machineCliDefaults ? { ...result, directionOwnerDefaults: true,
+      ownerDefault: machineCliDefaults.owner || { error: machineCliDefaults.error } } : result;
+  }
+
+  async setMachineCliDefault({ role, revision, cli, mode }) {
+    if (!validMachineDefaultsUpdate({ role, revision, cli, mode })) throw new Failure(400, 'Invalid machine CLI default.');
+    const args = role === 'permission' ? ['agent-permission', '--mode=' + mode]
+      : ['direction-cli-defaults', role, ...(cli === null ? ['clear'] : ['set', '--cli=' + cli])];
+    try {
+      return JSON.parse(await this.coreCommand([...args, '--revision=' + revision]));
+    } catch (error) {
+      if (unknownCoreCommand(error)) throw new Failure(409, 'Update the Workbench Connector and Core on this machine.');
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      throw new Failure(409, reason || 'Could not save this machine’s CLI default.');
+    }
   }
 
   async launchProfile(profile, target, legacyExecutor = false) {
@@ -972,15 +1198,21 @@ export class LocalNode {
     return args;
   }
 
-  async launch({ session, pane, newSession, role, profile, requestId, scene }) {
-    const options = await this.launchProfile(profile, role === undefined ? 'agent' : role === LaunchRole.Executor ? 'executor' : 'managed',
-      role === LaunchRole.Executor);
+  async launch({ session, pane, newSession, goal, role, profile, requestId, scene, ownerDefaultsRevision }) {
+    if (goal !== undefined && (role !== LaunchRole.Direction || typeof goal !== 'string'
+        || !goal.trim() || goal.length > 16_384 || goal.includes('\0'))) throw new Failure(400, 'Enter a valid Agent goal.');
+    if (ownerDefaultsRevision !== undefined && (role !== LaunchRole.Direction || profile !== undefined
+        || !validOwnerDefaultsRevision(ownerDefaultsRevision))) throw new Failure(400, 'Invalid Owner default revision.');
+    const options = ownerDefaultsRevision !== undefined ? ['--owner-defaults-revision=' + ownerDefaultsRevision]
+      : await this.launchProfile(profile, role === undefined ? 'agent' : role === LaunchRole.Executor ? 'executor' : 'managed',
+        role === LaunchRole.Executor);
     if (scene !== undefined && (role !== LaunchRole.Executor || !validDispatchScene(scene))) {
       throw new Failure(400, 'Choose a valid Executor scene.');
     }
     if (role === LaunchRole.Direction) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
-      return this.launchDirection(['create', '--name', newSessionName(newSession), ...options]);
+      return this.launchDirection(['create', '--name', newSessionName(newSession), ...options,
+        ...(goal ? ['--goal-stdin', '--folder', folderForGoal(goal)] : [])], undefined, goal?.trim());
     }
     if (role !== undefined && (role !== LaunchRole.Executor || newSession !== undefined)) throw new Failure(400, 'Invalid Agent role.');
     if (newSession !== undefined) {
@@ -1009,13 +1241,14 @@ export class LocalNode {
     return this.launchFrom(live, options);
   }
 
-  async launchDirection(args, session) {
+  async launchDirection(args, session, input) {
     let result;
     try {
-      result = JSON.parse(await this.coreCommand(['direction', ...args], { timeout: 95_000 }));
+      result = JSON.parse(await this.coreCommand(['direction', ...args], { timeout: 95_000, input }));
     } catch (error) {
       if (/duplicate session:/m.test(error.stderr || '')) throw new Failure(409, 'A tmux Session with that name already exists.');
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      if (reason?.includes("machine's Owner default changed")) throw new Failure(409, reason);
       throw new Failure(502, reason || 'Could not start the Agent. Check the machine before trying again.');
     } finally {
       this.recentSnapshot = null;
@@ -1119,6 +1352,21 @@ export class LocalNode {
         && item.direction === direction && directionMemberKind(null, item) === DirectionMemberKind.SubdirectionOwner);
       return { pane: pane || null, paneId: result.pane,
         ...(result.launchReceipt == null ? {} : { launchReceipt: result.launchReceipt }) };
+    } finally {
+      this.recentSnapshot = null;
+    }
+  }
+
+  async moveAgentFolder({ agent, pane, source, folder }) {
+    const target = await this.pane(pane);
+    if (target.session !== source || target.linked || target.teamPane || target.launchPending) {
+      throw new Failure(409, 'Refresh the list and choose an independent Agent window.');
+    }
+    try {
+      return JSON.parse(await this.coreCommand(['direction', 'move-to-folder', '--pane', target.pane,
+        '--key', pane, '--agent', agent, '--source', source, '--folder', folder]));
+    } catch (error) {
+      throw new Failure(409, error.stderr?.trim() || 'Could not move the Agent. Refresh and try again.');
     } finally {
       this.recentSnapshot = null;
     }
@@ -1239,6 +1487,11 @@ export class LocalNode {
     }
     if (indexed?.kind === kind) {
       if (conversationAdapter(kind)?.history !== 'trae') {
+        if (kind === 'pi') {
+          const source = archivedPiSource(indexed.source, thread);
+          if (!source) throw new Failure(404, 'Archived history is unavailable.');
+          return source;
+        }
         return archivedAcpSource(indexed.source, thread, kind) || indexed.source;
       }
       const resolved = await archivedTraeSource(thread, indexed.source).catch(() => null);
@@ -1264,8 +1517,8 @@ export class LocalNode {
     return { ...page, taskThread: workflowThread(kind, thread) };
   }
 
-  async transcript(agentId, before, thread, includeSkills) {
-    const entry = (await this.catalog(true)).agents.find((item) => item.id === agentId && item.chat);
+  async transcript(agentId, before, thread, includeSkills, receiptId) {
+    const entry = (await this.catalog(true, [], agentId)).agents.find((item) => item.id === agentId && item.chat);
     if (!entry) throw new Failure(404, 'No structured history for this running agent.');
     if (thread && !matchesThread(entry, thread)) throw new Failure(409, 'The active thread changed. Reopen the agent.');
     if (!entry.thread) return { messages: [], before: null };
@@ -1274,6 +1527,19 @@ export class LocalNode {
       const history = conversationAdapter(entry.kind)?.session;
       if (source && history?.page) {
         const page = await history.page(source, before > 0 ? before : undefined);
+        if (!before && source.format === 'antigravity') {
+          const state = isAbsolute(this.env.XDG_STATE_HOME || '') ? join(this.env.XDG_STATE_HOME, 'tmux-agent-workbench') : workbenchState;
+          const { latest, pending, receipt } = await readAntigravityQuestionState(source, receiptId).catch(() => ({}));
+          const lookup = (id) => readAntigravityQuestionAttempt(state, source.id, id).catch(() => ({ id }));
+          const attempt = (receiptId || latest) && await lookup(receiptId || latest);
+          const pendingAttempt = pending && (pending.id === (receiptId || latest) ? attempt : await lookup(pending.id));
+          if (receipt) page.questionReceipt = receipt;
+          if (attempt) page.questionAttempt = { id: attempt.id, receipt: attempt.receipt };
+          if (pending && !pendingAttempt) {
+            const question = await this.observeAntigravityQuestion(entry, pending).catch(() => null);
+            if (question) page.question = question.prompt;
+          }
+        }
         return entry.taskThread ? { ...page, taskThread: entry.taskThread } : page;
       }
       if (['trae', 'trae-canonical'].includes(source?.format)) {
@@ -1308,14 +1574,273 @@ export class LocalNode {
     return completionSummary(await this.history.page(thread, undefined, { withCompletedReply: true }), completedAt);
   }
 
-  async chatAgent(agentId, thread, paneKey, fresh = true) {
-    const entry = (await this.catalog(fresh)).agents.find((item) => item.id === agentId && item.chat);
+  async chatAgent(agentId, thread, paneKey, fullCatalog = true) {
+    const catalog = fullCatalog ? await this.catalog(true) : await this.catalog(true, [], agentId);
+    const entry = catalog.agents.find((item) => item.id === agentId && item.chat);
     if (!entry || !matchesThread(entry, thread) || entry.pane.key !== paneKey) {
       throw new Failure(409, 'The active thread changed. Reopen the agent.');
     }
     const process = this.agentProcesses.get(entry);
     if (process && !await sameProcess(process)) throw new Failure(409, 'The Agent is no longer running.');
     return entry;
+  }
+
+  async runAntigravityQuestionCommand(pane, condition, written, skipped) {
+    // A condition can contain the user’s displayed answers. Keep it out of
+    // process arguments, errors and shell expansion.
+    const command = ['if-shell', '-F', '-t', pane, condition, written, skipped]
+      .map((part) => "'" + part.replaceAll("'", "'\\''") + "'").join(' ') + '\n';
+    const child = spawn('tmux', this.arguments(['source-file', '-']), {
+      env: this.env, stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    let output = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stdin.on('error', () => {});
+    const closed = once(child, 'close');
+    child.stdin.end(command);
+    const timeout = setTimeout(() => child.kill(), 4000);
+    try {
+      const [code] = await closed;
+      if (code !== 0) throw changedAntigravityQuestion();
+      return output.trim();
+    } finally { clearTimeout(timeout); }
+  }
+
+  async antigravityQuestionProcess(entry) {
+    const identity = this.agentProcesses.get(entry);
+    if (process.platform !== 'linux' || identity?.pid !== Number(entry.pane.key.split('.')[3])
+        || !await sameProcess(identity)) return null;
+    const proc = '/proc/' + identity.pid;
+    const [state, executable, argv, binary, input] = await Promise.all([
+      readFile(proc + '/stat', 'utf8').catch(() => ''),
+      readlink(proc + '/exe').catch(() => ''),
+      readFile(proc + '/cmdline', 'utf8').catch(() => ''),
+      stat(proc + '/exe').catch(() => null),
+      readlink(proc + '/fd/0').catch(() => ''),
+    ]);
+    const fields = state.slice(state.lastIndexOf(')') + 1).trim().split(/\s+/);
+    const [, , group, , tty, foreground] = fields;
+    const ticks = Number(fields[19]);
+    const invocation = argv.split('\0', 1)[0];
+    if (Number(group) !== identity.pid || foreground !== group || !tty || tty === '0' || !Number.isSafeInteger(ticks)
+        || identity.proc_start_ticks !== undefined && identity.proc_start_ticks !== ticks
+        || !binary || !/^\/dev\/pts\/\d+$/u.test(input)
+        || !matchesAntigravityInvocation(executable, invocation)) return null;
+    return { ...identity, proc_start_ticks: ticks, command: basename(invocation), executable, tty: input,
+      executableDevice: binary.dev, executableInode: binary.ino };
+  }
+
+  async observeAntigravityQuestion(entry, pending, identity) {
+    if (!pending || entry.pane.inMode) return null;
+    const screen = await this.agentScreen(entry.pane, undefined, 0, false, true);
+    const current = await this.antigravityQuestionProcess(entry);
+    if (!current || screen.foreground !== current.command || screen.synchronized !== '0' || screen.tty !== current.tty
+        || (identity && (!sameProcessFingerprint(current, identity) || current.executable !== identity.executable
+          || current.executableDevice !== identity.executableDevice || current.executableInode !== identity.executableInode))) return null;
+    return readAntigravityQuestionScreen(screen, pending);
+  }
+
+  async answerAntigravityQuestion({ agent, thread, pane: key, question, revision, action }) {
+    const digest = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value);
+    if (!hasThread(thread) || !digest(question) || !digest(revision) || typeof action?.kind !== 'string') {
+      throw new Failure(400, 'Invalid Antigravity question action.');
+    }
+    const entry = await this.chatAgent(agent, thread, key);
+    const source = this.agentHistories.get(entry);
+    if (entry.kind !== 'antigravity' || entry.thread !== thread || source?.format !== 'antigravity'
+        || this.terminalControls.has(key)) throw changedAntigravityQuestion();
+    const identity = await this.antigravityQuestionProcess(entry);
+    if (!identity || this.terminalControls.has(key)) throw changedAntigravityQuestion();
+    this.terminalControls.add(key);
+    try {
+      const state = isAbsolute(this.env.XDG_STATE_HOME || '') ? join(this.env.XDG_STATE_HOME, 'tmux-agent-workbench') : workbenchState;
+      return await withAntigravityInput(state, identity, async () => {
+        const previous = await readAntigravityQuestionAttempt(state, source.id, question);
+        if (previous) {
+          const { receipt } = await readAntigravityQuestionState(source, question);
+          if (action.kind === 'confirm' && action.token === previous.token && receipt?.digest
+              && receipt.digest === previous.receipt) return { question: null, receipt };
+          throw unconfirmedAntigravityQuestion();
+        }
+        let releaseAttempt;
+        const observe = async () => {
+          const current = await this.chatAgent(agent, thread, key);
+          const verifiedSource = this.agentHistories.get(current);
+          if (verifiedSource?.filename !== source.filename || current.pane.session !== entry.pane.session
+              || current.pane.window !== entry.pane.window) throw changedAntigravityQuestion();
+          const { pending } = await readAntigravityQuestionState(source);
+          if (pending?.id !== question) throw changedAntigravityQuestion();
+          const frame = await this.observeAntigravityQuestion(current, pending, identity);
+          if (!frame?.prompt.writable) throw changedAntigravityQuestion();
+          return frame;
+        };
+        let view = await observe();
+        if (view.prompt.revision !== revision) throw changedAntigravityQuestion();
+        const guard = (seen) => {
+          const location = antigravityInputLocation(entry.pane, seen.screen, true, seen.typing ? 1 : 0);
+          return antigravityQuestionGuard(seen, location, identity.command);
+        };
+        const unchanged = async () => {
+          const current = await observe();
+          if (current.prompt.revision !== view.prompt.revision) throw changedAntigravityQuestion();
+          return current;
+        };
+        const press = async (keyName, reviewed) => {
+          let current = await unchanged();
+          if (reviewed) {
+            releaseAttempt = await claimAntigravityQuestionAttempt(state, source.id, question, reviewed);
+            if (!releaseAttempt) throw unconfirmedAntigravityQuestion();
+            try { current = await unchanged(); }
+            catch (error) {
+              await releaseAttempt();
+              releaseAttempt = null;
+              throw error;
+            }
+          }
+          const sent = await this.runAntigravityQuestionCommand(entry.pane.pane, guard(current),
+            'send-keys -t ' + entry.pane.pane + ' ' + keyName + ' ; display-message -p question-action-sent',
+            'display-message -p question-action-skipped');
+          if (sent === 'question-action-sent') return;
+          if (reviewed && sent === 'question-action-skipped') {
+            await releaseAttempt();
+            releaseAttempt = null;
+          }
+          throw releaseAttempt ? unconfirmedAntigravityQuestion() : changedAntigravityQuestion();
+        };
+        const waitFor = async (accept) => {
+          const until = Date.now() + 2100;
+          do {
+            const current = await observe().catch((error) => {
+              if (error.code !== 'agy_question_changed') throw error;
+              return null;
+            });
+            if (current && accept(current)) return current;
+            await delay(35);
+          } while (Date.now() < until);
+          throw changedAntigravityQuestion();
+        };
+        const move = async (keyName, index) => {
+          await press(keyName);
+          view = await waitFor((current) => !current.typing && current.prompt.index === index);
+        };
+        const focus = async (index) => {
+          while (view.focus !== index) {
+            const delta = view.focus < index ? 1 : -1;
+            const expected = view.focus + delta;
+            const step = view.prompt.index;
+            const prior = JSON.stringify(observedAntigravityQuestionAnswer(view));
+            await press(delta > 0 ? 'Down' : 'Up');
+            view = await waitFor((current) => !current.typing && current.prompt.index === step && current.focus === expected);
+            if (JSON.stringify(observedAntigravityQuestionAnswer(view)) !== prior) throw changedAntigravityQuestion();
+          }
+        };
+        const review = async (answer) => {
+          const { index, total } = view.prompt;
+          const intended = antigravityQuestionAnswer(view, answer);
+          if (index + 1 !== total || view.typing && total > 1) throw changedAntigravityQuestion();
+          const frame = observedAntigravityQuestionAnswer(view);
+          const items = new Array(total);
+          while (view.prompt.index > 0) {
+            await move('Left', view.prompt.index - 1);
+            items[view.prompt.index] = observedAntigravityQuestionAnswer(view);
+          }
+          while (view.prompt.index < index) {
+            await move('Right', view.prompt.index + 1);
+            const old = items[view.prompt.index] ?? frame;
+            if (JSON.stringify(observedAntigravityQuestionAnswer(view)) !== JSON.stringify(old)) throw changedAntigravityQuestion();
+          }
+          items[index] = intended;
+          return antigravityQuestionReview(question, items, answer, identity);
+        };
+        const submitKey = async (answer) => {
+          const { index, options, multiSelect } = view.prompt;
+          // Validate again after the review has returned to the final step.
+          antigravityQuestionAnswer(view, answer);
+          if (answer.kind === 'skip') return 'Escape';
+          if (typeof answer.text === 'string') {
+            if (!view.typing) {
+              await focus(options.length);
+              if (view.enter !== 'Write-in') throw changedAntigravityQuestion();
+              await press('Enter');
+              view = await waitFor((current) => current.typing && current.prompt.index === index);
+            }
+            if (view.prompt.draft && view.prompt.draft !== answer.text) throw changedAntigravityQuestion();
+            if (!view.prompt.draft) {
+              await this.paste(entry.pane, Buffer.from(answer.text), { bracketed: true, check: unchanged, guardInput: guard });
+              const rendered = (text) => text.replace(/\s+/gu, ' ').trim();
+              view = await waitFor((current) => current.typing && current.prompt.index === index
+                && rendered(current.prompt.draft) === rendered(answer.text));
+            }
+          } else if (multiSelect) {
+            if (view.focus >= options.length) await focus(0);
+          } else await focus(answer.option);
+          if (!['Select', 'Submit', 'Submit All'].includes(view.enter)) throw changedAntigravityQuestion();
+          return 'Enter';
+        };
+        const { index, total, controls, options } = view.prompt;
+        const final = index + 1 === total;
+        switch (action.kind) {
+          case 'review': {
+            const reviewed = await review(action.answer);
+            return { question: view.prompt, review: reviewed };
+          }
+          case 'confirm': {
+            if (!digest(action.token)) throw changedAntigravityQuestion();
+            const reviewed = await review(action.answer);
+            if (reviewed.token !== action.token) throw changedAntigravityQuestion();
+            const keyName = await submitKey(action.answer);
+            try {
+              const current = antigravityQuestionAnswer(view, action.answer, true);
+              if (JSON.stringify(current) !== JSON.stringify(reviewed.items.at(-1))) throw changedAntigravityQuestion();
+              await press(keyName, reviewed);
+              const until = Date.now() + 7000;
+              do {
+                const { receipt } = await readAntigravityQuestionState(source, question);
+                if (receipt?.id === question) {
+                  if (receipt.digest === reviewed.receipt) return { question: null, receipt };
+                  throw unconfirmedAntigravityQuestion();
+                }
+                await delay(100);
+              } while (Date.now() < until);
+            } catch (error) {
+              if (!releaseAttempt) throw error;
+              throw unconfirmedAntigravityQuestion();
+            }
+            throw unconfirmedAntigravityQuestion();
+          }
+          case 'back':
+            if (!controls.back) throw changedAntigravityQuestion();
+            await move(view.typing ? 'Escape' : 'Left', index - (view.typing ? 0 : 1));
+            break;
+          case 'next':
+            if (!controls.next) throw changedAntigravityQuestion();
+            await move('Right', index + 1);
+            break;
+          case 'toggle': {
+            const option = action.option;
+            if (!controls.toggle || !Number.isSafeInteger(option) || option < 0 || option >= options.length) throw changedAntigravityQuestion();
+            await focus(option);
+            const before = view.prompt.selected.includes(option);
+            await press('Space');
+            view = await waitFor((current) => !current.typing && current.prompt.index === index &&
+              current.prompt.selected.includes(option) !== before);
+            break;
+          }
+          case 'skip':
+          case 'submit':
+            if (final) throw changedAntigravityQuestion();
+            await move(await submitKey(action), index + 1);
+            break;
+          default:
+            throw new Failure(400, 'Invalid Antigravity question action.');
+        }
+        return { question: view.prompt };
+      });
+    } finally {
+      this.terminalControls.delete(key);
+      this.recentSnapshot = null;
+    }
   }
 
   async observeTraeQuestion(entry) {
@@ -1370,20 +1895,28 @@ export class LocalNode {
     }
   }
 
-  async chatOperation(operation, args, fresh = true) {
-    const entry = await this.chatAgent(args.agent, args.thread, args.pane, fresh);
+  async chatOperation(operation, args, fullCatalog = true, inputLocked = false, queued) {
+    const entry = await this.chatAgent(args.agent, args.thread, args.pane, fullCatalog);
     const adapter = conversationAdapter(entry.kind);
     const terminal = adapter?.terminalOperations && !this.agentHistories.get(entry)?.socket;
     const method = (terminal ? adapter.terminalOperations : adapter?.operations)?.[operation];
     if (!method) throw new Failure(409, 'This operation is unavailable for the active Agent.');
-    return this[method](entry, args, adapter);
+    if (terminal && !inputLocked && ['interrupt', 'changeSettings', 'changePermission'].includes(operation)) {
+      return this.withNativeAntigravityInput(entry, (status) => {
+        if (operation === 'changePermission' && status?.permission?.id === 'yolo') {
+          throw new Failure(409, 'Start a new Antigravity terminal to change YOLO mode.');
+        }
+        return this[method](entry, args, adapter);
+      }, { allowWorking: operation === 'interrupt' });
+    }
+    return this[method](entry, args, adapter, queued);
   }
 
   chatQueue(args) { return this.chatOperation('chatQueue', args, false); }
   interrupt(args) { return this.chatOperation('interrupt', args); }
-  changeSettings(args) { return this.chatOperation('changeSettings', args); }
+  changeSettings(args, inputLocked = false, queued) { return this.chatOperation('changeSettings', args, true, inputLocked, queued); }
   changeSpeed(args) { return this.chatOperation('changeSpeed', args); }
-  changePermission(args) { return this.chatOperation('changePermission', args); }
+  changePermission(args, inputLocked = false, queued) { return this.chatOperation('changePermission', args, true, inputLocked, queued); }
   capabilities(args) { return this.chatOperation('capabilities', args); }
   slashCommand(args) { return this.chatOperation('slashCommand', args); }
   previewFile(args) { return this.chatOperation('previewFile', args); }
@@ -1392,12 +1925,8 @@ export class LocalNode {
     if (!hasThread(thread) || entry.thread !== thread) {
       throw new Failure(409, 'The active thread changed. Reopen the agent.');
     }
-    let task = this.queueReads.get(thread);
-    if (!task) {
-      task = readCodexQueue(codexControlSocket(this.env), thread).finally(() => this.queueReads.delete(thread));
-      this.queueReads.set(thread, task);
-    }
-    return { thread, items: await task };
+    const items = await this.queries.read('queue', thread, () => readCodexQueue(codexControlSocket(this.env), thread));
+    return { thread, items };
   }
 
   async readTraeChatQueue(entry, { thread }) {
@@ -1410,6 +1939,142 @@ export class LocalNode {
     return { thread, items };
   }
 
+  antigravityQueueSource(entry) {
+    const source = this.agentHistories.get(entry);
+    if (this.antigravityQueue && entry.kind === 'antigravity' && this.agentProcesses.get(entry)
+        && hasThread(entry.thread) && source?.format === 'antigravity' && source.id === entry.thread) return source;
+  }
+
+  readAntigravityChatQueue(entry, { thread, closeReview }) {
+    if (!this.antigravityQueueSource(entry) || entry.thread !== thread) {
+      throw new Failure(409, 'The Antigravity message queue is unavailable for this conversation.');
+    }
+    if (closeReview) return this.antigravityQueue.reviewClose(thread);
+    return { thread, items: this.antigravityQueue.items(thread) };
+  }
+
+  async steerNativeAntigravity({ agent, pane, thread, text, requestId, settings, images, turnId, followUp }) {
+    validatePromptText(text, []);
+    if (!hasThread(thread) || !hasThread(requestId) || settings || images || turnId || followUp || text.trimStart().startsWith('/')) {
+      throw new Failure(400, 'Antigravity steering requires plain text and an active conversation.');
+    }
+    const id = requestId.toLowerCase();
+    const fingerprint = createHash('sha256').update(JSON.stringify(['native-steer', this.stateKey, agent, pane, thread, text])).digest('hex');
+    const replay = this.journal.replay(id, fingerprint);
+    if (replay) return replay;
+    const unavailable = () => new Failure(409, 'The active Antigravity turn cannot accept input.', 'steer_unavailable');
+    if (!this.antigravityQueue || !this.journal.available()) throw unavailable();
+    // Serialize with legacy and attachment sends without admitting a FIFO item.
+    return this.antigravityQueue.whenEmpty(thread, async () => {
+      const entry = await this.chatAgent(agent, thread, pane);
+      const source = this.antigravityQueueSource(entry);
+      const identity = this.agentProcesses.get(entry);
+      if (!source?.nativeManaged || source.socket || entry.thread !== thread || !promptStates.includes(entry.state)
+          || entry.pane.launchPending || !await ownsAntigravityInput(entry.pane, identity, source)) throw unavailable();
+      // The last step may have finished while the Web client still showed
+      // Working. Choose the key from the live state under the input lock.
+      const running = entry.state === 'working';
+      if (!antigravityOwnsPane(entry.pane, identity)) entry.pane = { ...entry.pane, agyChild: true };
+      const claim = this.journal.begin(id, fingerprint);
+      if (claim.replay) return claim.replay;
+      if (!claim.finish) throw unavailable();
+      let attempted = false;
+      try {
+        const result = await this.deliverLocalSessionPrompt(entry, {
+          text, images: [], target: { agent, thread, pane },
+          queued: { identity, source, running, direct: true, beginProbe() {}, mark() { attempted = true; } },
+        });
+        // The terminal acknowledged the guarded submission. The transcript
+        // reconciles it separately, after the CLI finishes its current step.
+        const receipt = accepted(id, entry, identity, { steered: running, localAdmission: true, submittedAt: result.submittedAt });
+        claim.finish(receipt);
+        return receipt;
+      } catch (error) {
+        if (!attempted || error.queuedInputNotWritten || error.code === 'agy_queued_input_not_written') {
+          claim.finish();
+          throw error;
+        }
+        throw new Failure(503, 'The steering request is unconfirmed.', 'steer_unconfirmed');
+      }
+    });
+  }
+
+  async queueAntigravityPrompt({ agent, pane, thread, text, images: encodedImages, requestId, settings, defer, steerIfBusy }) {
+    const images = decodePromptImages(encodedImages);
+    validatePromptText(text, images);
+    if (!hasThread(thread) || !hasThread(requestId) || text.trimStart().startsWith('/')) {
+      throw new Failure(400, 'Choose the active Antigravity conversation and send a regular prompt.');
+    }
+    const entry = await this.chatAgent(agent, thread, pane);
+    const source = this.antigravityQueueSource(entry);
+    if (!source || entry.thread !== thread || entry.pane.launchPending) {
+      throw new Failure(409, 'The Antigravity message queue is unavailable for this conversation.');
+    }
+    const normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    const { model, effort, permission } = settings ?? {};
+    const preferences = model || permission ? { model, effort, permission } : undefined;
+    const steer = steerIfBusy === true && defer === 'antigravity-fenced' && entry.state === 'working'
+      && source.nativeManaged && !images.length && !preferences;
+    const identity = this.agentProcesses.get(entry);
+    const fingerprint = JSON.stringify([agent, pane, thread, identity.pid, identity.proc_start_ticks ?? identity.started_at_ticks,
+      promptFingerprint(normalized, images, preferences, 'antigravity')]);
+    // Reject known non-deliverable requests before committing a new queue row.
+    // The worker independently checks ownership again at the terminal write.
+    const refusal = !await ownsAntigravityInput(entry.pane, identity, source) ? 'terminal_process'
+      : defer === 'antigravity-held' || !promptStates.includes(entry.state) || entry.blockedReason === 'agy_terminal_approval'
+        ? 'input_unverified' : undefined;
+    return this.antigravityQueue.enqueue({ id: requestId.toLowerCase(), agent, pane, thread, text: normalized,
+      ...(images.length && { images: encodedImages.map(({ mime, content }) => ({ mime, content })) }),
+      settings: preferences, identity, source, fingerprint, ...(steer && { steer: true }) }, refusal);
+  }
+
+  async manageAntigravityPrompt({ agent, pane, thread, requestId, unconfirmed }, action) {
+    const entry = await this.chatAgent(agent, thread, pane);
+    if (!this.antigravityQueueSource(entry) || entry.thread !== thread) {
+      throw new Failure(409, 'The Antigravity message queue is unavailable for this conversation.');
+    }
+    if (action === 'hold') return this.antigravityQueue.hold(thread, requestId);
+    if (action === 'resume') {
+      if (entry.state === 'unknown') {
+        await this.antigravityQueue.hold(thread, requestId, 'input_unverified');
+        throw unverifiedAntigravityQueueInput();
+      }
+      return this.antigravityQueue.resume(thread, requestId);
+    }
+    return this.antigravityQueue.remove(thread, requestId, unconfirmed === true);
+  }
+
+  async advanceAntigravityQueue(prompt, mark, beginProbe, holdManually) {
+    const { agent, thread, pane, text, identity, settings } = prompt;
+    const entry = await this.chatAgent(agent, thread, pane).catch(() => null);
+    const source = entry && this.antigravityQueueSource(entry);
+    if (!source || entry.thread !== thread || !sameProcessFingerprint(this.agentProcesses.get(entry), identity)
+        || source.filename !== prompt.source.filename || entry.pane.launchPending) return { issue: 'target' };
+    if (!await ownsAntigravityInput(entry.pane, identity, source)) return { manual: 'terminal_process' };
+    // Only new Web user text opts into mid-turn delivery. Legacy queue rows,
+    // attachments and settings changes keep their original idle-only contract.
+    const running = entry.state === 'working';
+    if (running && (!prompt.steer || !source.nativeManaged || prompt.images?.length || settings)) return { issue: 'waiting' };
+    if (entry.state === 'unknown') return { manual: 'input_unverified' };
+    if (entry.state === 'blocked' && entry.blockedReason === 'agy_terminal_approval') return { issue: 'approval' };
+    if (entry.pane.inMode || (!running && !readyStates.includes(entry.state))) return { issue: 'terminal' };
+    try {
+      const images = decodePromptImages(prompt.images);
+      if (!antigravityOwnsPane(entry.pane, identity)) entry.pane = { ...entry.pane, agyChild: true };
+      const result = await this.deliverLocalSessionPrompt(entry, { text, images, settings, target: { agent, thread, pane },
+        queued: { identity, source, mark, beginProbe, holdManually, running } });
+      return result.queueObservation;
+    } catch (error) {
+      if (error.code === 'agy_queued_terminal_process') return { manual: 'terminal_process' };
+      if (error.code === 'agy_queued_input_unverified') return { manual: 'input_unverified' };
+      const issue = error.code === 'agy_terminal_approval' ? 'approval'
+        : error.code === 'agent_terminal_draft' ? 'draft' : error.code === 'agy_queued_viewer' ? 'viewer'
+        : error.code === 'agy_queued_placeholder' ? 'placeholder' : error.code === 'agy_queued_cursor_unverified' ? 'cursor' : 'terminal';
+      if (error.code === 'agy_queued_input_not_written' || error.queuedInputNotWritten) return { notWritten: true, issue };
+      if (prompt.state !== 'attempted') return { issue };
+    }
+  }
+
   async readCodexChatGoal({ thread }) {
     return readCodexGoal(codexControlSocket(this.env), thread);
   }
@@ -1418,28 +2083,19 @@ export class LocalNode {
     const method = adapter.operations.goal;
     if (!method || !hasThread(entry.thread)) return undefined;
     const key = entry.kind + '/' + entry.thread;
-    let observed = this.conversationGoals.get(key);
-    if (!observed) {
-      observed = {};
-      if (this.conversationGoals.size >= 100) this.conversationGoals.delete(this.conversationGoals.keys().next().value);
-      this.conversationGoals.set(key, observed);
-    }
-    if (!observed.request && !(observed.until > Date.now())) {
-      observed.request = this[method](entry).then((goal) => { observed.goal = goal; }).catch(() => {}).finally(() => {
-        observed.request = null;
-        observed.until = Date.now() + 3000;
-      });
-    }
-    // A slow or unavailable goal source must not delay input readiness.
-    if (observed.goal === undefined && observed.request) await Promise.race([observed.request, delay(200)]);
-    return observed.goal;
+    return this.queries.observe('goal', key, () => this[method](entry));
   }
 
-  async tasks() {
+  #boardRead(args, options) {
+    const board = this.env.XDG_STATE_HOME ? join(this.env.XDG_STATE_HOME, 'tmux-agent-workbench', 'kanban') : this.taskBoardDirectory;
+    return this.queries.projection(board, [args, options], () => this.coreCommand(args, options));
+  }
+
+  async tasks({ legacyTaskClient = false } = {}) {
     try {
-      return JSON.parse(await this.coreCommand(['web-tasks'], { useTmux: false }));
-    } catch {
-      throw new Failure(502, 'Could not load tasks.');
+      return JSON.parse(await this.#boardRead(['web-tasks'], { useTmux: false, cancelledAware: !legacyTaskClient }));
+    } catch (error) {
+      throw kanbanCompatibilityFailure(error.stderr) || new Failure(502, 'Could not load tasks.');
     }
   }
 
@@ -1499,12 +2155,12 @@ export class LocalNode {
   }
 
   async directionAssignments() {
-    return JSON.parse(await this.coreCommand(['web-direction-assignments'], { useTmux: false }));
+    return JSON.parse(await this.#boardRead(['web-direction-assignments'], { useTmux: false }));
   }
 
-  async kanban({ id, state, before, node }) {
+  async kanban({ id, state, before, node, legacyTaskClient = false }) {
     if ((id != null && !validTaskId(id)) || (before != null && !validTaskId(before))
-        || (state != null && !['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'].includes(state))) {
+        || (state != null && !['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done', 'cancelled', 'archived'].includes(state))) {
       throw new Failure(400, 'Invalid task board request.');
     }
     const args = id ? ['web-kanban', '--id', id] : ['web-kanban'];
@@ -1512,12 +2168,16 @@ export class LocalNode {
     if (before) args.push('--before', before);
     if (node != null) args.push('--node=' + (node === 'local' ? node : nodeName(node)));
     try {
-      const result = JSON.parse(await this.coreCommand(args, id ? { optionalTmux: true } : { useTmux: false }));
+      const load = id ? this.coreCommand : this.#boardRead;
+      const result = JSON.parse(await load.call(this, args, {
+        ...(id ? { optionalTmux: true } : { useTmux: false }),
+        cancelledAware: !legacyTaskClient,
+      }));
       if (id && result.confirmations?.length && await this.supportsConfirmationSkip()) result.confirmationSkip = true;
       return result;
     } catch (error) {
       if (id && /(?:^|: )task not found\s*$/.test(error.stderr || '')) throw new Failure(404, 'Task not found.');
-      throw new Failure(502, 'Could not read the task board.');
+      throw kanbanCompatibilityFailure(error.stderr) || new Failure(502, 'Could not read the task board.');
     }
   }
 
@@ -1531,11 +2191,18 @@ export class LocalNode {
     } catch (error) {
       throw taskConfirmationFailure(error.stderr?.trim().replace(/^tmux-agent-workbench: /, ''));
     } finally {
-      this.confirmationRead = null;
+      this.queries.invalidate('confirmations');
     }
   }
 
   async confirmations({ agent, thread, pane, resolved = false, before, id, message, retry, skip }, update) {
+    if (!update && !agent && !thread && !pane) {
+      if (before && !hasThread(before)) throw new Failure(400, 'Invalid confirmation cursor.');
+      const args = ['web-confirmations', 'list'];
+      if (resolved) args.push('--resolved');
+      if (before) args.push('--before', before);
+      return JSON.parse(await this.coreCommand(args));
+    }
     const action = update ? confirmationAction({ message, retry, skip }) : 'list';
     if (!(hasThread(thread) || openCodeSessionId(thread)) || !/^\d+(?:\.\d+){3}$/.test(pane || '') || (before && !hasThread(before))
         || (update && (!hasThread(id) || !action))) {
@@ -1560,16 +2227,13 @@ export class LocalNode {
       if (reason === 'confirmation was not found for this agent') throw new Failure(404, 'This confirmation is unavailable.');
       throw new Failure(502, 'Could not read or update confirmations.');
     } finally {
-      if (update) this.confirmationRead = null;
+      if (update) this.queries.invalidate('confirmations');
     }
   }
 
-  async sendPrompt(agentId, thread, text, paneKey, requestId, settings, encodedImages, queueTurnId) {
+  async sendPrompt(agentId, thread, text, paneKey, requestId, settings, encodedImages, queueTurnId, protocolVersion) {
     const images = decodePromptImages(encodedImages);
-    if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > 16_384
-        || /[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/.test(text)) {
-      throw new Failure(400, 'Enter a text message under 16 KB.');
-    }
+    validatePromptText(text, images);
     if (requestId != null && !hasThread(requestId)) throw new Failure(400, 'Invalid message request ID.');
     if (queueTurnId !== undefined && (!hasThread(queueTurnId) || !hasThread(requestId))) {
       throw new Failure(400, 'Invalid TraeX queue request.');
@@ -1587,9 +2251,27 @@ export class LocalNode {
       return previous.delivery;
     }
     const receipt = { target, fingerprint, complete: false };
-    const delivery = this.deliverPrompt(agentId, thread, text, paneKey, settings, images, (entry) => {
-      if (!target.thread && !entry.thread) receipt.unboundProcess = this.agentProcesses.get(entry);
-    }, queueTurnId && { turnId: queueTurnId, requestId, fingerprint });
+    const deliver = async () => {
+      const protocol = protocolVersion === 1 && !queueTurnId;
+      const journal = protocol && this.journal.begin(receiptKey, createHash('sha256')
+        .update(JSON.stringify([this.stateKey, target, fingerprint])).digest('hex'));
+      if (journal?.replay) return journal.replay;
+      let bound;
+      try {
+        const result = await this.deliverPrompt(agentId, thread, text, paneKey, settings, images, (entry) => {
+          bound = entry;
+          if (!target.thread && !entry.thread) receipt.unboundProcess = this.agentProcesses.get(entry);
+        }, queueTurnId && { turnId: queueTurnId, requestId, fingerprint });
+        const response = protocol && bound ? accepted(receiptKey, bound, this.agentProcesses.get(bound), result) : result;
+        journal?.finish?.(response);
+        return response;
+      } catch (error) {
+        // Only explicit pre-admission rejections release the durable claim.
+        if (!bound || (error.status >= 400 && error.status < 500)) journal?.finish?.();
+        throw error;
+      }
+    };
+    const delivery = deliver();
     receipt.delivery = delivery;
     this.promptReceipts.set(receiptKey, receipt);
     try {
@@ -1636,14 +2318,19 @@ export class LocalNode {
     if (images.length && !features.images || settings?.model && !features.model || settings?.permission && !features.permission) {
       throw new Failure(400, 'Use the Agent terminal for this attachment or setting.');
     }
-    return adapter.send(this, entry, { text, settings, images, target: { agent: agentId, pane: paneKey, thread } });
+    const send = () => adapter.send(this, entry, { text, settings, images, target: { agent: agentId, pane: paneKey, thread } });
+    return this.antigravityQueueSource(entry) ? this.antigravityQueue.whenEmpty(entry.thread, send) : send();
   }
 
-  async applyPromptSettings(entry, { settings, target }, check) {
-    if (!(settings?.model || settings?.permission) || !closeStates.includes(entry.state)) return false;
+  async applyPromptSettings(entry, { settings, target, queued }, check) {
+    if (!(settings?.model || settings?.permission) || !readyStates.includes(entry.state)) return false;
     await check();
-    if (settings.model) await this.changeSettings({ ...target, model: settings.model, effort: settings.effort });
-    if (settings.permission) await this.changePermission({ ...target, permission: settings.permission });
+    // A setting change can leave the terminal in its menu or with a partial
+    // command after a crash. Persist the pause through all setting keystrokes.
+    const finishProbe = queued?.beginProbe();
+    if (settings.model) await this.changeSettings({ ...target, model: settings.model, effort: settings.effort }, true, queued);
+    if (settings.permission) await this.changePermission({ ...target, permission: settings.permission }, true, queued);
+    finishProbe?.();
     return true;
   }
 
@@ -1672,20 +2359,117 @@ export class LocalNode {
     return response;
   }
 
-  async deliverTerminalPrompt(entry, { text, images, settings, target }) {
+  async verifyQueuedAntigravityProcess(pane, identity, source) {
+    if (!await ownsAntigravityInput(pane, identity, source)) {
+      throw new Failure(409, 'Use the Antigravity terminal to send this queued message.', 'agy_queued_terminal_process');
+    }
+    const stat = await readFile(`/proc/${identity.pid}/stat`, 'utf8').catch(() => '');
+    const [, , group, , tty, foreground] = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+    if (!tty || tty === '0' || Number(group) !== identity.pid || group !== foreground || !await sameProcess(identity)) {
+      throw new Failure(409, 'Check which process owns input in the Antigravity terminal.', 'agent_composer_unavailable');
+    }
+  }
+
+  async verifyQueuedAntigravityEditor(entry, queued, current) {
+    const target = current ?? await this.chatAgent(entry.id, entry.thread, entry.pane.key);
+    if (target.state === 'unknown') {
+      // This can happen after a cursor probe or while a settings menu is
+      // open. Persist the hold before any cleanup awaits or worker restart.
+      queued.holdManually?.('input_unverified');
+      throw unverifiedAntigravityQueueInput();
+    }
+    if (target.blockedReason === 'agy_terminal_approval') {
+      throw new Failure(409, 'Approve or deny the request in the Antigravity terminal.', 'agy_terminal_approval');
+    }
+    if (target.kind !== entry.kind || target.pane.inMode || (queued.running ? target.state !== 'working' : !readyStates.includes(target.state))) {
+      throw new Failure(409, 'Check the Antigravity terminal before trying again.', 'agent_composer_unavailable');
+    }
+    await this.verifyQueuedAntigravityProcess(target.pane, queued.identity, queued.source);
+  }
+
+  async probeQueuedAntigravityHint(entry, first, readScreen, queued) {
+    const { pane } = entry;
+    const { identity, beginProbe } = queued;
+    const lines = antigravityIdleLines(first, 0, queued.running);
+    const unavailable = () => new Failure(409, 'Workbench cannot verify the Antigravity terminal placeholder.', 'agy_queued_placeholder');
+    if (!lines || !first.bracketed || first.cursorVisible !== true || antigravitySelectionStyle(first)) throw unavailable();
+    const move = async (key, screen) => {
+      await this.verifyQueuedAntigravityEditor(entry, queued);
+      const output = await this.tmux(['if-shell', '-F', '-t', pane.pane, antigravityInputGuard(pane, screen, true, lines),
+        `send-keys -t ${pane.pane} ${key} ; display-message -p workbench-cursor-probed`, 'display-message -p workbench-cursor-probe-skipped']);
+      if (output.trim() === 'workbench-cursor-probed') return true;
+      if (output.trim() === 'workbench-cursor-probe-skipped') return false;
+      throw new Failure(409, 'The terminal cursor probe had an unknown result.');
+    };
+    const freshScreen = async () => {
+      try { return await readScreen(); }
+      catch (error) {
+        // Retry a failed read, not a changed pane, selection or terminal owner.
+        if (error instanceof Failure && error.status < 500) throw error;
+        return readScreen();
+      }
+    };
+    const sameEditor = (screen) => {
+      const frame = antigravityIdleLines({ ...screen, x: first.x }, 0, queued.running);
+      return frame?.input === lines.input && frame.footer === lines.footer && frame.hint === lines.hint
+        && screen.text.split('\n')[screen.cursor] === first.text.split('\n')[first.cursor] && !antigravitySelectionStyle(screen);
+    };
+    const paused = () => new Failure(409, 'Check the Antigravity terminal cursor before resuming the queue.', 'agy_queued_cursor_unverified');
+    const tolerateProbeError = (error) => {
+      if (error?.code === 'agy_queued_input_unverified') throw error;
+    };
+    const finishProbe = beginProbe();
+    const moved = await move('Right', first).catch(tolerateProbeError);
+    if (moved === false) {
+      finishProbe?.();
+      throw unavailable();
+    }
+    await delay(450);
+    const next = await freshScreen().catch(tolerateProbeError);
+    if (!next || !sameEditor(next) || !await sameProcess(identity)) throw paused();
+    if (next.x === first.x && moved === true) {
+      finishProbe?.();
+      return next;
+    }
+    if (next.x !== first.x + 1) throw paused();
+    // Only undo the one-cell movement on the same editor. Even if the Left
+    // reply is lost, the cursor readback can show that restoration succeeded.
+    await move('Left', next).catch(tolerateProbeError);
+    await delay(180);
+    const restored = await freshScreen().catch(tolerateProbeError);
+    if (!restored || restored.x !== first.x || !sameEditor(restored) || !await sameProcess(identity)) throw paused();
+    finishProbe?.();
+    throw new Failure(409, 'Finish the draft in the Agent terminal before sending this message.', 'agent_terminal_draft');
+  }
+
+  async deliverTerminalPrompt(entry, { text, images, settings, target, queued, verifyNative, reviewEnded }) {
     const canSend = (candidate) => candidate.conversation === 'terminal' && !candidate.pane.inMode
-      && ['idle', 'done', 'unknown'].includes(candidate.state);
+      && (queued?.running ? candidate.state === 'working' : (readyStates.includes(candidate.state) || candidate.state === 'unknown'));
     const unavailable = () => new Failure(409, 'Check the Agent terminal before trying again.', 'agent_composer_unavailable');
     const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before sending this message.', 'agent_terminal_draft');
+    const viewer = () => new Failure(409, queued?.direct
+      ? 'Switch away from the Antigravity terminal before sending this message.'
+      : 'Close or switch away from the Antigravity terminal to resume the queue.', 'agy_queued_viewer');
     const signIn = () => new Failure(409, 'Sign in to TraeX in the terminal before sending this message.', 'trae_sign_in_required');
     const adapter = conversationAdapter(entry.kind);
     if (entry.kind === 'trae' && entry.state === 'blocked' && entry.blockedReason === 'authentication') throw signIn();
     if (!adapter || !canSend(entry) || this.terminalControls.has(entry.pane.key)) throw unavailable();
-    const read = async () => {
+    const readScreen = async (current) => {
+      if (queued) await this.verifyQueuedAntigravityEditor(entry, queued, current);
       const screen = await this.agentScreen(entry.pane, undefined, 0, entry.kind === 'trae');
-      if (adapter.inputBlock?.(screen) === 'trae_sign_in') throw signIn();
-      const composer = adapter.read(screen);
+      if (queued && screen.windowViewers !== 0) throw viewer();
+      const block = adapter.inputBlock?.(screen);
+      if (block === 'trae_sign_in') throw signIn();
+      if (block === 'agy_terminal_approval') throw new Failure(409, 'Approve or deny the request in the Antigravity terminal.', block);
+      return screen;
+    };
+    const read = async (current) => {
+      const screen = await readScreen(current);
+      const composer = queued?.running ? antigravityRunningComposer(screen) : adapter.read(screen);
       if (composer === 'draft') throw draft();
+      if (queued && composer === 'placeholder' && antigravitySelectionStyle(screen)) {
+        throw new Failure(409, 'Workbench cannot verify the Antigravity terminal placeholder.', 'agy_queued_placeholder');
+      }
       if (!composer) throw unavailable();
       return { screen, composer };
     };
@@ -1697,40 +2481,62 @@ export class LocalNode {
     let submittedAt;
     const ownedImages = [];
     let attemptedPath;
+    let holdsControl = false;
+    let checkpoint;
+    let queueObservation;
+    let mediaStarted = false;
     const sameImagePrefix = (labels) => ownedImages.every((label, index) => label === labels[index]);
-    const check = async (attached = 0) => {
+    const check = async (attached = 0, probeHint = true) => {
       const current = await this.chatAgent(entry.id, entry.thread, entry.pane.key);
-      if (!canSend(current) || current.kind !== entry.kind || this.terminalControls.has(entry.pane.key)) throw unavailable();
+      if (!canSend(current) || current.kind !== entry.kind || (!holdsControl && this.terminalControls.has(entry.pane.key))) throw unavailable();
       if (attached) {
-        const screen = await this.agentScreen(current.pane);
+        const screen = queued ? await readScreen(current) : await this.agentScreen(current.pane);
         if (!screen.bracketed || adapter.imageCount(screen) !== attached) throw draft();
         if (adapter.ownedImageDraft && !sameImagePrefix(adapter.ownedImageDraft(screen).labels)) throw draft();
+        return { current, screen };
       } else {
-        const before = await read();
+        const before = await read(current);
         if (needsBracketedPaste && !before.screen.bracketed) throw unavailable();
-        if (before.composer === 'placeholder') {
+        if (probeHint && before.composer === 'placeholder') {
           // A native cursor movement distinguishes the software placeholder
           // from text typed into the editor, even if they render identically.
+          if (queued) {
+            return { current, screen: await this.probeQueuedAntigravityHint(entry, before.screen, readScreen, queued) };
+          }
           await this.tmux(['send-keys', '-t', entry.pane.pane, adapter.cursorProbe]);
           await delay(450);
           const probe = await read();
           if (probe.screen.x !== before.screen.x || probe.screen.cursor !== before.screen.cursor) throw draft();
+          return { current, screen: probe.screen };
         }
+        return { current, screen: before.screen };
       }
-      return current;
     };
-    const settingsApplied = await this.applyPromptSettings(entry, { settings, target }, () => check());
+    const settingsApplied = await this.applyPromptSettings(entry, { settings, target, queued }, () => check());
     const paths = await stagePromptImages(images);
     let forgetImages;
     try {
+      if (queued) {
+        if (this.terminalControls.has(entry.pane.key)) throw unavailable();
+        this.terminalControls.add(entry.pane.key);
+        holdsControl = true;
+      }
       for (const [index, path] of paths.entries()) {
         await this.paste(entry.pane, Buffer.from(path), {
-          bracketed: true,
+          bracketed: true, guardComposer: queued ? 'unattended' : null, attached: index,
           check: async () => {
-            await check(index);
+            await verifyNative?.();
+            const { screen } = await check(index);
+            if (queued) {
+              if (!screen.cursorVisible || !screen.bracketed) throw unavailable();
+              if (!index) queued.mark();
+              await this.verifyQueuedAntigravityEditor(entry, queued);
+            }
             attemptedPath = path;
+            return screen;
           },
         });
+        if (queued) mediaStarted = true;
         const until = Date.now() + 1_800;
         let attached = false;
         do {
@@ -1744,11 +2550,36 @@ export class LocalNode {
           'agent_composer_unavailable');
         attemptedPath = undefined;
       }
-      await this.paste(entry.pane, input, {
-        bracketed: true, submit: true,
+      const terminalWrite = await this.paste(entry.pane, input, {
+        submitKey: queued?.running ? await antigravityImmediateKey(queued.source) : 'Enter',
+        bracketed: true, submit: true, attached: images.length, guardComposer: queued?.running ? 'running' : queued ? 'unattended' : reviewEnded ? 'ready' : null,
         check: async () => {
-          const current = await check(images.length);
+          await verifyNative?.();
+          const { current, screen } = await check(images.length, !queued);
           const source = this.agentHistories.get(current);
+          if (queued) {
+            const checkedScreen = (latest, capture) => capture?.bracketed && capture.cursorVisible === true
+              && this.antigravityQueueSource(latest)?.filename === queued.source.filename
+              && sameProcessFingerprint(this.agentProcesses.get(latest), queued.identity);
+            if (!checkedScreen(current, screen)) throw unavailable();
+            if (!queued.direct) checkpoint = await antigravityQueueCheckpoint(source);
+            if (!mediaStarted) queued.mark();
+            // Waiting for the history and syncing the attempt can outlast the
+            // earlier screen. Revalidate input and re-read the visible editor.
+            try {
+              await verifyNative?.();
+              const latest = await check(images.length);
+              if (!checkedScreen(latest.current, latest.screen) || (!queued.running && latest.screen.text !== screen.text)
+                  || (queued.running && (latest.screen.text.split('\n')[screen.cursor] !== screen.text.split('\n')[screen.cursor]
+                    || antigravitySelectionStyle(latest.screen)))
+                  || latest.screen.x !== screen.x || latest.screen.cursor !== screen.cursor) throw unavailable();
+              await this.verifyQueuedAntigravityEditor(entry, queued);
+              return latest.screen;
+            } catch (error) {
+              error.queuedInputNotWritten = true;
+              throw error;
+            }
+          }
           if (source && adapter.session) after = await adapter.session.endOffset?.(source).catch(() => undefined);
           else if (source?.filename) after = await this.history.endOffset(current.thread, source.filename, source.binding).catch(() => undefined);
           submittedAt = Date.now();
@@ -1758,9 +2589,32 @@ export class LocalNode {
           } else if (retainImages && !source) {
             forgetImages = await this.history.rememberFirstImagePrompt(promptImageKey(current), normalized, images, submittedAt, paths);
           }
+          if (!reviewEnded) return screen;
+          await verifyNative?.();
+          const latest = await check(images.length);
+          if (!latest.screen.bracketed || latest.screen.cursorVisible !== true) throw unavailable();
+          return latest.screen;
         },
       });
+      if (queued?.direct) submittedAt = terminalWrite.writtenAfter;
+      else if (queued) {
+        // A successful guarded write is required. Keep the input lock and
+        // accept only the first native input observed during this attempt.
+        const deadline = Date.now() + 2_400;
+        do {
+          const result = await observeQueuedAntigravityInput(queued.source, normalized, checkpoint, terminalWrite.writtenAfter, images.length);
+          const ownership = await this.tmux(['display-message', '-pt', entry.pane.pane, '#{pane_pid}|#{window_active_clients}']);
+          if (ownership.trim() !== `${entry.pane.key.split('.').at(-1)}|0` || !await sameProcess(queued.identity)) break;
+          if (result?.observed) {
+            if (result.ordinal) queueObservation = { ordinal: result.ordinal };
+            break;
+          }
+          await delay(90);
+        } while (Date.now() < deadline);
+      }
     } catch (error) {
+      // Never retry a partial image batch as if nothing reached the TUI.
+      if (mediaStarted) queued.holdManually('partial_media');
       await forgetImages?.();
       if (adapter.ownedImageDraft && (ownedImages.length || attemptedPath)) {
         await this.clearOwnedTraeImages(entry, (screen) => {
@@ -1771,9 +2625,9 @@ export class LocalNode {
         }, canSend).catch(() => {});
       }
       throw error;
-    }
+    } finally { if (holdsControl) this.terminalControls.delete(entry.pane.key); }
     this.recentSnapshot = null;
-    return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }) };
+    return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }), ...(queueObservation && { queueObservation }) };
   }
 
   async clearOwnedTraeImages(entry, ownsDraft, canSend) {
@@ -1909,6 +2763,78 @@ export class LocalNode {
     }
   }
 
+  async steerPrompt({ agent, thread, pane, requestId, turnId, text, settings, images, followUp = false }) {
+    validatePromptText(text, []);
+    if (!hasThread(requestId) || !hasThread(turnId) || !hasThread(thread) || settings || images) {
+      throw new Failure(400, 'Steering requires a text message and the current turn.');
+    }
+    const unavailable = () => new Failure(409, 'The active turn changed or cannot accept input.', 'steer_unavailable');
+    if (this.terminalControls.has(pane)) throw unavailable();
+    this.terminalControls.add(pane);
+    try {
+      const entry = await this.chatAgent(agent, thread, pane);
+      const identity = this.agentProcesses.get(entry);
+      const source = this.agentHistories.get(entry);
+      const provider = conversationAdapter(entry.kind)?.steering;
+      if (!provider || !identity || thread !== entry.thread || entry.pane.launchPending
+          || typeof followUp !== 'boolean' || (followUp && provider !== 'pi-session')) throw unavailable();
+      const id = requestId.toLowerCase();
+      const fingerprint = createHash('sha256').update(JSON.stringify([this.stateKey, agent, thread, pane, turnId, text, ...(followUp ? ['followUp'] : [])])).digest('hex');
+      const replay = this.journal.replay(id, fingerprint);
+      if (replay) return replay;
+      if (provider === 'agy-acp' || provider === 'pi-session') {
+        if (!source?.socket || source.id !== thread || entry.state !== 'working' || entry.pane.inMode) throw unavailable();
+        const status = await sessionControl(source, 'status');
+        if ((followUp && !status.followUpReady) || !status.steerReady || status.steerTurnId !== turnId || status.decision || (await this.verify(entry.pane)).inMode) throw unavailable();
+        const claim = this.journal.begin(id, fingerprint, [this.stateKey, thread, turnId]);
+        if (claim.replay) return claim.replay;
+        try {
+          const reply = await sessionControl(source, 'steer', { deliveryId: id, turnId, text, followUp });
+          if (reply?.accepted !== true || reply.turnId !== turnId) throw unavailable();
+          const response = accepted(id, entry, identity, { steered: true, submittedAt: Date.now(), turnId, ...(followUp && { followUp }), localAdmission: true });
+          claim.finish(response);
+          return response;
+        } catch (error) {
+          if (error.code === 'acp_turn_changed') { claim.finish(); throw unavailable(); }
+          throw new Failure(503, 'The steering request is unconfirmed.', 'steer_unconfirmed');
+        }
+      }
+      const codex = provider === 'codex';
+      const path = codex ? codexControlSocket(this.env) : await steeringSocket(source, thread);
+      if (codex && !await codexSteeringReady(path, thread)) throw unavailable();
+      if (!path) throw unavailable();
+      return await steer({ provider, path, id, identity, thread, turn: turnId, text,
+        reserve: () => this.journal.begin(id, fingerprint, [this.stateKey, thread, turnId]),
+        verify: async () => {
+          const current = await this.chatAgent(agent, thread, pane);
+          const live = this.agentHistories.get(current);
+          if (current.kind !== entry.kind || current.thread !== thread || current.state !== 'working'
+              || current.pane.inMode || current.pane.launchPending
+              || !sameProcessFingerprint(identity, this.agentProcesses.get(current))
+              || (!codex && await steeringSocket(live, thread) !== path)) throw unavailable();
+          if (codex) {
+            const after = await this.history.endOffset(thread, live?.filename);
+            const { turn } = await this.history.page(thread, undefined, live);
+            if (turn?.id !== turnId || turn.state !== 'running') throw unavailable();
+            await this.requireEmptyCodexComposer(current.pane);
+            if (!await sameProcess(identity)) throw unavailable();
+            return after;
+          }
+          const adapter = conversationAdapter(current.kind);
+          const screen = await this.agentScreen(current.pane, undefined, 0, true);
+          if (!screen || adapter.inputBlock?.(screen) || !traeComposerCanStop(adapter.runningComposer(screen))) throw unavailable();
+          const after = await this.history.endOffset(thread, live.filename, live.binding);
+          const turn = await readTraeCanonical(thread, live.binding, { turn: true });
+          if (turn?.state !== 'running' || turn.id !== turnId || !await sameProcess(identity)) throw unavailable();
+          return after;
+        },
+      });
+    } finally {
+      this.terminalControls.delete(pane);
+      this.recentSnapshot = null;
+    }
+  }
+
   traeQueueExecutable(entry) {
     const process = this.agentProcesses.get(entry);
     const source = this.agentHistories.get(entry);
@@ -1959,25 +2885,20 @@ export class LocalNode {
   }
 
   models() {
-    if (this.recentModels?.until > Date.now()) return this.recentModels.task;
-    const task = readModels(this.env).catch((error) => {
-      if (this.recentModels?.task === task) this.recentModels = null;
-      throw error;
-    });
-    this.recentModels = { task, until: Date.now() + 60_000 };
-    return task;
+    return this.queries.read('models', '', () => readModels(this.env));
   }
 
-  async codexScreen(pane) {
-    return codexInputScreen(await this.agentScreen(pane, 'Leave tmux copy mode before changing the model.'));
+  async codexScreen(pane, picker = false) {
+    return codexInputScreen(await this.agentScreen(pane, 'Leave tmux copy mode before changing the model.', 0, false, picker));
   }
 
   async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.', scrollback = 0,
-    joinWrapped = false) {
+    joinWrapped = false, questionTarget = false) {
     const target = await this.verify(pane);
     if (target.inMode) throw new Failure(409, copyModeError);
-    const header = '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}|#{cursor_flag}'
-      + (scrollback ? '|#{history_size}' : '');
+    const header = '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}|#{cursor_flag}|#{pane_tty}|#{window_active_clients}'
+      + (scrollback ? '|#{history_size}' : '')
+      + (questionTarget ? '|#{pane_current_command}|#{synchronize-panes}|#{pane_height}' : '');
     const boundary = joinWrapped && 'workbench-' + secret();
     // Keep physical rows for cursor-based detection and join soft wraps for
     // text such as the Trae sign-in chooser on a narrow terminal.
@@ -1985,13 +2906,17 @@ export class LocalNode {
       ';', 'capture-pane', '-p', '-e', ...(scrollback ? ['-S', '-' + scrollback] : []), '-t', target.pane,
       ...(boundary ? [';', 'display-message', '-p', boundary, ';', 'capture-pane', '-p', '-e', '-J', '-t', target.pane] : [])]);
     const headerEnd = output.indexOf('\n');
-    const [cursor, x, cols, bracketed, cursorFlag, history] = output.slice(0, headerEnd).split('|');
+    const [cursor, x, cols, bracketed, cursorFlag, tty, viewers, ...extra] = output.slice(0, headerEnd).split('|');
+    const history = scrollback ? extra.shift() : undefined;
+    const [foreground, synchronized, height] = extra;
     const [physical, joinedText] = boundary ? output.slice(headerEnd + 1).split('\n' + boundary + '\n')
       : [output.slice(headerEnd + 1)];
     const rows = physical.split('\n');
     const prior = scrollback ? rows.splice(0, Math.min(scrollback, Number(history))) : undefined;
     return { text: rows.join('\n'), ...(joinedText !== undefined && { joinedText }),
-      ...(prior && { scrollback: prior }), cursor: Number(cursor), x: Number(x), cols: Number(cols),
+      ...(prior && { scrollback: prior }), ...(questionTarget && { foreground, synchronized, height: Number(height) }),
+      cursor: Number(cursor), x: Number(x), cols: Number(cols), tty,
+      windowViewers: viewers === undefined || viewers === '' ? null : Number(viewers),
       bracketed: bracketed === '1', cursorVisible: cursorFlag === '1' ? true : cursorFlag === '0' ? false : undefined };
   }
 
@@ -2003,6 +2928,12 @@ export class LocalNode {
     }
     if (block === 'goal_resume') {
       throw new Failure(409, 'Choose whether to resume the paused goal in the Codex terminal before sending.', 'codex_goal_resume_required');
+    }
+    if (block === 'codex_interaction') {
+      throw new Failure(409, 'Finish the current interaction in the Codex terminal before sending.', 'codex_interaction_required');
+    }
+    if (block === 'codex_update') {
+      throw new Failure(409, 'The Codex startup update is waiting for a decision.', 'codex_update_required');
     }
     const draft = codexComposer(screen);
     if (draft === '') return screen;
@@ -2024,30 +2955,131 @@ export class LocalNode {
     return false;
   }
 
+  async picker(entry, screen) {
+    const view = readPicker(entry.kind, screen);
+    const identity = this.agentProcesses.get(entry);
+    if (!view || !identity || process.platform !== 'linux' || !await sameProcess(identity)) return;
+    const proc = '/proc/' + identity.pid;
+    const [cwd, input, state] = await Promise.all([readlink(proc + '/cwd'), readlink(proc + '/fd/0'),
+      readFile(proc + '/stat', 'utf8')]).catch(() => []);
+    if (!state || input !== screen.tty || !cwd || cwd.endsWith(' (deleted)')) return;
+    const fields = state.slice(state.lastIndexOf(')') + 1).trim().split(/\s+/);
+    if (fields[2] !== fields[5] || fields[4] === '0') return;
+    const card = pickerCard(view, entry, identity, cwd);
+    if (card) return { card, view };
+  }
+
+  async decideAcp({ agent, thread, pane, key, turn, action, answers, index }) {
+    const changed = () => new Failure(409, 'The pending interaction changed.', 'picker_changed');
+    if (!hasThread(key) || !hasThread(turn) || !['cancel', 'answer'].includes(action) || this.terminalControls.has(pane)) throw changed();
+    this.terminalControls.add(pane);
+    try {
+      const entry = await this.chatAgent(agent, thread, pane);
+      const source = this.agentHistories.get(entry);
+      if (!['antigravity', 'dsh'].includes(entry.kind) || !source?.socket || source.id !== thread
+          || entry.thread !== thread || entry.pane.inMode || (await this.verify(entry.pane)).inMode) throw changed();
+      const { decision } = await sessionControl(source, 'status');
+      if (decision?.key !== key || decision.turn !== turn) throw changed();
+      return await sessionControl(source, 'decide', { key, turn, action, answers, index });
+    } finally {
+      this.terminalControls.delete(pane);
+      this.recentSnapshot = null;
+    }
+  }
+
+  async choosePicker({ agent, pane, thread, key, issued, action, index }) {
+    const stale = () => new Failure(409, 'The active choice changed. Review the latest options.', 'picker_changed');
+    const keys = new Map([['confirm', 'Enter'], ['toggle', 'Space'], ['cancel', 'Escape']]);
+    if ((!keys.has(action) && action !== 'select') || !Number.isSafeInteger(issued) || this.terminalControls.has(pane)) throw stale();
+    this.terminalControls.add(pane);
+    try {
+      const entry = await this.chatAgent(agent, thread, pane);
+      const observe = async () => this.picker(entry, await this.agentScreen(entry.pane, undefined, 0, false, true));
+      const result = await observe();
+      if (!result || result.card.key !== key || issued > result.card.issued || result.card.issued - issued > 1) throw stale();
+      const { card, view } = result;
+      const press = async (frame, name) => {
+        const { screen } = frame;
+        const location = antigravityInputLocation(entry.pane, screen, false, 0, Number(screen.bracketed));
+        const guard = antigravityQuestionGuard(frame, location, screen.foreground);
+        return this.runAntigravityQuestionCommand(entry.pane.pane, guard,
+          'send-keys -t ' + entry.pane.pane + ' ' + name + ' ; display-message -p picker-sent',
+          'display-message -p picker-skipped');
+      };
+      if (action === 'select') {
+        if (!Number.isInteger(index) || index < 0 || index >= card.options.length) throw stale();
+        let seen = result;
+        const step = Math.sign(index - card.selected);
+        while (seen.card.selected !== index) {
+          const next = seen.card.selected + step;
+          if (await press(seen.view, step > 0 ? 'Down' : 'Up') !== 'picker-sent') throw stale();
+          for (let n = 0; n < 10; ++n) {
+            await delay(55);
+            const observed = await observe();
+            if (!observed || observed.card.group !== card.group) throw stale();
+            if (observed.card.selected === next) { seen = observed; break; }
+            if (observed.card.selected !== seen.card.selected) throw stale();
+          }
+          if (seen.card.selected !== next) throw stale();
+        }
+        return { changed: true };
+      }
+      if ((action === 'cancel' && !card.cancel) || (action === 'toggle' && (!card.toggle || card.kind !== 'choice'))
+          || (action === 'confirm' && card.kind === 'update'
+            && !/^Skip(?: until next version)?$/i.test(card.options[card.selected]))) throw stale();
+      const claim = action === 'confirm' ? this.journal.begin('picker-' + key, key, ['picker', card.group]) : null;
+      if (claim?.replay) throw stale();
+      const sent = await press(view, keys.get(action));
+      if (sent === 'picker-skipped') claim?.finish();
+      if (sent !== 'picker-sent') throw stale();
+      claim?.finish({ submitted: true });
+      for (let n = 0; n < 10; ++n) {
+        await delay(65);
+        const latest = await this.agentScreen(entry.pane, undefined, 0, false, true).catch(() => null);
+        if (latest && latest.text !== view.screen.text) {
+          const current = await this.picker(entry, latest);
+          if (!current || current.card.key !== key) return { changed: true };
+        }
+      }
+      return { changed: false };
+    } finally {
+      this.terminalControls.delete(pane);
+      this.recentSnapshot = null;
+    }
+  }
+
   async settings(args) {
-    const entry = await this.chatAgent(args.agent, args.thread, args.pane);
+    const entry = await this.chatAgent(args.agent, args.thread, args.pane, false);
     const adapter = conversationAdapter(entry.kind);
     if (!adapter) throw new Failure(409, 'This Agent does not provide chat settings.');
-    const [settings, goal] = await Promise.all([adapter.settings(this, entry, args),
-      args.summary ? this.observeConversationGoal(entry, adapter) : undefined]);
-    return goal === undefined ? settings : { ...settings, goal };
+    const [settings, goal, route] = await Promise.all([adapter.settings(this, entry, args),
+      args.summary ? this.observeConversationGoal(entry, adapter) : undefined,
+      !args.summary && entry.kind === 'codex' && entry.thread && entry.thread === args.thread
+        ? this.queries.read('modelRoute', entry.thread, () => readModelRoute(entry.thread)) : undefined]);
+    return { ...settings, ...(goal !== undefined && { goal }), ...(route !== undefined && { lastRoute: route }) };
   }
 
   async readTerminalSettings(entry, { summary }) {
     const adapter = conversationAdapter(entry.kind);
-    const bound = adapter.terminalOperations && this.agentHistories.get(entry)?.socket;
+    const bound = (adapter.terminalOperations || entry.kind === 'pi') && this.agentHistories.get(entry)?.socket;
     const agy = entry.kind === 'antigravity';
     const nativeAgy = agy && !bound && Boolean(entry.thread);
     const operations = bound ? adapter.operations : adapter.terminalOperations || adapter.operations;
     const [screen, profile] = await Promise.all([
-      this.agentScreen(entry.pane, undefined, nativeAgy ? antigravityStopScrollback : 0, entry.kind === 'trae').catch(() => null),
+      this.agentScreen(entry.pane, undefined, nativeAgy ? antigravityStopScrollback : 0, entry.kind === 'trae', true).catch(() => null),
       adapter.controls?.profile?.(this, entry),
     ]);
-    const inputBlock = screen ? adapter.inputBlock?.(screen) : undefined;
+    const picker = !bound && (await this.picker(entry, screen))?.card;
+    if (picker) return { picker, inputBlock: 'picker', inputReady: false, modelWritable: false, permissionWritable: false };
+    const inputBlock = screen && !bound ? adapter.inputBlock?.(screen) : undefined;
     if (inputBlock) return { inputBlock, inputReady: false, modelWritable: false, permissionWritable: false };
     const observation = await adapter.controls?.observe?.(this, entry, summary, screen);
+    if (observation?.decision) return { inputReady: false, inputBlock: 'picker', decision: observation.decision,
+      interruptTurnId: observation.interruptTurnId, modelWritable: false, permissionWritable: false };
+    if (observation?.inputBlock) return { inputBlock: observation.inputBlock, inputReady: false, modelWritable: false, permissionWritable: false };
     const status = observation || (screen && adapter.controls?.read(screen));
-    const permission = (!bound && screen && adapter.permissions?.read(screen)) || status?.permission;
+    const permission = status?.permission?.id === 'yolo' ? status.permission
+      : (!bound && screen && adapter.permissions?.read(screen)) || status?.permission;
     const catalog = observation?.models || (!bound && adapter.controls?.models && !profile?.fixedModel && (!summary || status?.model)
       ? adapter.controls.models(this, entry, { refreshLoad: !summary }) : null);
     const models = catalog && (summary ? await Promise.race([catalog, delay(125)]) : await catalog);
@@ -2069,10 +3101,16 @@ export class LocalNode {
       : { interruptTurnId: nativeTurn?.state === 'running' ? nativeTurn.id : null };
     // Native queueing targets the verified thread and never edits the terminal.
     return { inputReady: observation?.inputReady ?? Boolean(composer != null && (!adapter.runningComposer || composer !== 'draft')),
-      ...(agy && agyInterrupt),
+      ...((agy || bound) && agyInterrupt),
+      ...(bound && observation?.steerReady && this.journal.available() && {
+        steerReady: true, steerTurnId: observation.steerTurnId, ...(observation.followUpReady && { followUpReady: true }),
+      }),
       ...(adapter.runningComposer && { interruptReady: traeComposerCanStop(running),
+        steerReady: Boolean(workingScreen && !inputBlock && traeComposerCanStop(running)
+          && this.journal.available() && await steeringSocket(this.agentHistories.get(entry), entry.thread)),
         queueReady: Boolean(workingScreen && this.traeQueueExecutable(entry)),
         terminalDraft: composer === 'draft' }),
+      ...(agy && !bound && { terminalDraft: composer === 'draft' }),
       ...(inputBlock !== undefined && { inputBlock }),
       ...(model && { model, label: profile?.fixedModel || current?.label || status?.label || status?.model,
         effort: profile?.fixedModel ? null : effort, ...(speedModes?.length && { speed: status.speed }) }),
@@ -2116,7 +3154,7 @@ export class LocalNode {
     const agy = entry.kind === 'antigravity';
     const unavailable = () => new Failure(409, 'The Agent is not running a turn that can be stopped.');
     if (!source?.features?.interrupt || (await this.verify(entry.pane)).inMode) throw unavailable();
-    if (agy) {
+    if (agy || entry.kind === 'pi') {
       if (!hasThread(thread) || entry.thread !== thread || source.id !== thread) throw unavailable();
       const requiresTurn = source.features.interruptRequiresTurn === true
         || Object.hasOwn(await sessionControl(source, 'status'), 'interruptTurnId');
@@ -2142,12 +3180,51 @@ export class LocalNode {
     }
     const status = await sessionControl(source, 'settings', { model, effort });
     if (status.model !== model || (effort && status.effort !== effort)) throw new Failure(409, 'The Agent did not apply the selected model.');
-    return { model, effort: effort ?? null };
+    return { model: status.model, effort: status.effort ?? null, ...(status.label && { label: status.label }) };
+  }
+
+  async withNativeAntigravityInput(entry, action, { allowWorking = false, allowFinishedReview = false, steering = false } = {}) {
+    if (entry.kind !== 'antigravity') return action();
+    const identity = this.agentProcesses.get(entry);
+    const current = () => readAntigravitySidecar({ kind: entry.kind, process: identity,
+      target: { pane_id: entry.pane.pane } }, this.env);
+    const initial = await current();
+    const unavailable = () => new Failure(409, 'Check the Antigravity terminal before trying again.', 'agent_composer_unavailable');
+    if (steering && !initial?.managed) throw unavailable();
+    if (!initial?.managed) {
+      // The native CLI's presence lock can identify history even when the
+      // Workbench status recorder is temporarily unavailable.
+      if (!this.agentHistories.get(entry)?.nativeManaged && await antigravityManagedLaunch(identity) === false) return action();
+      throw unavailable();
+    }
+    const state = isAbsolute(this.env.XDG_STATE_HOME || '') ? join(this.env.XDG_STATE_HOME, 'tmux-agent-workbench') : workbenchState;
+    const verify = async () => {
+      const sidecar = await current();
+      if (sidecar?.status.approvalPending) throw new Failure(409, 'Approve or deny the request in the Antigravity terminal.', 'agy_terminal_approval');
+      if (sidecar?.resumeMismatch) throw new Failure(409, 'The Antigravity terminal has not opened the requested conversation.', 'agy_resume_mismatch');
+      if (sidecar?.resumePermissionPending) throw new Failure(409, 'Check the restored Antigravity permission in its terminal.', 'agy_resume_permission');
+      if (!sidecar?.managed || sidecar.procStart !== initial.procStart) throw unavailable();
+      const reviewEnded = Boolean(allowFinishedReview && closeStates.includes(entry.state) && hasThread(entry.thread)
+        && (sidecar.workbenchId ?? sidecar.id) === entry.thread && sidecar.reviewObservedAt !== undefined
+        && antigravityReviewEnded(sidecar, await this.agentScreen(entry.pane)));
+      if (steering && (!sidecar.working || (sidecar.workbenchId ?? sidecar.id) !== entry.thread)) throw unavailable();
+      if (!allowWorking && sidecar.status.inputReady === false && !reviewEnded) throw unavailable();
+      return { status: sidecar.status, reviewEnded };
+    };
+    return withAntigravityInput(state, { ...identity, proc_start_ticks: initial.procStart }, async () => {
+      const { status, reviewEnded } = await verify();
+      return action(status, verify, reviewEnded);
+    });
   }
 
   async deliverLocalSessionPrompt(entry, prompt) {
     const source = this.agentHistories.get(entry);
-    if (!source?.socket) return this.deliverTerminalPrompt(entry, prompt);
+    if (!source?.socket) return this.withNativeAntigravityInput(entry, (status, verify, reviewEnded) => {
+      if (prompt.settings?.permission && status?.permission?.id === 'yolo') {
+        throw new Failure(409, 'Start a new Antigravity terminal to change YOLO mode.');
+      }
+      return this.deliverTerminalPrompt(entry, { ...prompt, ...(prompt.queued || reviewEnded || prompt.images?.length ? { verifyNative: verify } : {}), reviewEnded });
+    }, { allowFinishedReview: true, allowWorking: prompt.queued?.running, steering: prompt.queued?.running });
     const check = async () => {
       if (entry.blockedReason === 'acp_unavailable') {
         throw new Failure(409, 'This ACP session is read-only. Open a new Agent to continue.', 'agent_acp_unavailable');
@@ -2224,20 +3301,53 @@ export class LocalNode {
     return this.terminalCatalog(JSON.stringify(['claude', env.HOME, env.CLAUDE_CONFIG_DIR]), () => readClaudeConversationModels(env));
   }
 
-  async antigravityConversationModels(entry) {
-    const pid = this.agentProcesses.get(entry)?.pid;
-    const get = await processEnvironment(pid, this.env);
-    const executable = process.platform === 'linux' && pid
-      ? await readlink('/proc/' + pid + '/exe').catch(() => null) : null;
-    if (executable && (!isAbsolute(executable) || !/^agy(?:-[a-z0-9._-]+)?$/i.test(basename(executable)))) return [];
-    const env = { ...this.env };
-    const home = get('HOME');
-    if (home && isAbsolute(home)) env.HOME = home;
-    return this.terminalCatalog(JSON.stringify(['agy', executable, env.HOME]),
-      () => readAntigravityConversationModels(env, executable || undefined));
+  async antigravityConversationModels(entry, platform = process.platform) {
+    const identity = this.agentProcesses.get(entry);
+    if (!Number.isSafeInteger(identity?.pid) || !await sameProcess(identity)) return [];
+    if (platform !== 'linux') {
+      // Preserve existing native discovery on platforms without procfs.
+      const get = await processEnvironment(identity.pid, this.env);
+      const env = { ...this.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+      const home = get('HOME');
+      if (home && isAbsolute(home)) env.HOME = home;
+      const key = JSON.stringify(['agy-native', identity.pid, identity.started_at_ticks, env.HOME]);
+      const models = await this.terminalCatalog(key, () => readAntigravityConversationModels(env));
+      return await sameProcess(identity) ? models : [];
+    }
+    if (!isAbsolute(identity.executable || '')) return [];
+    const proc = '/proc/' + identity.pid;
+    let executableFile;
+    try {
+      const [executable, argv, environment] = await Promise.all([
+        readlink(proc + '/exe'), readFile(proc + '/cmdline', 'utf8'), readFile(proc + '/environ', 'utf8'),
+      ]);
+      const clean = (path) => path.replace(/ \(deleted\)$/, '');
+      const home = environment.split('\0').find((item) => item.startsWith('HOME='))?.slice(5);
+      if (!isAbsolute(home || '') || clean(executable) !== clean(identity.executable)
+          || !matchesAntigravityInvocation(executable, argv.split('\0')[0])) return [];
+      executableFile = await open(proc + '/exe', 'r');
+      const bound = await executableFile.stat();
+      const sameExecutable = async () => {
+        const [current, currentArgv] = await Promise.all([
+          stat(proc + '/exe').catch(() => null), readFile(proc + '/cmdline', 'utf8').catch(() => null),
+        ]);
+        return current && current.dev === bound.dev && current.ino === bound.ino && currentArgv === argv
+          && await sameProcess(identity);
+      };
+      if (!bound.isFile() || bound.mode & 0o022
+          || (bound.uid !== process.getuid?.() && bound.uid !== 0) || !await sameExecutable()) return [];
+      const env = { ...this.env, HOME: home, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+      const key = JSON.stringify(['agy', identity.pid, identity.started_at_ticks, identity.proc_start_ticks, bound.dev, bound.ino, home]);
+      const models = await this.terminalCatalog(key, () => readAntigravityConversationModels(env, undefined, executableFile.fd));
+      return await sameExecutable() ? models : [];
+    } catch {
+      return [];
+    } finally {
+      await executableFile?.close().catch(() => {});
+    }
   }
 
-  async operateTerminalMenu(entry, adapter, action) {
+  async operateTerminalMenu(entry, adapter, action, queued) {
     const unavailable = () => new Failure(409, 'The Agent terminal did not confirm the requested setting.');
     const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before changing settings.', 'agent_terminal_draft');
     const { pane } = entry;
@@ -2251,11 +3361,17 @@ export class LocalNode {
     let commandDraft;
     let ownsDraft = adapter.commandDraft || terminalCommandDraft;
     const registeredSlash = adapter.slash || terminalSlash;
-    const screen = () => this.agentScreen(pane, undefined, 0, trae);
+    const screen = async () => {
+      if (queued) await this.verifyQueuedAntigravityEditor(entry, queued);
+      const view = await this.agentScreen(pane, undefined, 0, trae);
+      if (queued && (view.windowViewers !== 0 || adapter.inputBlock?.(view))) throw unavailable();
+      return view;
+    };
     const verify = async () => {
       const current = await this.chatAgent(entry.id, entry.thread, pane.key);
+      if (queued) await this.verifyQueuedAntigravityEditor(entry, queued, current);
       requireIdleTraeTerminal(current);
-      if (current.kind !== entry.kind || !(closeStates.includes(current.state) || current.state === 'unknown') || current.pane.inMode) throw unavailable();
+      if (current.kind !== entry.kind || !(readyStates.includes(current.state) || current.state === 'unknown') || current.pane.inMode) throw unavailable();
     };
     const wait = async (read, failure) => {
       const until = Date.now() + 2100;
@@ -2266,7 +3382,16 @@ export class LocalNode {
       } while (Date.now() < until);
       throw failure || unavailable();
     };
-    const keys = (...keys) => this.tmux(['send-keys', '-t', pane.pane, ...keys]);
+    const sendKeys = async (input, composer) => {
+      const command = ['send-keys', '-t', pane.pane, ...input];
+      if (!queued) return this.tmux(command);
+      const guard = composer ? antigravityInputGuard(pane, composer, true) : antigravityInputLocation(pane, await screen(), true);
+      await this.verifyQueuedAntigravityEditor(entry, queued);
+      const output = await this.tmux(['if-shell', '-F', '-t', pane.pane, guard,
+        command.map(tmuxArg).join(' ') + ' ; display-message -p workbench-setting-key', 'display-message -p workbench-setting-skipped']);
+      if (output.trim() !== 'workbench-setting-key') throw unavailable();
+    };
+    const keys = (...keys) => sendKeys(keys);
     const requireEmpty = async (expected) => {
       if (trae && adapter.inputBlock?.(await screen()) === 'trae_sign_in') {
         throw new Failure(409, 'Sign in to TraeX in the terminal before changing settings.', 'trae_sign_in');
@@ -2278,6 +3403,11 @@ export class LocalNode {
       if (input === 'draft' || (trae && registeredSlash(before, '/model'))) throw draft();
       if (!input) throw unavailable();
       if (input === 'placeholder') {
+        if (queued) {
+          const probe = await this.probeQueuedAntigravityHint(entry, before, screen, queued);
+          if (!expected(probe)) throw unavailable();
+          return probe;
+        }
         await keys(adapter.cursorProbe);
         await delay(120);
         const probe = await screen();
@@ -2291,7 +3421,7 @@ export class LocalNode {
       const before = await requireEmpty(expected);
       commandDraft = command;
       ownsDraft = adapter.commandDraft || terminalCommandDraft;
-      await keys('-l', command);
+      await sendKeys(['-l', command], before);
       await wait((view) => registeredSlash(view, command));
       await verify();
       const staged = await screen();
@@ -2348,8 +3478,8 @@ export class LocalNode {
         await keys(key);
       },
       pressInComposer: async (key, expected) => {
-        await requireEmpty(expected);
-        await keys(key);
+        const before = await requireEmpty(expected);
+        await sendKeys([key], before);
       },
       choose: async (read, match, commit = 'Enter') => {
         const visible = (view) => {
@@ -2388,11 +3518,13 @@ export class LocalNode {
         else if (commandDraft && ownsDraft(current, commandDraft)) {
           await keys(...Array(commandDraft.length).fill('BSpace'));
         }
-      } catch {} finally { this.terminalControls.delete(pane.key); }
+      } catch (error) {
+        if (error?.code === 'agy_queued_input_unverified') throw error;
+      } finally { this.terminalControls.delete(pane.key); }
     }
   }
 
-  async changeTerminalSettings(entry, { model, effort }, adapter) {
+  async changeTerminalSettings(entry, { model, effort }, adapter, queued) {
     requireIdleTraeTerminal(entry);
     const options = await adapter.controls.models(this, entry);
     const option = options.find(({ id }) => id === model);
@@ -2412,7 +3544,7 @@ export class LocalNode {
     if (!option || (option.efforts.length ? !option.efforts.includes(effort) : effort != null)) {
       throw new Failure(400, 'Select a model and mode supported by the Agent.');
     }
-    await this.operateTerminalMenu(entry, adapter, (menu) => adapter.controls.changeModel(menu, option, effort));
+    await this.operateTerminalMenu(entry, adapter, (menu) => adapter.controls.changeModel(menu, option, effort), queued);
     return { model, effort };
   }
 
@@ -2435,12 +3567,12 @@ export class LocalNode {
     return { profiles: adapter.permissions.options(current, screen).map(({ id, mode, labelKey, descriptionKey }) => ({ id, mode, labelKey, descriptionKey })) };
   }
 
-  async changeTerminalPermission(entry, { permission }, adapter) {
+  async changeTerminalPermission(entry, { permission }, adapter, queued) {
     const unavailable = () => new Failure(409, 'Could not confirm the permission mode in the Agent terminal.');
     if (adapter.permissions.change) {
       const option = adapter.permissions.options().find(({ id }) => id === permission);
       if (!option) throw new Failure(400, 'Select a permission mode supported by the Agent.');
-      await this.operateTerminalMenu(entry, adapter, (menu) => adapter.permissions.change(menu, option));
+      await this.operateTerminalMenu(entry, adapter, (menu) => adapter.permissions.change(menu, option), queued);
       return { permission };
     }
     const read = async () => {
@@ -2453,7 +3585,7 @@ export class LocalNode {
       if (!mode) throw unavailable();
       return mode;
     };
-    if (!closeStates.includes(entry.state) || entry.pane.inMode) throw unavailable();
+    if (!readyStates.includes(entry.state) || entry.pane.inMode) throw unavailable();
     let current = await read();
     if (!adapter.permissions.options(current).some(({ id }) => id === permission)) {
       throw new Failure(400, 'Select a permission mode supported by the Agent.');
@@ -2461,7 +3593,7 @@ export class LocalNode {
     const seen = new Set();
     while (current.id !== permission && !seen.has(current.id)) {
       const latest = await this.chatAgent(entry.id, entry.thread, entry.pane.key);
-      if (latest.kind !== entry.kind || !closeStates.includes(latest.state) || (await read()).id !== current.id) throw unavailable();
+      if (latest.kind !== entry.kind || !readyStates.includes(latest.state) || (await read()).id !== current.id) throw unavailable();
       seen.add(current.id);
       await this.tmux(['send-keys', '-t', entry.pane.pane, adapter.permissions.key]);
       const until = Date.now() + 850;
@@ -2477,10 +3609,40 @@ export class LocalNode {
     return { permission };
   }
 
+  codexUpdateKey(entry) {
+    const { key, session, window } = entry.pane;
+    return JSON.stringify([entry.id, entry.thread, key, session, window]);
+  }
+
+  async changeCodexUpdate({ agent, thread, pane, ticket, action }) {
+    const initial = await this.chatAgent(agent, thread, pane);
+    if (initial.kind !== 'codex') throw new Failure(409, 'This Agent is not Codex.');
+    const key = this.codexUpdateKey(initial);
+    return this.codexUpdates.change(key, ticket, action, async () => {
+      const entry = await this.chatAgent(agent, thread, pane);
+      if (entry.kind !== 'codex' || this.codexUpdateKey(entry) !== key) {
+        throw new Failure(409, 'The Codex update prompt or installation changed.', 'codex_update_changed');
+      }
+      const screen = await this.codexScreen(entry.pane);
+      return { entry, screen, identity: this.agentProcesses.get(entry) };
+    });
+  }
+
   async readCodexSettings(entry, { summary }) {
-    const [models, screen, recorded] = await Promise.all([
+    const screen = await this.codexScreen(entry.pane, true).catch(() => null);
+    const picker = (await this.picker(entry, screen))?.card;
+    if (picker && picker.kind !== 'update') return { picker, inputBlock: 'picker', inputReady: false, modelWritable: false, permissionWritable: false };
+    const terminalDialog = screen ? codexDialog(screen) : null;
+    const update = await this.codexUpdates.observe(this.codexUpdateKey(entry), {
+      entry, screen, identity: this.agentProcesses.get(entry),
+    });
+    const block = screen ? codexInputBlock(screen) : undefined;
+    const inputBlock = block === 'codex_update' && entry.thread ? null : block;
+    if (inputBlock === 'codex_update') {
+      return { inputBlock, ...(picker && { picker }), codexUpdate: update, terminalDialog, inputReady: false, modelWritable: false, permissionWritable: false };
+    }
+    const [models, recorded] = await Promise.all([
       summary ? this.models().catch(() => []) : this.models(),
-      this.codexScreen(entry.pane).catch(() => null),
       entry.thread && this.history.latestSettings(entry.thread).catch(() => null),
     ]);
     const footer = screen && codexSettings(screen.text, screen.cursor, models);
@@ -2489,8 +3651,12 @@ export class LocalNode {
     const speed = footer?.speed ?? (model === recorded?.model ? recorded?.speed : null);
     const label = models.find((candidate) => candidate.id === model)?.label || model;
     const permission = recorded?.permission || await codexLaunchPermission(this.agentProcesses.get(entry)?.pid);
-    const inputBlock = screen ? codexInputBlock(screen) : undefined;
-    return { model, effort, label, speed, permission, inputBlock,
+    const working = summary && entry.state === 'working' && entry.thread && screen && !inputBlock && !terminalDialog;
+    const steerReady = Boolean(working && codexComposer(screen) === '' && this.agentProcesses.get(entry)
+      && this.journal.available() && await this.queries.read('queue', 'steer/' + entry.thread,
+        () => codexSteeringReady(codexControlSocket(this.env), entry.thread)));
+    return { model, effort, label, speed, permission, inputBlock, codexUpdate: update, terminalDialog,
+      ...(working && { steerReady, terminalDraft: Boolean(codexComposer(screen)) }),
       ...(summary ? { inputReady: Boolean(screen && !inputBlock && codexComposer(screen) !== null) } : { models }) };
   }
 
@@ -2548,7 +3714,7 @@ export class LocalNode {
       bracketed: true,
       check: async () => {
         const latest = await this.chatAgent(entry.id, entry.thread, entry.pane.key);
-        if (!(allowWorking ? promptStates : closeStates).includes(latest.state) || latest.pane.inMode) {
+        if (!(allowWorking ? promptStates : readyStates).includes(latest.state) || latest.pane.inMode) {
           throw new Failure(409, 'Wait for the current turn to finish before running this command.');
         }
         const screen = await this.requireEmptyCodexComposer(entry.pane, true);
@@ -2574,39 +3740,46 @@ export class LocalNode {
     throw new Failure(409, 'Codex did not accept the command.');
   }
 
-  async codexDirectory(entry) {
+  async conversationDirectory(entry) {
     const target = await this.verify(entry.pane);
     const cwd = (await this.tmux(['display-message', '-p', '-t', target.pane, '#{pane_current_path}'])).trimEnd();
-    if (!isAbsolute(cwd)) throw new Failure(409, 'Could not identify the Codex workspace.');
+    if (!isAbsolute(cwd)) throw new Failure(409, 'Could not identify the Agent workspace.');
     return cwd;
   }
 
-  async readConversationFile(entry, { path, allowOutsideWorkspace, htmlImage, archiveEntry, archiveVersion, download }) {
-    const cwd = await this.codexDirectory(entry);
+  async conversationLinkPath(entry, path, message) {
+    if (entry.kind !== 'codex' || message === undefined || !validRelativePreviewPath(path)) return path;
+    const directory = await this.history.previewDirectory(entry.thread, message, this.agentHistories.get(entry)?.filename);
+    return resolve(directory, path);
+  }
+
+  async readConversationFile(entry, { path, message, allowOutsideWorkspace, htmlImage, archiveEntry, archiveVersion, download }) {
+    const cwd = await this.conversationDirectory(entry);
+    const requested = await this.conversationLinkPath(entry, path, message);
     const options = { htmlImage, archiveEntry, archiveVersion, download };
-    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { ...options, allowOutsideWorkspace });
+    if (allowOutsideWorkspace === true) return readWorkspaceFile(requested, cwd, { ...options, allowOutsideWorkspace });
     const [repository, roots] = await Promise.all([
       run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
         env: this.env, timeout: 2000, maxBuffer: 16 * 1024,
       }).then(({ stdout }) => stdout.trimEnd()).catch(() => cwd),
-      entry.thread ? this.history.previewRoots(entry.thread).catch(() => []) : [],
+      entry.kind === 'codex' && entry.thread ? this.history.previewRoots(entry.thread).catch(() => []) : [],
     ]);
-    return readWorkspaceFile(path, cwd, { ...options, repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots });
+    return readWorkspaceFile(requested, cwd, { ...options, repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots });
   }
 
-  async resolveFavoriteFile({ agent, thread, pane, path }) {
+  async resolveFavoriteFile({ agent, thread, pane, path, message }) {
     if (!hasThread(thread) || !validRelativePreviewPath(path)) throw new Failure(400, 'Invalid file path.');
     const entry = await this.chatAgent(agent, thread, pane);
-    const cwd = await this.codexDirectory(entry);
+    const cwd = await this.conversationDirectory(entry);
+    const absolute = resolve(cwd, await this.conversationLinkPath(entry, path, message));
     await this.chatAgent(agent, thread, pane);
-    const absolute = resolve(cwd, path);
     if (!validAbsolutePreviewPath(absolute)) throw new Failure(400, 'Invalid file path.');
     return { path: absolute };
   }
 
   async codexCapabilities(entry, { kind }) {
     if (kind === 'commands') return { suggestions: await this.commands(entry) };
-    const cwd = await this.codexDirectory(entry);
+    const cwd = await this.conversationDirectory(entry);
     if (kind === 'permissions') {
       const profiles = await readPermissionChoices(this.env, cwd);
       return { profiles: profiles.map(({ id, mode, description }) => ({ id, mode, description })) };
@@ -2616,9 +3789,10 @@ export class LocalNode {
 
   async commands(entry) {
     const key = entry.pane.key;
-    const cached = this.commandLists.get(key);
-    if (cached?.until > Date.now()) return cached.items;
-    const fallback = cached?.items || webCommands;
+    return this.queries.read('commands', key, (previous) => this.discoverCommands(entry, previous || webCommands));
+  }
+
+  async discoverCommands(entry, fallback) {
     if (!promptStates.includes(entry.state) || entry.pane.inMode) return fallback;
     const before = await this.codexScreen(entry.pane).catch(() => null);
     if (!before || codexComposer(before) !== '') return fallback;
@@ -2650,10 +3824,7 @@ export class LocalNode {
       }
     }
     if (!items.size) return fallback;
-    const list = [...items.values()];
-    this.commandLists.set(key, { items: list, until: Date.now() + 30_000 });
-    if (this.commandLists.size > 64) this.commandLists.delete(this.commandLists.keys().next().value);
-    return list;
+    return [...items.values()];
   }
 
   async changeCodexPermission(entry, { agent, thread, pane, permission }) {
@@ -2662,7 +3833,7 @@ export class LocalNode {
       const current = await this.history.latestSettings(entry.thread).catch(() => null);
       if (current?.permission?.mode === 'yolo') return { permission };
     }
-    const cwd = await this.codexDirectory(entry);
+    const cwd = await this.conversationDirectory(entry);
     const option = typeof permission === 'string' && permission.startsWith('mode:')
       ? (await readPermissionChoices(this.env, cwd)).find(({ id }) => id === permission)?.arguments
       : (await readPermissions(this.env, cwd)).find(({ id }) => id === permission)?.id;
@@ -2696,28 +3867,38 @@ export class LocalNode {
     await delay(450);
     const after = await this.codexScreen(entry.pane).catch(() => null);
     this.recentSnapshot = null;
-    const output = after ? codexOutput(before.text, after.text) : '';
+    let terminalDialog = after ? codexDialog(after) : null;
+    // A masked or unfamiliar picker may leave no recognizable text at all.
+    // A line diff is safe only if a visible cursor still has a known composer.
+    if (!terminalDialog && after && (after.cursorVisible === false
+        || (after.cursorVisible === true && !['', text.trim()].includes(codexComposer(after))))) {
+      terminalDialog = { kind: 'unknown' };
+    }
+    if (terminalDialog?.kind === 'replace_goal' && !codexDialogMatchesCommand(terminalDialog, text)) {
+      terminalDialog = { kind: 'unknown' };
+    }
+    const output = after && !terminalDialog ? codexOutput(before.text, after.text) : '';
     const command = text.split(' ', 1)[0].toLowerCase();
     if (after && output.includes("'" + command + "' is disabled while a task is in progress")
         && codexComposer(after) === text.trim()) {
       const target = await this.verify(entry.pane);
       const latest = await this.codexScreen(target);
-      if (codexComposer(latest) !== text.trim()) return { output };
+      if (codexComposer(latest) !== text.trim()) return { output, terminalDialogVersion: 1 };
       // Keep the cursor past the command name so Tab queues the draft in
       // Codex instead of completing the slash menu.
       await this.tmux(['send-keys', '-t', target.pane, '-l', ' ', ';', 'send-keys', '-t', target.pane, 'Tab']);
       const accepted = await this.waitCodexScreen(target, (screen) => codexComposer(screen) === '', 1400);
       if (!accepted) throw new Failure(409, 'Codex did not accept the command.');
-      return { queued: true };
+      return { queued: true, terminalDialogVersion: 1 };
     }
-    return { output };
+    return terminalDialog ? { terminalDialog, terminalDialogVersion: 1 } : { output, terminalDialogVersion: 1 };
   }
 
-  async paste(pane, bytes, { bracketed = false, submit = false, check, terminalWatch } = {}) {
-    return this.pasteParts(pane, bytes.length ? [bytes] : [], { bracketed, submit, check, terminalWatch });
+  async paste(pane, bytes, options = {}) {
+    return this.pasteParts(pane, bytes.length ? [bytes] : [], options);
   }
 
-  async pasteParts(pane, parts, { bracketed, submit, check, terminalWatch }) {
+  async pasteParts(pane, parts, { attached = 0, bracketed = false, submit = false, submitKey = 'Enter', check, terminalWatch, guardComposer, guardInput }) {
     await this.verify(pane);
     const names = [];
     try {
@@ -2734,13 +3915,27 @@ export class LocalNode {
           if (code !== 0) throw new Failure(502, 'Unable to deliver terminal input.');
         } finally { clearTimeout(timer); }
       }
-      if (check) await check();
-      await this.verify(pane);
+      const screen = await check?.();
+      if (!guardComposer && !guardInput) await this.verify(pane);
       // Individual bracketed path pastes let Codex attach each image to the same turn.
       const commands = names.map((name) => ['paste-buffer', '-r', '-d', '-b', name, '-t', pane.pane, ...(bracketed ? ['-p'] : [])]);
-      if (submit) commands.push(['send-keys', '-t', pane.pane, 'Enter']);
+      if (submit) commands.push(['send-keys', '-t', pane.pane, submitKey === 'M-m' ? 'M-m' : 'Enter']);
       if (commands.length) {
-        if (terminalWatch?.exclusive) await this.guardedTerminalCommand(terminalWatch, pane, commands.map((command) => command.join(' ')).join(' ; '));
+        if (guardComposer || guardInput) {
+          const unattended = guardComposer === 'unattended' || guardComposer === 'running';
+          const writtenAfter = Date.now();
+          const written = commands.map((command) => command.join(' ')).join(' ; ') + ' ; display-message -p workbench-queued-input';
+          const skipped = 'display-message -p workbench-queued-input-skipped';
+          const sent = guardInput ? await this.runAntigravityQuestionCommand(pane.pane, guardInput(screen), written, skipped)
+            : await this.tmux(['if-shell', '-F', '-t', pane.pane, antigravityInputGuard(pane, screen, unattended, unattended && antigravityIdleLines(screen, attached, guardComposer === 'running')), written, skipped]);
+          if (sent.trim() === 'workbench-queued-input-skipped') {
+            if (guardInput) throw changedAntigravityQuestion();
+            throw new Failure(409, 'The Antigravity composer changed before input.', unattended
+              ? 'agy_queued_input_not_written' : 'agent_composer_unavailable');
+          }
+          if (sent.trim() !== 'workbench-queued-input') throw new Failure(409, 'The Antigravity composer changed.', 'agent_composer_unavailable');
+          return { writtenAfter };
+        } else if (terminalWatch?.exclusive) await this.guardedTerminalCommand(terminalWatch, pane, commands.map((command) => command.join(' ')).join(' ; '));
         else await this.tmux(commands.flatMap((command, index) => index ? [';', ...command] : command));
       }
     } finally {
@@ -2849,6 +4044,11 @@ export class LocalNode {
 
   append(watch, chunk) {
     if (!chunk.length) return;
+    // Parse a shadow copy only. Never reply to probes or use terminal output to grant input.
+    watch.osc ??= new Osc7501Parser();
+    for (const event of watch.osc.push(chunk.toString('latin1')).events) {
+      if (event.kind === 'status') watch.programState = event.state === 'clear' ? null : event.state;
+    }
     watch.frames.push({ seq: ++watch.seq, chunk });
     watch.bytes += chunk.length;
     while (watch.bytes > maxBytes && watch.frames.length) watch.bytes -= watch.frames.shift().chunk.length;
@@ -3179,7 +4379,12 @@ export class LocalNode {
     if (!['largest', 'smallest', 'manual', 'latest'].includes(effective)) throw new Failure(409, 'The tmux window size policy is unavailable.');
     if (effective === 'manual') { watch.checked = 0; return false; }
     const restorePolicy = policy ? `set-option -w -t ${pane.window} window-size ${policy}` : `set-option -wu -t ${pane.window} window-size`;
-    const unchanged = `#{&&:#{==:#{${ownerOption}},${token}},#{&&:#{==:#{window_width}x#{window_height},#{${sizeOption}}},#{&&:#{==:#{session_attached},0},#{==:#{window-size},${effective}}}}}`;
+    // Other ignore-size observers do not control tmux geometry. Restore the
+    // original size when they are the only clients left, too; never resize a
+    // window controlled by a regular attached client.
+    const noSizingClients = `#{||:#{==:#{session_attached},0},#{m/r:^o+$,${panelClients}}}`;
+    const originalWindow = `#{&&:#{==:#{session_id},${pane.session}},#{&&:#{==:#{window_id},${pane.window}},#{==:#{window_linked},0}}}`;
+    const unchanged = `#{&&:${originalWindow},#{&&:#{==:#{${ownerOption}},${token}},#{&&:#{==:#{window_width}x#{window_height},#{${sizeOption}}},#{&&:${noSizingClients},#{==:#{window-size},${effective}}}}}}`;
     const restore = `resize-window -t ${pane.window} -x ${originalWidth} -y ${originalHeight} ; ${restorePolicy}`;
     const cleanup = `set-hook -u -t ${tmuxArg(pane.session)} ${hookName} ; if-shell -F -t ${pane.pane} ${tmuxArg(unchanged)} ${tmuxArg(restore)} ; set-option -pqu -t ${pane.pane} ${ownerOption} ; set-option -pqu -t ${pane.pane} ${sizeOption}`;
     const hook = `if-shell -F ${tmuxArg(`#{==:#{hook_client},${watch.clientName}}}`)} ${tmuxArg(cleanup)}`;
@@ -3328,10 +4533,14 @@ export class LocalNode {
 
   cleanup() {
     prunePromptImages();
+    this.codexUpdates.cleanup();
     for (const [id, watch] of this.watches) if (watch.closed || Date.now() - watch.seen > ttl) this.watchClose(id);
   }
 
   close() {
+    this.codexUpdates.close();
+    this.cliLifecycle.close();
+    this.antigravityQueue?.close();
     for (const id of this.watches.keys()) this.watchClose(id);
   }
 
@@ -3381,6 +4590,56 @@ export class LocalNode {
   }
 
   request(method, args) {
+    const target = method === 'input' ? { pane: this.watches.get(args.watch)?.pane?.key } : args;
+    return this.operations.run(method, target, (keys) => {
+      if (method === 'close-target' || method === 'switch-agent' || method === 'switch-agent-handoff') {
+        const held = method === 'close-target' && args.scope === 'agent' && args.heldClose;
+        return this.checkTransition(keys, held && args).then(() => held
+          ? this.antigravityQueue.withHeldMessages(held.thread, held.revision, () => this.dispatchRequest(method, args))
+          : this.dispatchRequest(method, args));
+      }
+      return this.dispatchRequest(method, args);
+    }, () => this.panes());
+  }
+
+  async checkTransition(keys, confirmed) {
+    const catalog = await this.catalog(true);
+    if (catalog.snapshotAvailable === false || catalog.catalogStale) {
+      throw new Failure(409, 'Refresh the Agent list before closing or switching.');
+    }
+    const entries = catalog.agents.filter((entry) => keys.has(entry.pane?.key) && !entry.exited);
+    if (confirmed) {
+      const [agent] = entries;
+      if (entries.length !== 1 || agent.id !== confirmed.agent || agent.kind !== 'antigravity'
+          || !closeStates.includes(agent.state) || !this.antigravityQueueSource(agent)
+          || agent.thread !== confirmed.heldClose.thread) {
+        throw new Failure(409, 'The Agent changed. Review Close Agent again.', 'close_queue_changed');
+      }
+    }
+    for (const entry of entries) {
+      if (entry.stale || entry.backgroundTasks > 0 || ['working', 'background'].includes(entry.state)) {
+        throw new Failure(409, 'Wait for active work and background checks to finish.');
+      }
+      if (entry.kind === 'codex') {
+        const screen = await this.codexScreen(entry.pane, true);
+        if (codexComposer(screen)) throw new Failure(409, 'Keep the terminal open until its draft is saved.', 'codex_terminal_draft');
+      }
+      if (!entry.thread) continue;
+      let pending;
+      if (entry.kind === 'antigravity') pending = this.antigravityQueue?.items(entry.thread);
+      else if (entry.kind === 'codex' && entry.chatFeatures?.queue) {
+        // Never reuse a UI poll here. A queued input can arrive between polls.
+        pending = await readCodexQueue(codexControlSocket(this.env), entry.thread);
+      } else if (entry.kind === 'traex' && entry.chatFeatures?.queue) {
+        pending = (await this.readTraeChatQueue(entry, entry)).items;
+      }
+      if (pending?.length && !confirmed) {
+        throw new Failure(409, 'Resolve queued messages before closing or switching the Agent.', 'close_queue_pending');
+      }
+    }
+  }
+
+  dispatchRequest(method, args) {
     switch (method) {
       case 'completion-candidates': return this.completionCandidates(args);
       case 'completion-summary': return this.completionSummary(args);
@@ -3393,22 +4652,28 @@ export class LocalNode {
       case 'rename-agent': return this.renameAgent(args);
       case 'sidebar-sort': return this.setSort(args.sort);
       case 'launch-options': return this.launchOptions(args);
+      case 'set-machine-cli-default': return this.setMachineCliDefault(args);
       case 'direction-executor-defaults': return this.directionExecutorDefaults(args);
       case 'executor-selection': return this.executorSelection(args);
       case 'kanban-call': return this.kanbanCall(args);
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
       case 'move-agent': return this.moveAgent(args);
+      case 'agent-switch-options': return this.switchAgent(args);
+      case 'switch-agent-handoff': return this.switchAgent(args, true, true);
+      case 'switch-agent': return this.switchAgent(args, true);
+      case 'order-agent-window': return this.orderAgentWindow(args);
+      case 'move-agent-folder': return this.moveAgentFolder(args);
       case 'move-agent-with-handoff': return this.moveAgent(args, true);
       case 'executor-handoff-source': return this.executorHandoffSource(args);
       case 'executor-handoff-target': return this.executorHandoffTarget(args);
       case 'history': return args.archivedKind
         ? this.archivedTranscript(args.thread, args.before, args.archivedKind, args.includeSkills === true)
-        : this.transcript(args.agent, args.before, args.thread, args.includeSkills === true);
+        : this.transcript(args.agent, args.before, args.thread, args.includeSkills === true, args.questionReceipt);
       case 'chat-queue': return this.chatQueue(args);
-      case 'answer-chat-question': return this.answerTraeQuestion(args);
+      case 'answer-chat-question': return args.action === undefined ? this.answerTraeQuestion(args) : this.answerAntigravityQuestion(args);
       case 'kanban': return this.kanban(args);
-      case 'tasks': return this.tasks();
+      case 'tasks': return this.tasks(args);
       case 'task-create': return this.createTask(args);
       case 'task-sort': return this.setTaskSort(args);
       case 'task-pin': return this.setTaskPin(args);
@@ -3431,14 +4696,28 @@ export class LocalNode {
           ? { download: { offset, version } } : { htmlImage, archiveEntry, archiveVersion };
         return readWorkspaceFile(path, '/', { ...options, allowOutsideWorkspace: true });
       }
-      case 'prompt': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings);
-      case 'prompt-with-images': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images);
+      case 'cli-lifecycle': return this.cliLifecycle.handle(args);
+      case 'acp-decision': return this.decideAcp(args);
+      case 'choose-picker': return this.choosePicker(args);
+      case 'steer-prompt': return args.nativeAgy === true ? this.steerNativeAntigravity(args) : this.steerPrompt(args);
+      case 'prompt': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, undefined, undefined, args.protocolVersion);
+      case 'prompt-with-images': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images, undefined, args.protocolVersion);
       case 'queue-prompt': {
+        const agy = ['antigravity', 'antigravity-fenced', 'antigravity-held'].includes(args.defer);
+        if (agy) {
+          const result = this.queueAntigravityPrompt(args);
+          return args.protocolVersion === 1 ? result.then((value) => queueReceipt(args.requestId, 'antigravity', value)) : result;
+        }
         if (!hasThread(args.queueTurnId)) throw new Failure(400, 'Invalid TraeX queue request.');
-        return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images, args.queueTurnId);
+        const result = this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images, args.queueTurnId);
+        return args.protocolVersion === 1 ? result.then((value) => queueReceipt(args.requestId, 'traex', value)) : result;
       }
+      case 'remove-queued-prompt': return this.manageAntigravityPrompt(args);
+      case 'hold-queued-prompt': return this.manageAntigravityPrompt(args, 'hold');
+      case 'resume-queued-prompt': return this.manageAntigravityPrompt(args, 'resume');
       case 'interrupt': return this.interrupt(args);
       case 'chat-settings': return this.settings(args);
+      case 'codex-update': return this.changeCodexUpdate(args);
       case 'change-chat-settings': return this.changeSettings(args);
       case 'change-chat-speed': return this.changeSpeed(args);
       case 'chat-capabilities': return this.capabilities(args);
@@ -3449,7 +4728,10 @@ export class LocalNode {
       case 'sidebar-shell': return this.sidebarShell(args);
       case 'create-session': return this.createSession(args.name);
       case 'open': return this.watchOpen(args.pane, args.sidePanel === true, args.exclusive === true);
-      case 'read': return this.watchRead(args.watch, args.after);
+      case 'read': return this.watchRead(args.watch, args.after).then((frame) => {
+        const state = this.watches.get(args.watch)?.programState;
+        return state === undefined ? frame : { ...frame, programState: state };
+      });
       case 'input': {
         const submit = args.submit === true && typeof args.data === 'string' && args.data.endsWith('\r');
         const data = submit ? args.data.slice(0, -1) : args.data;
@@ -3471,7 +4753,7 @@ export class LocalNode {
       if (adapter?.image) return adapter.image(source, Number(message), Number(index));
       return this.history.image(thread, Number(message), Number(index), source.filename, source.format, source.binding);
     }
-    const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
+    const entry = (await this.catalog(true, [], agent)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Image is unavailable.');
     const source = this.agentHistories.get(entry);
     const history = conversationAdapter(entry.kind)?.session;
@@ -3487,7 +4769,7 @@ export class LocalNode {
       const source = await this.archivedSource(thread, archivedKind);
       return this.history.toolResult(thread, Number(call), Number(result), source.filename, source.format, source.binding);
     }
-    const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
+    const entry = (await this.catalog(true, [], agent)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     const source = this.agentHistories.get(entry);
     if (!thread || !entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
     return this.history.toolResult(entry.thread, Number(call), Number(result), source?.filename, source?.format, source?.binding);
@@ -3500,7 +4782,7 @@ export class LocalNode {
       return this.history.skill(thread, Number(message), Number(index), source.filename);
     }
     if (archivedKind) throw new Failure(404, 'Recorded skill is unavailable.');
-    const entry = (await this.catalog(true)).agents.find((item) =>
+    const entry = (await this.catalog(true, [], agent)).agents.find((item) =>
       item.id === agent && item.chat && item.kind === 'codex' && matchesThread(item, thread));
     if (!entry?.thread) throw new Failure(404, 'Recorded skill is unavailable.');
     return this.history.skill(entry.thread, Number(message), Number(index), this.agentHistories.get(entry)?.filename);

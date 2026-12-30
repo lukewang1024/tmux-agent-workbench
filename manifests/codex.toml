@@ -97,7 +97,7 @@ state = "idle"
 region = "codex_status"
 visible = "idle"
 matcher = { all = { items = [
-  { contains = { value = "background terminal running" } },
+  { line_regex = { value = '^\s*[1-9]\d* background terminals? running(?: · /ps.*)?\s*$' } },
   { line_regex = { value = "^\\s*[›❯](\\s+.*)?\\s*$" } }
 ] } }
 

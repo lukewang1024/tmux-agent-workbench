@@ -95,6 +95,7 @@ pub(super) struct Inputs {
     pub owner: Option<Owner>,
     pub executor: Option<Executor>,
     pub node: Option<String>,
+    pub legacy_task_reader: bool,
     pub previous_executor_checked: bool,
     pub dispatch: Option<routing::Target>,
     pub continuation: Option<continuation::Observation>,
@@ -106,9 +107,9 @@ pub(super) fn executor_defaults(
     actor: &Actor,
     remote: Option<&direction::executor_defaults::Settings>,
 ) -> Result<direction::executor_defaults::Settings, String> {
-    let direction = actor
-        .direction
-        .ok_or("This operation needs a verified direction Owner.")?;
+    let Some(direction) = actor.direction else {
+        return Ok(Default::default());
+    };
     if actor.node.is_none() {
         return direction::executor_defaults::Settings::load(paths, direction);
     }
@@ -487,44 +488,50 @@ fn handoff(
         if let Some(existing) = board.handoffs.get(&id) {
             return Ok(json!({ "task": existing.task }));
         }
-        let mut active = board.tasks.values_mut().filter(|task| {
-            (task.state != Status::Done || task.retirement_pending())
+        let active = board.tasks.values_mut().filter(|task| {
+            task.active()
                 && task.executor.as_ref().is_some_and(|executor| {
                     executor.thread == thread && executor.node == source.node
                 })
         });
-        let task = active.next();
-        if active.next().is_some() {
-            return Err("the Executor has multiple active tasks".into());
-        }
+        // Legacy physical window moves apply to every card on this thread.
+        // Commit all revisions together or leave every address untouched.
         let mut old_owner = source.clone();
-        let task_id = if let Some(task) = task {
-            let owner = task.owner.as_ref().ok_or("the active task has no Owner")?;
-            let executor = task.executor.as_mut().expect("filtered by Executor");
-            let current = executor.direction.unwrap_or(owner.direction);
-            if current == source.direction {
-                old_owner = owner.clone();
-                executor.direction = Some(destination.direction);
-                destination.session.clear();
-                task.owner = Some(destination.clone());
-                task.revision = task
-                    .revision
-                    .checked_add(1)
-                    .ok_or("task revision exhausted")?;
-                task.record(
-                    &Actor::observer(),
-                    "handed-off",
-                    Some(format!("{} → {}", old_owner.name, destination.name)),
-                );
-                Some(task.id)
-            } else if current == destination.direction {
-                None
-            } else {
-                return Err("the Executor's active task belongs to another direction".into());
+        let mut moved = Vec::new();
+        destination.session.clear();
+        for task in active {
+            let owner = task.routing_contact();
+            let current = task
+                .executor
+                .as_ref()
+                .and_then(|e| e.direction)
+                .unwrap_or(owner.direction);
+            if current == destination.direction {
+                continue;
             }
-        } else {
-            None
-        };
+            if current != source.direction || task.pending_notices().next().is_some() {
+                return Err(
+                    "Verify placement and finish all pending deliveries before moving this Agent"
+                        .into(),
+                );
+            }
+            old_owner = owner;
+            task.executor.as_mut().expect("matched thread").direction = Some(destination.direction);
+            if task.owner.is_some() {
+                task.owner = Some(destination.clone());
+            }
+            task.revision = task
+                .revision
+                .checked_add(1)
+                .ok_or("task revision exhausted")?;
+            task.record(
+                &Actor::observer(),
+                "handed-off",
+                Some(format!("{} → {}", old_owner.name, destination.name)),
+            );
+            moved.push(task.id);
+        }
+        let task_id = moved.first().copied();
         let header = task_id.map_or_else(
             || "[Workbench Executor handoff]".into(),
             |id| format!("[Workbench Executor handoff · Task #{id}]"),
@@ -538,6 +545,9 @@ fn handoff(
                 " Task #{task} went from Owner {} to Owner {} with its existing state and Executor.",
                 old_owner.name, destination.name
             ));
+        }
+        if moved.len() > 1 {
+            body.push_str(&format!(" Active tasks: {moved:?}"));
         }
         let mut pending = Vec::new();
         for (owner, recipient) in [
@@ -651,23 +661,25 @@ fn record_executor_transfer(
         node: transfer.destination_node.clone(),
     };
     let mut active = board.tasks.values().filter(|task| {
-        (task.state != Status::Done || task.retirement_pending())
+        task.active()
             && task.executor.as_ref().is_some_and(|executor| {
                 executor.node == transfer.executor_node && executor.thread == transfer.thread
             })
     });
     let changed = "the task or Executor changed; refresh and try again";
-    let task_id = active.next().map(|task| task.id);
-    if active.next().is_some() || task_id != transfer.task {
+    let task_id = active
+        .find(|task| transfer.task.is_none_or(|id| task.id == id))
+        .map(|task| task.id);
+    if task_id != transfer.task {
         return Err(changed.into());
     }
     let mut task_handoff = None;
     let body = if let Some(task_id) = task_id {
         let task = board.tasks.get_mut(&task_id).ok_or(changed)?;
-        let owner = task.owner.as_ref().ok_or(changed)?;
+        let owner = task.routing_contact();
         let executor = task.executor.as_mut().ok_or(changed)?;
         if task.revision != transfer.revision
-            || task.state == Status::Done
+            || task.state.ended()
             || owner.node != transfer.owner_node
             || owner.direction != transfer.owner_direction
             || executor.direction.unwrap_or(owner.direction) != transfer.executor_direction
@@ -683,13 +695,8 @@ fn record_executor_transfer(
             .revision
             .checked_add(1)
             .ok_or("task revision exhausted")?;
-        task.pending_deliveries.clear();
-        if task
-            .delivery
-            .as_ref()
-            .is_some_and(|notice| notice.queued_at.is_none())
-        {
-            task.delivery = None;
+        if task.pending_notices().next().is_some() {
+            return Err("Finish pending task deliveries before transfer".into());
         }
         // An older local Core can rewrite the board. Use an existing
         // history event as the commit record for this prepared transfer.
@@ -971,23 +978,19 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
 
 fn validate_actor(actor: &Actor) -> Result<(), String> {
     if let Some(node) = actor.node.as_deref()
-        && (!valid_node(node)
-            || node == "local"
-            || matches!(actor.role, ActorRole::Inbox | ActorRole::Retrospective))
+        && (!valid_node(node) || node == "local")
     {
         return Err("this role is not available from a paired machine".into());
     }
-    if actor.node.is_some()
-        && matches!(actor.role, ActorRole::Owner | ActorRole::Worker)
-        && (actor.direction.is_none() || actor.thread.is_none())
-    {
-        return Err("the remote actor needs a verified direction and thread".into());
+    if actor.role == ActorRole::Agent && actor.thread.is_none() {
+        return Err("the Agent needs a verified thread".into());
     }
     Ok(())
 }
 
 fn set_status(
     paths: &Paths,
+    server: Option<&ServerIdentity>,
     id: u64,
     revision: u64,
     state: Status,
@@ -997,38 +1000,82 @@ fn set_status(
     if route(paths)? == Some(Route::Connector) {
         return Err("task status must be changed on the board host".into());
     }
-    let actor = text(actor, 128, "an administrator identity")?;
+    let actor = Actor {
+        title: text(actor, 128, "an administrator identity")?,
+        ..Actor::observer()
+    };
     let note = text(note, 6000, "a status change reason")?;
     let _lock = lock_task(paths, id)?;
     let path = board_path(paths);
     let board: State = state_file::read(&path)?;
+    if state == Status::Archived && crate::confirmations::has_pending_task(paths, id)? {
+        return Err("resolve pending confirmations before archiving".into());
+    }
+    if state == Status::Archived
+        && let Some(agent) = board.tasks.get(&id).and_then(|t| t.executor.as_ref())
+        && has_pending_executor_handoff(paths, &board, id, agent.thread)?
+    {
+        return Err("finish pending handoff delivery before archiving".into());
+    }
     let executor = board
         .tasks
         .get(&id)
-        .filter(|task| task.state == Status::Done && state != Status::Done)
+        .filter(|task| task.state.ended() && !state.ended())
         .and_then(|task| task.executor.as_ref());
     let task = edit(&path, id, revision, executor, |task| {
         if task.state == state {
             return Ok(false);
         }
-        if (state == Status::Backlog && task.owner.is_some())
-            || (task.owner.is_none() && state != Status::Done && state != Status::Backlog)
-        {
-            return Err("this status does not match the task's assignment".into());
+        if state == Status::Archived {
+            if !matches!(task.state, Status::Blocked | Status::Review | Status::Todo)
+                || task.pending_notices().next().is_some()
+                || task.retirement_pending()
+            {
+                return Err(
+                    "only archive paused work without outstanding notices or reflection".into(),
+                );
+            }
         }
-        task.state = state;
-        task.history.push(Event {
-            at: now(),
-            actor,
-            kind: "status-corrected".into(),
-            state,
-            note: Some(note),
-            actor_address: None,
-            previous_executor: None,
-            dispatch: None,
-        });
+        if task.state == Status::Archived
+            && !matches!(state, Status::Blocked | Status::Review | Status::Todo)
+        {
+            return Err("restore archived work before changing its outcome".into());
+        }
+        if state == Status::Backlog && task.executor.is_some() {
+            return Err("unassign the Agent before returning to backlog".into());
+        }
+        let previous = task.state;
+        if previous == Status::Cancelled && !matches!(state, Status::Backlog | Status::Todo) {
+            return Err("reopen a cancelled task as backlog or to do".into());
+        }
+        task.change_state(&actor, state);
+        task.record(&actor, "status-corrected", Some(note));
+        if (previous == Status::Cancelled || state == Status::Cancelled) && task.owner.is_some() {
+            task.notify(
+                Destination::DirectionOwner,
+                &actor,
+                NoticeKind::Update(previous),
+            );
+            if task.executor.is_some() {
+                task.notify(
+                    Destination::WindowSubagent,
+                    &actor,
+                    NoticeKind::Update(previous),
+                );
+            }
+        }
         Ok(true)
     })?;
+    let previous = board.tasks.get(&id).map(|task| task.state);
+    let mut task = task;
+    if previous != Some(state)
+        && (previous == Some(Status::Cancelled) || state == Status::Cancelled)
+    {
+        let keys: Vec<_> = task.pending_notices().map(|notice| notice.key).collect();
+        for key in keys {
+            task = dispatch_notice(&path, paths, server, task, key)?;
+        }
+    }
     Ok(json!({ "revision": task.revision, "state": task.state }))
 }
 
@@ -1070,6 +1117,7 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                     owner,
                     executor,
                     node: None,
+                    legacy_task_reader: false,
                     previous_executor_checked,
                     dispatch,
                     continuation,
@@ -1161,6 +1209,10 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             if let Some(request) = resolution {
                 target.resolved = Some(request.choice.plan(
                     &routing::Policy::load(paths)?,
+                    direction::cli_defaults::executor_cli(
+                        paths,
+                        request.choice.explicit_cli_requested(),
+                    )?,
                     &request.settings,
                     request.direction,
                     target.role,
@@ -1178,8 +1230,8 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             let card = board
                 .tasks
                 .get(&task)
-                .filter(|card| card.primary(&actor))
-                .ok_or("only this task's direction owner can route it")?;
+                .filter(|_| actor.may_route())
+                .ok_or("verified Agent required for routing")?;
             let recorded = request_id.is_some_and(|id| {
                 card.history.iter().any(|event| {
                     event
@@ -1188,16 +1240,8 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                         .is_some_and(|receipt| receipt.request_id == id)
                 })
             });
-            let defaults = if card
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.node.is_none())
-                && !recorded
-            {
-                Some(direction::executor_defaults::Settings::load(
-                    paths,
-                    card.owner.as_ref().expect("verified Owner").direction,
-                )?)
+            let defaults = if actor.node.is_none() && !recorded {
+                Some(executor_defaults(paths, &actor, None)?)
             } else {
                 None
             };
@@ -1237,7 +1281,15 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             state,
             actor,
             note,
-        } => set_status(paths, task, revision, state, &actor, &note),
+        } => set_status(
+            paths,
+            server.as_ref().ok(),
+            task,
+            revision,
+            state,
+            &actor,
+            &note,
+        ),
         Request::Handoff {
             id,
             thread,
@@ -1346,6 +1398,30 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archiving_is_reversible_without_acceptance_or_reassignment() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            state_dir: directory.path().join("state"),
+            config_dir: directory.path().join("config"),
+            cache_dir: directory.path().join("cache"),
+            runtime_dir: directory.path().join("runtime"),
+        };
+        let path = board_path(&paths);
+        let task = create_task(&path, &Actor::observer(), "Paused", "Details", None, None).unwrap();
+        let change = |r, s| set_status(&paths, None, task.id, r, s, "user", "deferred");
+        let r = task.revision;
+        change(r, Status::Blocked).unwrap();
+        assert!(change(r, Status::Archived).is_err());
+        change(r + 1, Status::Archived).unwrap();
+        let board: State = state_file::read(&path).unwrap();
+        let saved = &board.tasks[&task.id];
+        assert!(!saved.active());
+        assert!(saved.verification().is_none());
+        assert!(change(r + 2, Status::Done).is_err());
+        change(r + 2, Status::Blocked).unwrap();
+    }
 
     #[test]
     fn administrator_can_adjust_status_without_the_executor_or_a_notice() {
@@ -1475,9 +1551,9 @@ mod tests {
         let moved = read_operator(&paths, Some(72), None, None, None).unwrap();
         assert_eq!(moved["state"], "in-progress");
         assert_eq!(moved["description"], "Keep this work");
-        assert_eq!(moved["owner"]["direction"], json!(destination));
-        assert_eq!(moved["executor"]["direction"], json!(destination));
-        assert_eq!(moved["executor"]["thread"], json!(thread));
+        assert!(moved.get("owner").is_none());
+        assert_eq!(moved["assignee"]["direction"], json!(destination));
+        assert_eq!(moved["assignee"]["thread"], json!(thread));
         assert_eq!(moved["revision"], 4);
         let deliveries = pending();
         assert_eq!(deliveries.len(), 3);
@@ -1517,9 +1593,14 @@ mod tests {
 
         assert_eq!(request(&transfer, cross_id).unwrap()["task"], 72);
         let cross = read_operator(&paths, Some(72), None, None, None).unwrap();
-        assert_eq!(cross["owner"]["node"], "destination-host");
-        assert_eq!(cross["owner"]["direction"], json!(remote_direction));
-        assert_eq!(cross["executor"], moved["executor"]);
+        assert!(cross.get("owner").is_none());
+        assert_eq!(
+            read_board(&board_path(&paths), true).unwrap().tasks[&72]
+                .routing_contact()
+                .direction,
+            remote_direction
+        );
+        assert_eq!(cross["assignee"], moved["assignee"]);
         assert_eq!(cross["description"], moved["description"]);
         assert_eq!(cross["state"], moved["state"]);
         assert_eq!(cross["revision"], 5);
@@ -1546,7 +1627,7 @@ mod tests {
                 Uuid::new_v4(),
                 true,
             ),
-            ("owner", "executor-host", destination, Uuid::new_v4(), false),
+            ("owner", "executor-host", destination, Uuid::new_v4(), true),
             ("worker", "executor-host", destination, thread, true),
         ] {
             let visible = call(json!({
@@ -1721,10 +1802,9 @@ mod tests {
         assert_eq!(place(&with_task, id).unwrap()["task"], now_active.id);
         // Simulate another writer that knows only the old board schema.
         state_file::update(&board_path(&paths), |board: &mut Value| {
-            board
-                .as_object_mut()
-                .unwrap()
-                .retain(|key, _| matches!(key.as_str(), "tasks" | "retrospectives" | "deleted"));
+            board.as_object_mut().unwrap().retain(|key, _| {
+                matches!(key.as_str(), "schema" | "tasks" | "reviews" | "deleted")
+            });
             Ok(())
         })
         .unwrap();
@@ -1763,7 +1843,7 @@ mod tests {
         let owner_direction = Uuid::new_v4();
         let worker_direction = Uuid::new_v4();
         let worker_thread = Uuid::new_v4();
-        let inbox = json!({"role":"inbox","title":"Inbox"});
+        let inbox = json!({"role":"inbox","thread":Uuid::new_v4(),"title":"Inbox"});
         let owner = json!({"role":"owner","node":"owner-host","direction":owner_direction,"thread":Uuid::new_v4(),"title":"Owner"});
         let worker = json!({"role":"worker","node":"worker-host","direction":worker_direction,"thread":worker_thread,"title":"Worker"});
         let call = |value: Value| run_bridge(&paths, &value.to_string()).unwrap();
@@ -1847,7 +1927,7 @@ mod tests {
         let owner_dir = Uuid::new_v4();
         let executor_dir = Uuid::new_v4();
         let thread = Uuid::new_v4();
-        let inbox = json!({"role":"inbox","title":"Inbox"});
+        let inbox = json!({"role":"inbox","thread":Uuid::new_v4(),"title":"Inbox"});
         let owner = json!({"role":"owner","node":"owner-host","direction":owner_dir,"thread":Uuid::new_v4(),"title":"Owner"});
         let worker = json!({"role":"worker","node":"executor-host","direction":executor_dir,"thread":thread,"title":"Executor"});
         let command = |value: Value| run_bridge(&paths, &value.to_string());
@@ -1877,8 +1957,8 @@ mod tests {
 
         let mut impostor = owner.clone();
         impostor["node"] = json!("executor-host");
-        assert!(run(&impostor, show.clone()).is_err());
-        assert!(run(&worker, show.clone()).is_err());
+        assert!(run(&impostor, show.clone()).is_ok());
+        assert!(run(&worker, show.clone()).is_ok());
         assert!(
             command(json!({"mode":"ack","task":id,"key":root_notice[0]["key"]})).unwrap()["recorded"]
                 == true
@@ -1906,12 +1986,12 @@ mod tests {
         assert_eq!(pending(), json!([]));
 
         assert_eq!(
-            run(&worker, show.clone()).unwrap()["executor"]["thread"],
+            run(&worker, show.clone()).unwrap()["assignee"]["thread"],
             thread.to_string()
         );
         assert!(command(json!({"mode":"confirm","actor":worker,"task":id})).is_ok());
         let mut wrong_worker = worker.clone();
-        wrong_worker["node"] = json!("owner-host");
+        wrong_worker["thread"] = Value::Null;
         assert!(command(json!({"mode":"confirm","actor":wrong_worker,"task":id})).is_err());
         let progress = json!({"command":"update","id":id,"revision":3,"state":"in-progress"});
         assert!(run(&wrong_worker, progress.clone()).is_err());
@@ -1921,19 +2001,16 @@ mod tests {
                 .unwrap_err()
                 .contains("current revision")
         );
+        let submit = json!({"command":"update","id":id,"revision":4,"state":"review","note":"Verified","routine":true});
+        assert!(run(&wrong_worker, submit.clone()).is_err());
+        let result = run(&worker, submit.clone()).unwrap();
+        assert_eq!(result["state"], "review");
+        assert_eq!(result["revision"], 5);
         assert!(
-            run(
-                &worker,
-                json!({"command":"update","id":id,"revision":4,"state":"review","note":"Verified"}),
-            )
-            .is_err()
+            run(&worker, submit)
+                .unwrap_err()
+                .contains("current revision")
         );
-        let result = run(
-            &worker,
-            json!({"command":"update","id":id,"revision":4,"note":"Verified"}),
-        )
-        .unwrap();
-        assert_eq!(result["state"], "in-progress");
         let worker_notices = pending();
         assert_eq!(worker_notices.as_array().unwrap().len(), 2);
         for (index, item) in worker_notices.as_array().unwrap().iter().enumerate() {
@@ -1946,6 +2023,8 @@ mod tests {
             assert_eq!(envelope["sender"]["node"], "executor-host");
             assert_eq!(envelope["sender"]["thread"], thread.to_string());
             assert_eq!(envelope["recipient"]["node"], "owner-host");
+            assert_eq!(envelope["recipient"]["direction"], owner_dir.to_string());
+            assert!(envelope["recipient"]["thread"].is_null());
             assert_eq!(envelope["task"]["revision"], index + 4);
             assert!(
                 !envelope["body"]
@@ -1967,6 +2046,15 @@ mod tests {
                 .unwrap()
                 .contains("Verified")
         );
+        assert_eq!(
+            run(
+                &worker,
+                json!({"command":"update","id":id,"revision":5,"state":"review","note":"Verified"}),
+            )
+            .unwrap()["revision"],
+            5
+        );
+        assert_eq!(pending(), worker_notices);
         let feedback = json!({"command":"update","id":id,"revision":5,"state":"review","note":"Review follow-up"});
         let review = run(&owner, feedback).unwrap();
         assert_eq!(review["revision"], 6);
@@ -2022,7 +2110,7 @@ mod tests {
         assert_eq!(
             run(
                 &owner,
-                json!({"command":"update","id":id,"revision":7,"state":"done","note":"Accepted"})
+                json!({"command":"update","id":id,"revision":7,"state":"done","verification":"Accepted"})
             )
             .unwrap()["state"],
             "done"
@@ -2062,12 +2150,12 @@ mod tests {
         invalid["executor"]["node"] = json!("executor-host");
         assert!(command(invalid).is_err());
         let mut invalid = direct.clone();
-        invalid["owner"]["direction"] = json!(executor_dir);
+        invalid["actor"]["thread"] = Value::Null;
         assert!(command(invalid).is_err());
         let own_task = command(direct.clone()).unwrap();
         assert_eq!(own_task["state"], "todo");
-        assert_eq!(own_task["owner"]["direction"], owner_dir.to_string());
-        assert_eq!(own_task["executor"]["thread"], thread.to_string());
+        assert!(own_task.get("owner").is_none());
+        assert_eq!(own_task["assignee"]["thread"], thread.to_string());
         assert_eq!(command(direct).unwrap(), own_task);
         let own_notice = pending();
         assert_eq!(own_notice.as_array().unwrap().len(), 1);

@@ -110,12 +110,18 @@ with tempfile.TemporaryDirectory(prefix='wb-assistant-pin-') as root:
             drain(.3)
             original_window = tmux('display-message', '-p', '-t', original, '#{window_id}')
             tmux('kill-session', '-t', 'z-assistant')
+            wait(lambda: 'Personal assistant' not in screen()[1], 'previous assistant pin retired')
             resumed = tmux('new-session', '-d', '-s', 'z-resumed', '-n', 'agent',
                            '-P', '-F', '#{pane_id}', shlex.quote(fixture))
             assert tmux('display-message', '-p', '-t', resumed, '#{window_id}') != original_window
             bind(resumed)
-            wait(lambda: 'Personal assistant' in screen()[1] and 'z-resumed' in screen()[2],
+            # The subtitle describes the task and folder. Verify the actual
+            # destination of the pin rather than looking for a session label.
+            wait(lambda: 'Personal assistant' in screen()[1] and ' 2' in screen()[0],
                  'assistant pinned after session resume into a new window')
+            tmux('send-keys', '-t', sidebar, '1')
+            wait(lambda: tmux('list-clients', '-F', '#{session_name}:#{pane_id}') == f'z-resumed:{resumed}',
+                 'first pin did not focus the resumed assistant')
             assert tmux('show-option', '-wqv', '-t', resumed, '@agent_focus') == ''
             print('PASS personal assistant remains first and reappears after its thread resumes in a new window')
     finally:

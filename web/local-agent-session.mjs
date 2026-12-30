@@ -1,23 +1,27 @@
 import { readFile, readlink, stat } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { basename, isAbsolute, join } from 'node:path';
-import { hasThread, sameProcess } from './history.mjs';
+import { hasThread, sameProcess } from './process-identity.mjs';
 import { Failure, workbenchState } from './state.mjs';
 
-export async function discoverLocalSession(agent, profile) {
+export async function discoverLocalSession(agent, profile, { includeNativeId = false } = {}) {
   const { process: identity, target } = agent;
-  if (!identity || !await sameProcess(identity)) return null;
+  if (!Number.isSafeInteger(identity?.pid) || identity.pid < 1) return null;
   const { pid } = identity;
   const directory = join(workbenchState, profile);
   const marker = await readFile(join(directory, pid + '.json'), 'utf8').then(JSON.parse, () => null).catch(() => null);
+  // Native sessions have no ACP marker. Only probe a process for a possible
+  // binding, and still verify it before using any marker data.
+  if (marker?.pid !== pid || !await sameProcess(identity)) return null;
   const socket = join(directory, pid + '.sock');
   const socketInfo = await stat(socket).catch(() => null);
   const cwd = process.platform === 'linux' ? await readlink('/proc/' + pid + '/cwd').catch(() => null) : target.current_path;
-  if (cwd && marker?.pid === pid && marker.cwd === cwd && hasThread(marker.id) && isAbsolute(marker.filename || '')
+  if (cwd && marker.cwd === cwd && hasThread(marker.id) && isAbsolute(marker.filename || '')
       && (basename(marker.filename) === marker.id + '.jsonl' || basename(marker.filename).endsWith('_' + marker.id + '.jsonl'))
       && Math.abs(marker.startedAt - identity.started_at_ticks * 1000) < 3000
       && socketInfo?.isSocket() && socketInfo.uid === process.getuid?.() && !(socketInfo.mode & 0o077)) {
     return { id: marker.id, cwd, filename: marker.filename, socket,
+      ...(includeNativeId && { nativeId: marker.nativeId }),
       ...(marker.features && { features: marker.features }) };
   }
   return null;
@@ -45,7 +49,7 @@ export function sessionControl(source, method, fields = {}) {
         } else if (result.error === 'session_unavailable') {
           reject(new Failure(409, 'This ACP session is read-only. Open a new Agent to continue.', 'agent_acp_unavailable'));
         } else if (result.error === 'turn_changed') {
-          reject(new Failure(409, 'The active turn changed. Try again if it is still running.'));
+          reject(new Failure(409, 'The active turn changed. Try again if it is still running.', 'acp_turn_changed'));
         } else if (result.error) reject(unavailable());
         else resolve(result);
       } catch { reject(unavailable()); }

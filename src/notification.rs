@@ -647,6 +647,8 @@ mod tests {
             label: "build".into(),
             thread_name: None,
             direction_manual_title: None,
+            sidebar_tags: Vec::new(),
+            sidebar_subtitle: None,
             task_progress: None,
             target: TmuxTarget {
                 session_id: "$1".into(),
@@ -668,6 +670,7 @@ mod tests {
             } else {
                 BaseState::Idle
             },
+            background_tasks: 0,
             display_state: if kind == AttentionKind::Blocked {
                 DisplayState::Blocked
             } else {

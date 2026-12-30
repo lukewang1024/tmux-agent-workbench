@@ -199,7 +199,7 @@ pub(crate) fn lock_placement(paths: &Paths, server: &ServerIdentity) -> io::Resu
 
 fn load_ledger(dir: &Path) -> io::Result<Ledger> {
     let path = dir.join("state.json");
-    match fs::read(path) {
+    match crate::state_db::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Ledger::default()),
         Err(error) => Err(error),
@@ -207,6 +207,9 @@ fn load_ledger(dir: &Path) -> io::Result<Ledger> {
 }
 
 fn save_ledger(dir: &Path, ledger: &Ledger) -> io::Result<()> {
+    if crate::state_db::save(&dir.join("state.json"), &serde_json::to_vec(ledger)?)? {
+        return Ok(());
+    }
     let temp = dir.join(format!(".state-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = OpenOptions::new()

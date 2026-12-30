@@ -1,0 +1,18 @@
+#!/bin/sh
+# Timer entrypoint for Web-only use. Reuse Continuum's per-server gate and
+# lock, and let the server supply the same environment as a status redraw.
+set -eu
+PATH="$HOME/.local/bin:${PATH:-/usr/bin:/bin}"
+export PATH
+server=$(tmux display-message -p '#{start_time}' 2>/dev/null) || exit 0
+case "$server" in ''|*[!0-9]*) exit 0 ;; esac
+[ "$(( $(date +%s) - server ))" -ge 900 ] || exit 0
+[ -z "$(tmux list-clients)" ] || exit 0
+case $(tmux show-option -gqv @resurrect-hook-post-save-all) in
+  *"/bin/workbench-resurrect-save-all"*) ;;
+  *) exit 0 ;;
+esac
+wb_tmux() { tmux "$@"; }
+. "$(dirname "$0")/../lib/assistant-sessions/paths.sh"
+[ ! -e "$(workbench_resurrect_dir)/workbench-team-restore-inventory.json" ] || exit 0
+tmux run-shell -b 'TMUX="$(tmux display-message -p "#{socket_path},#{pid},0")" exec "${XDG_DATA_HOME:-$HOME/.local/share}/tmux/plugins/tmux-continuum/scripts/continuum_save.sh"'

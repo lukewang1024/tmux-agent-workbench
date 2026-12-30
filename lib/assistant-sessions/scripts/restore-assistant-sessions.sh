@@ -308,6 +308,11 @@ while read -r entry; do
 				continue
 			fi
 			val=$(printf '%s\n' "$env_json" | jq -r --arg k "$var" '.[$k] // empty')
+			# Explicit CODEX_HOME canonicalizes the default root through symlinks,
+			# changing the hook trust path. Preserve only distinct profiles.
+			if [[ "$tool" == codex && "$var" == CODEX_HOME && ( "$val" == "$HOME/.codex" || "$val" -ef "$HOME/.codex" ) ]]; then
+				continue
+			fi
 			if [ -n "$val" ]; then
 				env_prefix="${env_prefix}${var}=$(shell_quote "$pane_cmd" "$val") "
 				nu_env="${nu_env}${var}: $(shell_quote "$pane_cmd" "$val"), "
@@ -437,6 +442,17 @@ while read -r entry; do
 		;;
 	esac
 
+	# The Linux AGY queue requires the CLI itself to own pane_pid. Replace
+	# the restore shell so a later CLI exit cannot send queued text to zsh.
+	if [ "$tool" = antigravity ] && [ "$kind" = session ] && [ "$(uname -s)" = Linux ]; then
+		case "$pane_cmd" in
+		sh|bash|dash|zsh|ksh|fish)
+			resume_cmd="exec ${resume_cmd#command }"
+			log_cmd="exec ${log_cmd#command }"
+			;;
+		esac
+	fi
+
 	# Resolve the working directory before touching the pane. A stale saved cwd
 	# must not leave the user with a cleared shell or resume into the wrong
 	# project. `&&` also covers the small disappearance/permission race between
@@ -508,4 +524,4 @@ done <"$tmpfile"
 
 rm -f "$tmpfile"
 
-log "restored $restored of $count assistant pane(s)"
+log "dispatched $restored of $count assistant pane(s); provider readiness not verified"

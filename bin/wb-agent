@@ -10,16 +10,54 @@
 #        WORKBENCH_AGENT=codex tmux-agent-workbench agent start --managed      # override per session/pane
 set -eu
 
-exec_codex()
+exec_workbench_cli()
 {
+  use_team=0
+  if [ "$agent" = codex ] && command -v agent-team >/dev/null 2>&1; then use_team=1; fi
+  explicit=0
   for arg do
     case $arg in
-      --team|--approve-for-me|--yolo|--dangerously-bypass-approvals-and-sandbox|-a|--ask-for-approval|--ask-for-approval=*)
-        exec agent-team start codex "$@"
-        ;;
+      --) break ;;
+      --team|--scene|--scene=*|--adjust|--adjust=*|--dry-run|--check|--team-dry-run)
+        if [ "$agent" != agy ]; then use_team=1; fi ;;
+      --approve-for-me|--no-yolo|--yolo|-y|--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--permission-mode|--permission-mode=*|--mode|--mode=*|-a|--ask-for-approval|--ask-for-approval=*|-s|--sandbox|--sandbox=*)
+        explicit=1 ;;
     esac
   done
-  exec agent-team start codex --approve-for-me "$@"
+  if [ "$explicit" = 1 ]; then
+    if [ "$use_team" = 1 ]; then exec agent-team start "$launcher" "$@"; fi
+    case "${1:-}" in
+      --no-yolo) shift ;;
+      --yolo) if [ "$agent" = agy ]; then shift; exec agy --dangerously-skip-permissions "$@"; fi ;;
+    esac
+    exec "$launcher" "$@"
+  fi
+  cli_dir=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
+  permission=$("$cli_dir/tmux-agent-workbench-cli" agent-permission --plain)
+  case $permission in
+    yolo)
+      if [ "$use_team" = 1 ]; then exec agent-team start "$launcher" --yolo "$@"; fi
+      case $agent in
+        agy) exec agy --dangerously-skip-permissions "$@" ;;
+        trae) exec traex --dangerously-bypass-approvals-and-sandbox "$@" ;;
+        codex) exec codex --yolo "$@" ;;
+      esac ;;
+    ask|auto)
+      case $agent:$permission in
+        agy:ask) exec agy --settings '{"agentMode":"default"}' "$@" ;;
+        agy:auto) exec agy --mode auto "$@" ;;
+        codex:ask) set -- --sandbox workspace-write --ask-for-approval on-request -c 'approvals_reviewer="user"' "$@" ;;
+        codex:auto) set -- --approve-for-me "$@" ;;
+        trae:ask) set -- --permission-mode default "$@" ;;
+        trae:auto) set -- --permission-mode auto "$@" ;;
+      esac
+      if [ "$use_team" = 1 ]; then exec agent-team start "$launcher" --no-yolo "$@"; fi
+      exec "$launcher" "$@" ;;
+    default)
+      if [ "$use_team" = 1 ]; then exec agent-team start "$launcher" --no-yolo "$@"; fi
+      exec "$launcher" "$@" ;;
+    *) echo 'Invalid Workbench Agent permission' >&2; exit 1 ;;
+  esac
 }
 
 exec_claude()
@@ -33,18 +71,6 @@ exec_claude()
     esac
   done
   exec agent-team start claude --permission-mode auto "$@"
-}
-
-exec_trae()
-{
-  for arg do
-    case $arg in
-      --team|--permission-mode|--permission-mode=*|-y|--yolo|--dangerously-bypass-approvals-and-sandbox)
-        exec agent-team start traex "$@"
-        ;;
-    esac
-  done
-  exec agent-team start traex --permission-mode auto "$@"
 }
 
 exec_opencode()
@@ -79,20 +105,32 @@ exec_opencode()
   exec agent-team start opencode --auto "$@"
 }
 
+# Inspection must not change the identity of the calling pane.
+stamp_pane=1
+for arg do
+  case $arg in
+    --) break ;;
+    --dry-run|--team-dry-run|--check) stamp_pane=0 ;;
+  esac
+done
+
 # Retain the managed-session marker for compatibility and legacy cleanup.
 # Task ownership lives on @workbench_task_root on each window.
-if [ "${WORKBENCH_MANAGED:-1}" = 1 ] && [ -n "${TMUX:-}" ]; then
+if [ "$stamp_pane" = 1 ] && [ "${WORKBENCH_MANAGED:-1}" = 1 ] && [ -n "${TMUX:-}" ]; then
   tmux set-option @workbench_task 1 2>/dev/null || true
 fi
 
 case ${1:-} in
-  codex|claude|traex|trae|opencode)
+  codex|claude|traex|trae|opencode|agy|antigravity)
     WORKBENCH_AGENT=$1
     shift
     ;;
 esac
 agent=${WORKBENCH_AGENT:-claude}
 [ "$agent" != traex ] || agent=trae
+[ "$agent" != antigravity ] || agent=agy
+launcher=$agent
+[ "$agent" != trae ] || launcher=traex
 WORKBENCH_AGENT=$agent
 WORKBENCH_PROFILE=${WORKBENCH_PROFILE:-$agent-default}
 export WORKBENCH_AGENT WORKBENCH_PROFILE
@@ -100,17 +138,16 @@ export WORKBENCH_AGENT WORKBENCH_PROFILE
 # Tool runners may sanitize their child environment before invoking commands.
 # Keep the launch identity on the pane as durable tmux metadata so commands
 # such as tmux-agent-workbench agent handoff can recover it after locating the calling pane.
-if [ -n "${TMUX_PANE:-}" ]; then
+if [ "$stamp_pane" = 1 ] && [ -n "${TMUX_PANE:-}" ]; then
   tmux set-option -p -t "$TMUX_PANE" @workbench_agent "$WORKBENCH_AGENT" 2>/dev/null || true
   tmux set-option -p -t "$TMUX_PANE" @workbench_profile "$WORKBENCH_PROFILE" 2>/dev/null || true
 fi
 case $agent in
   claude)   exec_claude "$@" ;;
-  codex)    exec_codex "$@" ;;
-  trae)     exec_trae "$@" ;;
+  codex|trae|agy) exec_workbench_cli "$@" ;;
   opencode) exec_opencode "$@" ;;
   *)
-    echo "tmux-agent-workbench agent start --managed: unknown WORKBENCH_AGENT='$agent' (want claude|codex|trae|opencode)" >&2
+    echo "tmux-agent-workbench agent start --managed: unknown WORKBENCH_AGENT='$agent' (want claude|codex|trae|agy|opencode)" >&2
     exit 2
     ;;
 esac

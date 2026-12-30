@@ -255,7 +255,7 @@ don't, the underlying scripts fall back to their own built-in default, so
 
 | Option | Bridged env var | Default | Effect |
 |---|---|---|---|
-| `@workbench-agent` | `WORKBENCH_AGENT` | `claude` | Which CLI `tmux-agent-workbench agent start --managed` execs: `claude`, `codex`, `trae`, or `opencode`. |
+| `@workbench-agent` | `WORKBENCH_AGENT` | `claude` | Selects the CLI for managed tasks. Choices include `claude`, `codex`, `traex`, `agy` and `opencode`. |
 | `@workbench-git-tool` | `WORKBENCH_GIT_TOOL` | `tig` | Git TUI opened on demand in a temporary popup (e.g. `lazygit`). |
 | `@workbench-code-root` | `WORKBENCH_CODE_ROOT` | `~/Code` | Root of your persistent repo checkouts. Layer 2 looks here to resolve a short repo name (`tmux-agent-workbench add web-app`) to its main checkout. |
 | `@workbench-workspace-root` | `WORKBENCH_WORKSPACE_ROOT` | `~/Workspace` | Workspace directions; task checkouts live at `<direction>/tasks/<task>/<repo>`. Legacy workspaces reopen as one existing task. |
@@ -421,16 +421,42 @@ All attention bindings can be changed with `@workbench-key-sidebar`,
 `@workbench-key-sidebar-all`, `@workbench-key-session`,
 `@workbench-key-agent`, and `@workbench-key-attention` before the plugin loads.
 
-The sidebar switches between Agents and Sessions from the current tmux server.
+Dragging the sidebar border updates the preferred width for this tmux server.
+Each window reserves room for its own main pane. To start at 48 columns after
+a server restart, set `width = 48` under `[sidebar]` in `config.toml`.
+
+The Agents toolbar uses one row. Click an icon or use its shortcut.
+
+| Control | Shortcut | Action |
+| --- | --- | --- |
+| Filters | `f` | Select states and tags. With nothing selected, all are shown. Use Show all for states or Reset for tags. |
+| Sort and groups | `g` | Sort by tag or priority. Expand or collapse one group or all groups. |
+| Search | `/` | Search pins and list rows by title, session, tag, CLI or pane ID. Enter hides the field and keeps the query. Esc or × clears it. |
+| Notifications | `b` | Review unseen events on this server. Clear all acknowledges the displayed events. |
+| Kanban | `K` | Open the board. |
+| Create | `+` | Open the creation menu. |
+
+Click the same menu icon again or press Esc to dismiss it. Click a different
+icon to switch menus. Press `!` in the list to reset search, tags and states.
+Group folds, the pinned area and team expansion are shared within a tmux
+server. Returning to a window reloads those choices even when focus remains
+in the main pane. Other windows keep their current rendering until activated.
+Search and filters stay local to each sidebar.
+
+The tmux sidebar reads the current server's snapshot. Web machine selection,
+cross-machine layout and browser-local drafts belong to the Web client.
+
+The sidebar switches between Agents, Tasks and Sessions from the current tmux server.
 Click the first Powerline segment or press `Tab` to switch views. The adjacent
 pinned count opens the pinned menu for the current view; the sort and global
 menu segments are also touchable. Pinned cards stay just below the bar. Select
 an Agent or session and press `p`, or use its item menu, to pin or unpin it.
 In Sessions, tap the pin icon at the right of a row to toggle its pin.
-Press a pinned card's `1`–`9` shortcut to visit it directly. Each view has
-its own pinned items. Pinned Agents appear once, in the pinned area.
-Keyboard, wheel, and touch navigation can move between pinned cards and ordinary rows. On short
-screens, the pinned menu still contains every pinned item.
+Press `1`–`9` to open the first nine pins directly, or `0` to browse all pins
+with the arrow keys, Home/End, the wheel and Enter. Press `P` to collapse or
+restore the pinned area. Each view has its own pins. Pinned Agents appear once.
+On normal screens the pinned area uses up to one third of the available height,
+with independent scrolling so ordinary rows stay accessible.
 
 Window-scoped `@agent_focus` markers follow Agent window moves, and session pins
 use a session-scoped `@workbench_session_focus` marker. Legacy personal-assistant
@@ -632,14 +658,18 @@ agent start claude
 agent start opencode --team
 ```
 
-Dynamic Codex recommendation rows use numbered shortcuts. Trae scene shortcuts
-remain `d/h/b`; `s/t` selects mode and `n/m` selects Native/tmux. The Codex
-panel's Permission control (`p`) defaults to Auto approval and can persistently
-switch to YOLO. Choose Fast with `f` or Ultra Fast with `u`. Workbench saves
-the choice independently of the model. Auto approval launches Codex with
-`--no-yolo --approve-for-me`; YOLO uses `--yolo` alone. Other tools keep their
-existing automatic approval flags.
-Quick Agent repeats the last successful launch's permission and speed choices.
+Dynamic Codex recommendation rows use numbered shortcuts. TraeX uses
+its native CLI for ordinary single sessions. Use `d/h/b` to pick a scene,
+`s/t` for mode and `n/m` for Native/tmux. Choose Fast with `f` or Ultra Fast
+with `u`. Quick Agent remembers model and speed choices.
+
+New Codex, TraeX and Antigravity Agents default to YOLO. This skips tool
+approvals and permits unrestricted command execution. Only use it with
+trusted work. Use **Settings → Agent defaults** to select one CLI per
+machine and choose CLI default, Ask when needed, Auto approval or YOLO.
+Ask and Auto use the CLI’s own approval controls. Use `p` in the launch menu
+for a one-time override. Running conversations retain their permissions.
+
 Single and native Team open one new window; pane Team lets `agent-team` create
 its own window, with no launcher pane left behind. Presentation is chosen at
 launch and never mixed mid-session.
@@ -891,6 +921,30 @@ command checks the revision it was given. A Workbench administrator can use
 **Adjust status** in Web task details. The new state and reason are recorded
 in the card's history and its Owner and Executor assignments are retained.
 
+Use **Cancelled** when the work is withdrawn. A direction Owner can run
+`kanban update ID --revision REV --state cancelled --note 'Reason'`. A Web
+Owner can choose **Cancelled** under **Adjust status**, including for a backlog
+card. Find these tasks in the Cancelled lane or with `kanban list --state cancelled`.
+A cancelled card retains its history and relations. The Executor becomes
+available for other work. Cancelled cards are excluded from completion, retrospective, and
+acceptance-triggered session closure. Workbench sends a status update to
+assignees. A notice already accepted by a recipient remains in its conversation.
+
+Use **Reopen task** to return an owned card to **To do** or an unassigned card
+to **Backlog**, with a reason. An owned card can also be reopened with
+`kanban update ID --revision REV --state todo --note 'Reason'`. Reopening
+retains the assignment and checks whether the Executor is available.
+
+Upgrade the authoritative board host, its running Core daemon, and its Web
+gateway before using Cancelled.
+Existing connectors can still read the canonical JSON status and receive the
+status notice. Update the connector CLI to accept `--state cancelled`.
+Once the board has recorded a cancellation, including in history, an older Core
+cannot read or write it. Keep a cancellation-aware Core available for rollbacks
+and keep the current task data. Reload older browser tabs to display the new
+lane. Browser and HTTP clients that render tasks can send
+`X-Workbench-Task-States: 2` to opt in to receiving cancelled states.
+
 #### Continue work from an earlier task
 
 Owners start a new request with
@@ -910,8 +964,13 @@ or `kanban continue ID --revision REV --preview` for an exact card.
 original session to verify. Workbench can finish that request in the background
 for two minutes. If the terminal still needs attention, inspect it and retry
 with the original request ID and revision. Codex and TraeX reopen by exact session ID.
-An AGY Workbench terminal uses its original ACP conversation and appends to
-the existing Workbench history. The task becomes active again only after
+Native Antigravity sessions reopen the same provider conversation and keep
+their Workbench task identity. Existing ACP sessions retain their original
+transport and history when recovered as Executors. After an ACP session has
+closed, `agy --conversation PROVIDER_UUID` can open its provider history in
+the native terminal from the same workspace and account. Check the active
+approval mode in that terminal before sending. Workbench task recovery still
+uses the original ACP record. The task becomes active again only after
 Workbench verifies the Executor and records the new instruction. A
 `delivery-pending` response means the instruction is recorded and the
 transport has yet to acknowledge it. Keep the original request ID and verify
@@ -955,11 +1014,18 @@ its live configuration before the first instruction; if startup needs input,
 resolve it in the retained Executor and run `direction finish-launch --pane PANE`.
 Claude uses a startup reader when available to hold known expired logins for
 `finish-launch`; unknown settings remain unverified. If the reader is unavailable,
-Claude retains its existing launch path. TraeX 0.221.0 and AGY 1.5.29 use a
-verified empty session and live readback before the first instruction when the
-matching Workbench reader is available. A known disagreement retains the launch;
-fields the CLI does not expose remain unknown. Unknown versions and older or
-missing readers retain the existing launch path and mark its first turn unverified.
+Claude retains its existing launch path. TraeX 0.221.0 uses a verified empty
+session and live readback when the matching reader is available. On Linux,
+AGY 1.5.29 opens its native terminal for Owners and Executors. Workbench
+checks the account, model and permission before sending the first message,
+then records the receipt from the same native conversation. New native
+sessions use the machine permission setting unless explicitly overridden.
+Use **Terminal** to confirm a new workspace when prompted, handle native
+tool approvals, and view complete tool output. If the launch is still
+waiting after a workspace confirmation, retry it with `finish-launch`.
+A known disagreement retains the launch. Fields the CLI does not expose remain
+unknown. Formal native AGY startup requires a verified provider version and
+reader. Other launch paths can report that first-turn settings are unverified.
 If a supported CLI's current screen cannot be recognized safely, inspect its
 retained terminal and use `finish-launch` after resolving the startup issue.
 Other supported CLIs retain their existing
@@ -1352,8 +1418,12 @@ to this public API and are retained for compatibility through 2.1.
 
 ### Layer 1 — repo-agnostic (`bin/`)
 
+- **`tmux-agent-workbench agent open SESSION CWD TITLE CLI [PROMPT]`** opens
+  a detached window and returns its pane ID. Check the pane before assigning
+  work. Use `tmux-agent-workbench agent start CLI [PROMPT]` in an existing
+  shell. Both commands use the default shown by `tmux-agent-workbench agent-permission`.
 - **`tmux-agent-workbench agent start --managed`** — launches the current task's
-  agent (`$WORKBENCH_AGENT`: `claude`, `codex`, `trae`, or `opencode`). New task
+  agent (`$WORKBENCH_AGENT` selects the CLI). New task
   windows launch this automatically. Agent/profile pane metadata supports handoff.
 - **`tmux-agent-workbench inspect <path> [--git|--editor|--shell] [--pane|--web]`** — opens
   one temporary tool, in a popup by default or a supporting pane with `--pane`.

@@ -380,7 +380,8 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
     { id: 'operator-key', grant: { role: 'operator', nodes: ['paired-1'] } },
     { id: 'local-operator-key', grant: { role: 'operator', nodes: ['local'] } },
   ];
-  const { port, store, cookie, cookies, requests } = await fixture(t, origin, '127.0.0.1:0', { keys, nodes: ['paired-1'] });
+  const { port, store, cookie, cookies, requests } = await fixture(t, origin, '127.0.0.1:0',
+    { keys, nodes: ['paired-1'], onAnswer: () => ({ question: null }) });
   const view = { Cookie: cookies['viewer-key'], Origin: origin };
   const operate = { Cookie: cookies['operator-key'], Origin: origin };
   const { viewId, ...session } = (await http(port, '/api/session', { headers: view })).data;
@@ -396,6 +397,18 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   assert.equal((await http(port, '/api/kanban/index', { headers: operate })).status, 403);
   assert.equal((await http(port, '/api/passkeys', { headers: operate })).status, 403);
   const post = (path, headers, input) => http(port, path, { method: 'POST', headers: { ...headers, ...json }, input });
+  for (const [node, headers] of [['local', view], ['paired-1', operate]]) {
+    assert.equal((await http(port, '/api/direction-cli-defaults?node=' + node, { headers })).status, 403);
+    assert.equal((await post('/api/direction-cli-defaults', headers, { node, role: 'owner', revision: 0, cli: 'codex' })).status, 403);
+  }
+  const answer = { node: 'local', agent: 'agy', pane: '1.2.3.4', thread: 'c5a27de3-936f-446e-9de1-797eaa1cfc00',
+    question: 'a'.repeat(64), revision: 'b'.repeat(64), action: { kind: 'review', answer: { kind: 'skip' } } };
+  assert.equal((await post('/api/chat-question', view, answer)).status, 403);
+  assert.equal((await post('/api/chat-question', operate, answer)).status, 403);
+  const localOperator = { Cookie: cookies['local-operator-key'], Origin: origin };
+  assert.equal((await post('/api/chat-question', localOperator, answer)).status, 200);
+  assert.deepEqual(requests.filter(({ method }) => method === 'answer-chat-question'),
+    [{ method: 'answer-chat-question', args: answer }]);
   assert.equal((await http(port, '/api/usage', { headers: view })).status, 200);
   assert.equal((await post('/api/usage', view, {})).status, 403);
   assert.equal((await post('/api/usage?automatic=1', view, {})).status, 403);

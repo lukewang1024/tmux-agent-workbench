@@ -7,7 +7,7 @@ import { gzipSync } from 'node:zlib';
 import MarkdownIt from 'markdown-it';
 import tar from 'tar-stream';
 import { readWorkspaceFile } from '../file-preview.mjs';
-import { githubMarkdownURL, linkPreviewSource, readerURL, workspaceLink } from '../public/link-policy.js';
+import { appLinkClient, githubMarkdownURL, linkPreviewSource, readerURL, workspaceLink } from '../public/link-policy.js';
 import { embeddedImageURL } from '../public/image-viewer.js';
 import { renderMarkdownAtLine } from '../public/file-preview.js';
 import { previewResponseError } from '../public/link-preview.js';
@@ -86,8 +86,8 @@ test('browser-only domains and their subdomains bypass previews in every mode', 
   for (const address of [
     'https://team.larkoffice.com/wiki/example?from=chat#heading',
     'https://team.feishu.cn/docx/example',
-    'https://bytedance.feishuapp.cn/baseapp/example',
-    'https://cloud.bytedance.net/goofy/channel/example',
+    'https://team.feishuapp.cn/baseapp/example',
+    'https://team.larkoffice.com/channel/example',
     'https://nested.cloud.bytedance.net/',
     'https://team.larksuite.com/docs/example',
     'https://larkoffice.com/',
@@ -107,6 +107,47 @@ test('browser-only domains and their subdomains bypass previews in every mode', 
   ]) {
     assert.deepEqual(linkPreviewSource(new URL(address), 'iframe'), { kind: 'iframe' });
   }
+});
+
+test('AppLink client actions use the regional launch host and preserve query and fragment bytes', () => {
+  const suffix = '/client/chat/chatter/add_by_link?link_token=fixture%2btoken%3D&from=a+b&from=a%20b&empty=#section%2f1';
+  for (const [host, nativeHost, label] of [
+    ['applink.feishu.cn', 'applink.feishu.cn', 'openInFeishu'],
+    ['applink.larkoffice.com', 'applink.feishu.cn', 'openInFeishu'],
+    ['applink.larksuite.com', 'applink.larksuite.com', 'openInLark'],
+  ]) {
+    assert.deepEqual(appLinkClient('https://' + host + suffix), { href: 'lark://' + nativeHost + suffix, label });
+  }
+  const wrapped = '/client/web_url/open?mode=window&url='
+    + encodeURIComponent('https://example.org/path?q=a%2Fb&next=%23first#second') + '#outer%2fanchor';
+  assert.equal(appLinkClient('https://applink.feishu.cn' + wrapped)?.href, 'lark://applink.feishu.cn' + wrapped);
+  assert.equal(appLinkClient('https://APPLINK.FEISHU.CN/client/calendar/open?#')?.href,
+    'lark://applink.feishu.cn/client/calendar/open?#');
+});
+
+test('AppLink client actions require a canonical service host and a supported route', () => {
+  const host = 'applink.feishu.cn';
+  const path = '/client/chat/open';
+  const address = 'https://' + host;
+  for (const href of [
+    'http://' + host + path, '//' + host + path, 'feishu://' + host + path, 'lark://' + host + path,
+    'https://applink.feishu.cn.example.org' + path, 'https://team.feishu.cn' + path,
+    'https://applink%2efeishu.cn' + path, 'https://applink.feishu.cn.' + path,
+    'https://applіnk.feishu.cn' + path, 'https://user@' + host + path, address + '@example.org' + path,
+    address + ':443' + path, address + ':8080' + path, address + '\\' + path,
+    address + '/client/chat/close', address + '/client/chat/open/', address + '/client/chat/%2e/open',
+    address + '/client/%63hat/open', address + '//client/chat/open', address + '/client/chat/open?x=%',
+    address + path + '?x=%0a', address + path + '?x=hello\tworld', address + path + '?brand_t=fixture',
+    address + path + '?lk_unique=false&lk_unique=true',
+  ]) assert.equal(appLinkClient(href), null, href);
+
+  const webView = address + '/client/web_url/open?url=';
+  for (const url of ['', 'https:///example.org', '//example.org/', 'https://user:password@example.org/',
+    'file:///example', 'javascript:example()', 'lark://example', 'http://example.org/',
+    'https://example.org/path\nfragment', 'https:\\example.org']) {
+    assert.equal(appLinkClient(webView + encodeURIComponent(url)), null, url);
+  }
+  assert.equal(appLinkClient(webView + 'https%3A%2F%2Fexample.org&url=https%3A%2F%2Felsewhere.example'), null);
 });
 
 test('reader view is limited to approved public article paths', () => {

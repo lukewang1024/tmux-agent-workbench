@@ -71,15 +71,13 @@ pub(super) fn change(
     // reassignments and relation edits are ordered even with an older core.
     let _board_lock = state_file::lock(&path.with_extension("lock"))?;
     let board: State = state_file::read(path)?;
-    let task = board
+    let _task = board
         .tasks
         .get(&id)
         .filter(|task| actor.is_none_or(|actor| task.visible(actor)))
         .ok_or("task not found")?;
     if let Some(actor) = actor
-        && !(task.primary(actor)
-            || task.secondary(actor)
-            || actor.role == ActorRole::Inbox && actor.node.is_none())
+        && !actor.is_agent()
     {
         return Err("you cannot edit this task's relations".into());
     }
@@ -119,7 +117,7 @@ mod tests {
         };
         let path = board_path(&paths);
         let actor = Actor {
-            role: ActorRole::Owner,
+            role: ActorRole::Agent,
             direction: Some(Uuid::new_v4()),
             thread: Some(Uuid::new_v4()),
             title: "Owner".into(),
@@ -172,12 +170,12 @@ mod tests {
         };
         assert_eq!(show(first, actor.clone()), json!([]));
         assert!(relate(first, first, false).is_err());
-        assert!(relate(first, local, false).is_err());
+        assert!(relate(first, local, false).is_ok());
         assert_eq!(relate(first, second, false).unwrap()["changed"], true);
         assert_eq!(relate(second, first, false).unwrap()["changed"], false);
         change(&path, None, local, first, true).unwrap();
         assert_eq!(show(first, actor.clone())[0]["title"], "Second");
-        assert_eq!(show(first, actor.clone()).as_array().unwrap().len(), 1);
+        assert_eq!(show(first, actor.clone()).as_array().unwrap().len(), 2);
         assert_eq!(show(second, actor.clone())[0]["id"], first);
         assert_eq!(show(local, Actor::observer())[0]["id"], first);
 
@@ -194,7 +192,7 @@ mod tests {
         assert!(relate(first, second, false).is_err());
         assert_eq!(relate(first, second, true).unwrap()["changed"], true);
         assert_eq!(relate(first, second, true).unwrap()["changed"], false);
-        assert_eq!(show(first, actor), json!([]));
+        assert_eq!(show(first, actor)[0]["id"], local);
     }
 
     #[test]

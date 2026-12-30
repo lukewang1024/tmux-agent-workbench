@@ -43,8 +43,8 @@ async function fixture(t) {
   insertSession.run(child, 'Background child session', root, session);
   const insertMessage = db.prepare('INSERT INTO message VALUES (?, ?, ?, ?)');
   const insertPart = db.prepare('INSERT INTO part VALUES (?, ?, ?, ?)');
-  const message = (id, owner, timestamp, role, parts) => {
-    insertMessage.run(id, owner, timestamp, JSON.stringify({ role }));
+  const message = (id, owner, timestamp, role, parts, extra) => {
+    insertMessage.run(id, owner, timestamp, JSON.stringify({ role, ...extra }));
     for (const [suffix, part] of parts) insertPart.run(id + '_' + suffix, owner, id, JSON.stringify(part));
   };
 
@@ -159,6 +159,50 @@ test('paginates in chronological order and serves validated attachments in nativ
   await assert.rejects(readOpenCodeImage(source, second.id, 0), { status: 404 });
 });
 
+test('reads OpenCode tools and their text results from the selected session only', { skip: !canBind }, async (t) => {
+  const { agent, active, message, title, track } = await fixture(t);
+  const part = (tool, state) => ({ type: 'tool', tool, state });
+  message('msg_tools', session, time, 'assistant', [
+    ['1', part('read', { status: 'completed', input: { filePath: 'example.txt' }, output: 'fixture text', time: { start: 10, end: 20 } })],
+    ['2', part('grep', { status: 'error', input: { pattern: 'fixture' }, error: 'fixture error' })],
+    ['3', part('bash', { status: 'running', input: { command: 'pwd' } })],
+  ]);
+  message('msg_other', sibling, time, 'assistant', [['1', part('read', { status: 'completed', output: 'other session' })]]);
+  const source = (await active()).get(agent.instance_id);
+  const { messages: [row] } = await readOpenCodeHistory(source);
+  assert.equal(row.text, '');
+  assert.deepEqual(row.tools.map(({ id, name, state, resultOffset }) => [id, name, state, resultOffset]), [
+    [1, 'read', 'finished', row.id], [2, 'grep', 'failed', row.id], [3, 'bash', 'running', undefined],
+  ]);
+  const result = (call) => openCodeSessionAdapter.history.toolResult(source, call, row.id);
+  assert.equal((await result(1)).output, 'fixture text');
+  const failed = await result(2);
+  assert.equal(failed.output, 'fixture error');
+  assert.equal(failed.failed, true);
+  await assert.rejects(result(3), { status: 404 });
+  await track(sibling);
+  await title('Other session in the same workspace');
+  await assert.rejects(result(1), { status: 404 });
+});
+
+test('OpenCode partial text uses the final message cursor and requires a live-history request', { skip: !canBind }, async (t) => {
+  const { db, agent, active, message } = await fixture(t);
+  message('msg_stream', session, time, 'assistant', [['1', { type: 'text', text: 'First chunk' }]], { time: { created: time } });
+  const source = (await active()).get(agent.instance_id);
+  const read = (options) => readOpenCodeHistory(source, undefined, options).then(({ messages: [row] }) => row);
+  const partial = await read({ includeLive: true });
+  assert.equal(partial.streaming, true);
+  assert.equal((await read()).streaming, undefined);
+  db.prepare('UPDATE part SET data = ? WHERE session_id = ? AND message_id = ?')
+    .run(JSON.stringify({ type: 'text', text: 'Full answer' }), session, 'msg_stream');
+  db.prepare('UPDATE message SET data = ? WHERE session_id = ? AND id = ?')
+    .run(JSON.stringify({ role: 'assistant', time: { created: time, completed: time + 3 } }), session, 'msg_stream');
+  const completed = await read({ includeLive: true });
+  assert.equal(completed.id, partial.id);
+  assert.equal(completed.text, 'Full answer');
+  assert.equal(completed.streaming, undefined);
+});
+
 test('reads the actual composer model, variant and TUI auto-approval without advertising writes or speed', async () => {
   const screen = (footer) => ({ text: [
     '  ┃  Ask anything…', '  ┃', '  ┃  ' + footer, '  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀', '     tab agents  ctrl+p commands',
@@ -172,6 +216,9 @@ test('reads the actual composer model, variant and TUI auto-approval without adv
     ...readonly, model: 'First Fixture Fixture', label: 'First Fixture Fixture', effort: 'low',
     permission: { id: 'Auto-approve', mode: 'auto', labelKey: 'permission_autoShort' },
   });
+  assert.equal(openCodeSessionAdapter.readStatus(screen('Build · Workbench fixture Fixture                       master')).label,
+    'Workbench fixture Fixture');
+  assert.equal(openCodeSessionAdapter.readStatus(screen('Build · First Fixture Fixture · low                 master')).effort, 'low');
   assert.deepEqual(await openCodeSettings(null, { text: 'Build auto · model · fast' }), readonly);
   assert.deepEqual(openCodeSessionAdapter.readStatus(screen('Build · First Fixture Fixture')).speedModes, []);
 });

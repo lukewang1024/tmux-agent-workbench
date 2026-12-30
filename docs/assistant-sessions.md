@@ -24,10 +24,26 @@ otherwise the new daemon starts after the old one naturally exits.
 | OpenCode 1 | Workbench hook, live PID plugin state, CLI argument, or cwd-scoped SQLite fallback | `opencode -s` |
 | OpenCode 2 | Foreground TUI session tracker, CLI argument, or cwd-scoped SQLite fallback | `opencode -s` |
 | Codex CLI | Workbench hook, PID tags, CLI argument, SQLite or rollout fallback | `codex resume` |
-| Pi | CLI session argument or cwd-scoped session file | `pi --session` |
+| Pi | Live Workbench extension, CLI session argument or cwd-scoped session file | `pi --session` with the extension reinstalled for managed sessions |
+| Antigravity (AGY) | Native status line or live ACP binding | `agy --conversation` or ACP `session/resume` |
+| DeepSeek Harness (DSH) | Live Workbench ACP binding | Official DSH launcher with ACP `session/resume` |
 | Oh My Pi (`omp`) | CLI session argument, terminal breadcrumb or session file | `omp --resume` |
 | Grok | PID registry or CLI session argument | `grok --resume` |
 | TraeX | Workbench lifecycle hook or session-peer file | `traex --resume` |
+
+Managed Pi, AGY and DSH require Node.js. Their sidecar stores
+`workbench-id:provider-id` after validating the live process binding. ACP
+continuations reuse the local transcript and never fall back to a new session.
+Native AGY starts with default permissions. A dispatch count only confirms
+that tmux received the command. Provider trust, sign-in and other prompts
+still need human input. Earlier snapshots without a binding cannot infer it
+from the project directory.
+
+On hosts used through Web Chat without an attached tmux client, schedule
+`bin/workbench-resurrect-detached` in a user timer every minute. It checks the
+default server after a 15-minute startup grace period, skips active restores
+and attached clients, and triggers the installed tmux-continuum script.
+Continuum retains its own lock and configured save interval.
 
 The file/database fallbacks are best-effort when a tool does not supply a
 unique live identity. OpenCode's database fallback and Pi's session-file
@@ -88,6 +104,18 @@ Agent Team state in place. Restore leaves those worker panes at their shells
 and skips standalone assistant replay for them.
 After reopening the direction, its owner can start a fresh pane team with
 `agent-team direction pane spawn NAME --file TASK.md`.
+
+## Read-only task members
+
+An Owner or the current Executor can run
+`agent-team direction research options --task ID` from their verified Workbench
+session. The Agent Team command checks task access through
+`tmux-agent-workbench direction task-context --task ID`. That receipt
+contains the verified role, direction, thread and CLI, and the current
+formal task state. It does not grant access to source accounts. Those grants
+and read-only member profiles are configured on the selected execution node.
+The original session retrieves its result with the Agent Team request UUID.
+Switching the task to another session does not transfer research receipts.
 
 ## Existing options and session-less commands
 

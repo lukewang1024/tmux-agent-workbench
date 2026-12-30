@@ -1,3 +1,4 @@
+import { addCodeToolbars } from './code-block.js?v=WORKBENCH_CACHE_VERSION';
 import { bindBackButton, button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const inset = 16;
@@ -75,6 +76,7 @@ export function renderMarkdownContent(body, html, t, canLoad) {
   for (const image of template.content.querySelectorAll('img[src]')) {
     prepareEmbeddedImage(image, embeddedImageURL(image.getAttribute('src')), t, canLoad);
   }
+  addCodeToolbars(template.content, t);
   body.append(template.content);
 }
 

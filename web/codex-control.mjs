@@ -9,7 +9,7 @@ export function codexControlSocket(env) {
   return env.WORKBENCH_WEB_CODEX_SOCKET || join(home, 'app-server-control', 'app-server-control.sock');
 }
 
-function readControl(path, message, read) {
+export function readControl(path, message, read) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket('ws://localhost/', {
       createConnection: () => createConnection(path), handshakeTimeout: 2000,
@@ -25,7 +25,7 @@ function readControl(path, message, read) {
       clearTimeout(timeout);
       if (pending) pending.reject(error || new Error());
       socket.terminate();
-      if (error) reject(new Failure(503, message));
+      if (error) reject(error instanceof Failure ? error : new Failure(503, message));
       else resolve(result);
     }
     function send(data) {
@@ -33,6 +33,7 @@ function readControl(path, message, read) {
     }
     function request(method, params) {
       return new Promise((resolveRequest, rejectRequest) => {
+        if (settled) return rejectRequest(new Error('Connection closed'));
         pending = { id: ++id, resolve: resolveRequest, reject: rejectRequest };
         send({ id, method, params });
       });
@@ -45,14 +46,16 @@ function readControl(path, message, read) {
       if (settled || !pending || response?.id !== pending.id || response.method) return;
       const { resolve: receive, reject: fail } = pending;
       pending = undefined;
-      if (response.error || !response.result) fail(new Error());
+      if (response.error || !response.result) fail(Object.assign(new Error(), {
+        code: response.error?.code, data: response.error?.data,
+      }));
       else receive(response.result);
     });
     socket.once('open', async () => {
       try {
         await request('initialize', { clientInfo: { name: 'workbench-web', version: '1' }, capabilities: { experimentalApi: true } });
         send({ method: 'initialized' });
-        finish(null, await read(request));
+        finish(null, await read(request, () => !settled));
       } catch (error) { finish(error); }
     });
   });
@@ -81,7 +84,7 @@ export function readCodexQueue(path, threadId) {
   });
 }
 
-export function codexDispatchRelease(path, threadId) {
+export function codexDispatchRelease(path, threadId, { allowUnloaded = false, allowActive = false } = {}) {
   return readControl(path, 'The current Executor queue could not be verified.', async (request) => {
     const { data, nextCursor } = await request('thread/queue/list', { threadId, limit: 1 });
     if (!Array.isArray(data)) throw new Error();
@@ -89,7 +92,10 @@ export function codexDispatchRelease(path, threadId) {
     // The server removes a queue item after starting its turn. Read the
     // thread after the queue so a just-consumed assignment cannot look idle.
     const { thread } = await request('thread/read', { threadId });
-    return thread?.id === threadId && thread.status?.type === 'idle' ? 'idle' : 'not-idle';
+    if (thread?.id !== threadId) return 'not-idle';
+    if (thread.status?.type === 'idle') return 'idle';
+    if (allowActive && thread.status?.type === 'active') return 'active';
+    return allowUnloaded && thread.status?.type === 'notLoaded' ? 'unloaded' : 'not-idle';
   });
 }
 

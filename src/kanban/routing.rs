@@ -22,6 +22,7 @@ pub enum Tier {
 pub(crate) enum Source {
     Explicit,
     Direction,
+    Machine,
     DirectionScene,
     #[default]
     Global,
@@ -173,6 +174,7 @@ impl Choice {
     pub(super) fn plan(
         &self,
         policy: &Policy,
+        machine_cli: Option<crate::status_menu::Tool>,
         settings: &direction::executor_defaults::Settings,
         direction: Uuid,
         role: direction::executor_defaults::MemberRole,
@@ -180,6 +182,7 @@ impl Choice {
         let requested = self.explicit()?;
         let selection = settings.resolve(
             policy,
+            machine_cli,
             direction,
             role,
             self.tier,
@@ -198,6 +201,10 @@ impl Choice {
             scene: selection.scene,
             override_reason,
         })
+    }
+
+    pub(super) fn explicit_cli_requested(&self) -> bool {
+        self.cli.is_some()
     }
 
     fn explicit(&self) -> Result<Option<(Profile, String)>, String> {
@@ -317,15 +324,18 @@ impl Target {
     pub fn inspect(
         paths: &Paths,
         server: &ServerIdentity,
-        direction: Option<Uuid>,
+        _direction: Option<Uuid>,
         pane: &str,
     ) -> Result<Self, String> {
-        let executor = direction::verified_kanban_executor(paths, server, direction, pane)?;
+        // Resolve placement from the live recipient, never from the card creator.
+        let executor = direction::verified_kanban_executor(paths, server, None, pane)?;
+        let direction = executor.direction;
         let agent = direction::verified_dispatch_agent(paths, server, pane, executor.thread)?;
         let provider = agent.kind;
         let role = direction::executor_member_role(server, pane)?;
         if provider != crate::model::AgentKind::Codex {
-            let (cli, actual, idle) = direction::provider_dispatch_profile(paths, server, &agent);
+            let (cli, actual, idle) =
+                direction::provider_dispatch_profile(paths, server, &agent, executor.thread);
             return Ok(Self {
                 executor,
                 provider: cli.into(),
@@ -364,9 +374,6 @@ impl Target {
             return Some(
                 "The selected Executor uses a different CLI. Choose a matching Executor or explicitly override the CLI.",
             );
-        }
-        if !self.idle {
-            return Some("the Executor must be idle with its composer open before routing");
         }
         if plan.require_account && !self.account_verified {
             return Some(
@@ -413,6 +420,7 @@ impl Target {
             "ready": self.issue(plan).is_none(),
             "issue": self.issue(plan),
             "queuesAssignment": action != Action::Resume,
+            "busy": !self.idle,
         }))
     }
 
@@ -455,6 +463,17 @@ pub(crate) fn claude_models() -> Result<Vec<Model>, String> {
 
 pub(crate) fn antigravity_models() -> Result<Vec<Model>, String> {
     live_provider_models("--agy-models", "Antigravity")
+}
+
+pub(crate) fn antigravity_model_label(id: &str) -> Option<String> {
+    if id.is_empty() {
+        return None;
+    }
+    antigravity_models()
+        .ok()?
+        .into_iter()
+        .find(|model| model.id == id)
+        .map(|model| model.label)
 }
 
 fn live_provider_models(command_arg: &str, provider: &str) -> Result<Vec<Model>, String> {
@@ -649,6 +668,26 @@ pub(crate) fn parse_codex_footer(footer: &str, models: &[Model]) -> Option<Profi
     for line in footer.lines().rev() {
         let segments: Vec<_> = line.split(['·', '•']).map(str::trim).collect();
         let separate_speed = segments.iter().find_map(|segment| speed_label(segment));
+        // Model routing groups show their description between the model label
+        // and reasoning effort: `GPT Sol · routing group max`.
+        for pair in segments.windows(2) {
+            for model in models.iter().filter(|model| model.id.starts_with("group/")) {
+                let described_label = format!("{} · routing group", pair[0]);
+                if slug(pair[0]) != slug(&model.label)
+                    && slug(&described_label) != slug(&model.label)
+                {
+                    continue;
+                }
+                let Some(effort) = pair[1].strip_prefix("routing group ") else {
+                    continue;
+                };
+                if model.efforts.iter().any(|supported| supported == effort) {
+                    let mut profile = Profile::codex(&model.id, effort);
+                    profile.speed = separate_speed.unwrap_or("standard").into();
+                    return Some(profile);
+                }
+            }
+        }
         for segment in segments {
             let words: Vec<_> = segment.split_whitespace().collect();
             let suffix = words.last().and_then(|word| speed_label(word));
@@ -786,7 +825,17 @@ mod tests {
                 label: "GPT-6.2 Sol".into(),
                 efforts: vec!["high".into(), "xhigh".into()],
             },
+            Model {
+                id: "group/gpt-sol".into(),
+                label: "GPT Sol · routing group".into(),
+                efforts: vec!["high".into(), "max".into()],
+            },
         ];
+        assert_eq!(
+            parse_codex_footer("GPT Sol · routing group max", &models),
+            Some(Profile::codex("group/gpt-sol", "max"))
+        );
+        assert_eq!(parse_codex_footer("GPT Sol · workspace max", &models), None);
         let terra = Profile::codex("gpt-6.1-terra", "high");
         assert_eq!(
             parse_codex_footer("GPT-6.1 Terra high · workspace", &models),
@@ -833,7 +882,7 @@ mod tests {
             node: None,
         };
         let actor = || Actor {
-            role: ActorRole::Owner,
+            role: ActorRole::Agent,
             title: "Owner".into(),
             direction: Some(direction),
             thread: Some(Uuid::new_v4()),
@@ -898,15 +947,15 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            run(
-                assign.clone(),
-                Some(target(&executor, Tier::Luna, false)),
-                actor()
-            )
-            .unwrap_err()
-            .contains("idle")
-        );
+        let busy = run(
+            read(card.revision, "luna"),
+            Some(target(&executor, Tier::Luna, false)),
+            actor(),
+        )
+        .unwrap();
+        assert_eq!(busy["ready"], true);
+        assert_eq!(busy["busy"], true);
+        assert_eq!(busy["queuesAssignment"], true);
         let mut unverified = target(&executor, Tier::Luna, true);
         unverified.actual = None;
         assert!(

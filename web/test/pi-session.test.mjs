@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { piHistoryAdapter, piStatus } from '../pi-session.mjs';
+import { archivedPiSource, piHistoryAdapter, piStatus } from '../pi-session.mjs';
 
 const id = 'e603fb16-6c2f-4f38-8504-43239f37f032';
 const timestamp = '2026-12-04T04:00:00.000Z';
@@ -29,6 +29,36 @@ test('Pi history follows the selected branch and keeps original text and image b
   assert.deepEqual(await piHistoryAdapter.image(source, page.messages[0].id, 0), { mime: 'image/png', content: image });
   assert.deepEqual((await piHistoryAdapter.page(source, page.messages[1].id)).messages, page.messages.slice(0, 1));
   await assert.rejects(piHistoryAdapter.page({ ...source, cwd: '/different' }), { status: 409 });
+  await assert.rejects(piHistoryAdapter.page(archivedPiSource(source, id)), /selected branch/);
+});
+
+test('Pi keeps tool-only messages and completed results from the bound journal after exit', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'wb-pi-tools-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const filename = join(cwd, id + '.jsonl');
+  const message = (entry, parentId, fields) => ({ type: 'message', timestamp, id: entry, parentId, message: fields });
+  const rows = [
+    { type: 'session', version: 3, id, cwd, timestamp },
+    message('user', null, { role: 'user', content: 'hello' }),
+    message('calls', 'user', { role: 'assistant', content: [
+      { type: 'toolCall', id: 'read-id', name: 'read', arguments: { path: 'fixture' } },
+      { type: 'toolCall', id: 'grep-id', name: 'grep', arguments: { pattern: 'verify' } },
+    ] }),
+    message('answer', 'calls', { role: 'toolResult', toolCallId: 'read-id', toolName: 'read',
+      isError: true, content: [{ type: 'text', text: 'Fixture tool failed' }] }),
+    message('done', 'answer', { role: 'assistant', content: 'Ready again' }),
+  ];
+  await writeFile(filename, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const source = archivedPiSource({ id, cwd, filename, socket: join(cwd, 'exited.sock') }, id);
+  const { messages } = await piHistoryAdapter.page(source);
+  assert.equal(messages.length, 3);
+  assert.equal(messages[1].text, '');
+  const [read, grep] = messages[1].tools;
+  assert.equal(read.state, 'failed');
+  assert.equal(grep.state, 'unconfirmed');
+  assert.equal(grep.resultOffset, undefined);
+  assert.deepEqual(await piHistoryAdapter.toolResult(source, read.id, read.resultOffset), { output: 'Fixture tool failed', failed: true });
+  await assert.rejects(piHistoryAdapter.toolResult(source, grep.id, read.resultOffset), { status: 404 });
 });
 
 test('Pi status recognizes the active model without synthesizing Fast or YOLO', () => {

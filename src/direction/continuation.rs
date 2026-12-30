@@ -65,6 +65,8 @@ struct SavedExecutor {
     kind: AgentKind,
     native_id: String,
     provider_id: Option<String>,
+    #[serde(default)]
+    native_antigravity_mode: Option<String>,
     cwd: PathBuf,
     environment: Vec<(String, String)>,
     server: String,
@@ -94,7 +96,13 @@ pub(super) fn remember(
     let tmux = Tmux::new(server.clone());
     let found = (|| -> Option<SavedExecutor> {
         let kind = session.agent.kind;
-        let provider_id = if kind == AgentKind::Antigravity {
+        let native_antigravity_mode = session
+            .native_antigravity
+            .as_ref()
+            .map(|native| native.mode.clone());
+        let provider_id = if let Some(native) = &session.native_antigravity {
+            Some(native.provider_id.clone())
+        } else if kind == AgentKind::Antigravity {
             workflow::local_session(paths, session.agent)?.0.native_id
         } else {
             None
@@ -128,6 +136,7 @@ pub(super) fn remember(
             kind,
             native_id: session.native_id.clone(),
             provider_id,
+            native_antigravity_mode,
             cwd,
             environment,
             server: server.key.clone(),
@@ -258,6 +267,7 @@ fn legacy_session(
         kind,
         native_id,
         provider_id: None,
+        native_antigravity_mode: None,
         cwd,
         environment: QUEUE_ENVIRONMENT
             .iter()
@@ -403,15 +413,23 @@ fn command(paths: &Paths, saved: &SavedExecutor) -> Result<Vec<String>, String> 
             "resume".into(),
             saved.native_id.clone(),
         ]),
-        AgentKind::Antigravity => LaunchSettings::antigravity_continuation(
-            paths,
-            &saved.native_id,
-            saved
+        AgentKind::Antigravity => {
+            let provider = saved
                 .provider_id
                 .as_deref()
-                .ok_or("Missing Antigravity provider session ID.")?,
-        )
-        .map_err(|error| error.to_string()),
+                .ok_or("Missing Antigravity provider session ID.")?;
+            if let Some(mode) = saved.native_antigravity_mode.as_deref() {
+                LaunchSettings::native_antigravity_continuation(
+                    paths,
+                    &saved.native_id,
+                    provider,
+                    mode,
+                )
+            } else {
+                LaunchSettings::antigravity_continuation(paths, &saved.native_id, provider)
+            }
+            .map_err(|error| error.to_string())
+        }
         _ => Err("This provider does not support Workbench continuation.".into()),
     }
 }
@@ -778,14 +796,14 @@ pub(crate) fn continue_executor(
             ));
         }
         let command = queue_command(program, &saved.environment);
-        if !launch_login_status(command) {
+        if !launch_login_status(command, program == "traex") {
             return Ok(unavailable(
                 "Could not verify the original CLI's account on this node. Sign in to its original profile or choose a verified replacement.",
             ));
         }
         let catalog = if program == "codex" {
             routing::codex_models_with(&saved.environment)
-        } else if staged_profile("traex") {
+        } else if staged_readback("traex") == Some(StartupReadback::Terminal) {
             routing::traex_models_with(&saved.environment)
         } else {
             Err("This node does not support live TraeX recovery verification.".into())
@@ -834,7 +852,7 @@ pub(crate) fn continuation_live_profile(
         return routing::parse_codex_footer(&footer, &routing::codex_models()?)
             .ok_or_else(|| missing.into());
     }
-    provider_dispatch_profile(paths, server, &agent)
+    provider_dispatch_profile(paths, server, &agent, thread)
         .1
         .ok_or_else(|| missing.into())
 }

@@ -33,6 +33,18 @@ test('pin feedback stays visible across older catalogs and rollback uses the lat
   assert.deepEqual(changes.view()[0].pinnedAgents, [renamed]);
 });
 
+test('a bodyless conditional poll still expires unconfirmed edits against the last observed catalog', () => {
+  const changes = new WorkspaceChanges();
+  changes.observe([machine]);
+  const edit = changes.begin('pin', { node: 'local', scope: 'agent', target: pane.window, pane: pane.key, pinned: true });
+  changes.commit(edit);
+  assert.equal(changes.observe(), false);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [agent]);
+  edit.expires = Date.now() - 1;
+  assert.equal(changes.observe(), true);
+  assert.deepEqual(changes.view(), [machine]);
+});
+
 test('closing an Agent keeps the tmux Pane while closing the Pane removes its empty Session', () => {
   const changes = new WorkspaceChanges();
   changes.observe([{ ...machine, pinnedAgents: [agent] }]);
@@ -132,4 +144,32 @@ test('a confirmed still-live Agent reappears when close does not complete', () =
     assert.deepEqual(changes.view()[0].agents, [agent]);
     assert.deepEqual(changes.view()[0].pinnedAgents, [agent]);
   } finally { Date.now = oldNow; }
+});
+
+test('rapid pins paint immediately, serialize writes and settle together across stale reads', async () => {
+  const changes = new WorkspaceChanges();
+  const second = { id: 'second', pane: { window: '@2', key: '1.2.4.5' } };
+  const live = { ...machine, agents: [agent, second] };
+  changes.observe([live]);
+  const gate = Promise.withResolvers();
+  const calls = [];
+  const start = (item) => {
+    const edit = changes.begin('pin', { node: machine.id, scope: 'agent', target: item.pane.window,
+      pane: item.pane.key, pinned: true });
+    return changes.send(edit, async () => {
+      calls.push(item.id);
+      await gate.promise;
+    }).then(() => changes.commit(edit));
+  };
+  const writes = [start(agent), start(second)];
+  assert.deepEqual(calls, [agent.id]);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [second, agent]);
+  gate.resolve();
+  await Promise.all(writes);
+  assert.deepEqual(calls, [agent.id, second.id]);
+  assert.equal(changes.observe([{ ...live, pinnedAgents: [agent, second] }]), false);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [second, agent]);
+  assert.equal(changes.observe([{ ...live, pinnedAgents: [second, agent] }]), true);
+  changes.observe([live]);
+  assert.deepEqual(changes.view()[0].pinnedAgents, []);
 });

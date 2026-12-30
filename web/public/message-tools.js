@@ -45,15 +45,16 @@ export function mountToolDetails(popover, { t, readResult }) {
     command.hidden = !invocationText;
     invocation.textContent = invocationText || '';
     invocationNote.hidden = !(result?.invocationTruncated ?? tool.invocationTruncated);
-    resultSection.hidden = command.hidden && resultOffset === null;
+    resultSection.hidden = command.hidden && resultOffset === null && !tool.output;
     exit.hidden = !Number.isSafeInteger(result?.exitCode);
     exit.textContent = exit.hidden ? '' : t('toolExitCode', { code: result.exitCode });
-    const text = result?.output || '';
+    const text = result?.output ?? tool.output ?? '';
     if (output.textContent !== text) output.textContent = text;
     output.hidden = !text;
     let reason;
     const noOutput = ['running', 'backgrounded'].includes(tool.state) ? 'toolOutputPending' : 'toolOutputUnavailable';
-    if (result) reason = result.outputTruncated ? 'toolOutputTruncated' : !Object.hasOwn(result, 'output') ? noOutput
+    if (tool.output != null && !result) reason = tool.outputTruncated ? 'toolOutputTruncated' : '';
+    else if (result) reason = result.outputTruncated ? 'toolOutputTruncated' : !Object.hasOwn(result, 'output') ? noOutput
       : !text ? 'toolOutputEmpty' : '';
     else if (read) reason = result === null ? 'toolOutputUnavailable' : 'toolOutputLoading';
     else reason = noOutput;
@@ -88,16 +89,39 @@ export function mountToolDetails(popover, { t, readResult }) {
   };
 }
 
+function messageDisclosure(className, title, content) {
+  const disclosure = make('details', 'message-disclosure ' + className);
+  const summary = make('summary');
+  summary.append(make('span', '', title), glyph('down'));
+  disclosure.append(summary, content);
+  return disclosure;
+}
+
+export function paintMessageThought(message, { thought, thoughtText }, body, t) {
+  let disclosure = message.querySelector(':scope > .message-thought');
+  if (typeof thought !== 'string' || !thought.trim()) { disclosure?.remove(); return; }
+  if (!disclosure) {
+    const content = make('div', 'message-thought-content');
+    content.append(make('p', 'message-thought-text'), make('p', 'message-thought-note', t('messageThoughtPreviewOnly')));
+    disclosure = messageDisclosure('message-thought', t('messageThought'), content);
+    const preview = make('span', 'message-thought-preview');
+    preview.setAttribute('aria-hidden', 'true');
+    disclosure.firstElementChild.append(preview);
+    body?.before(disclosure);
+  }
+  const full = typeof thoughtText === 'string' && thoughtText.trim() ? thoughtText : null;
+  disclosure.querySelector('.message-thought-preview').textContent = thought;
+  disclosure.querySelector('.message-thought-text').textContent = full ?? thought;
+  disclosure.querySelector('.message-thought-note').hidden = full !== null;
+}
+
 export function paintMessageTools(message, tools, t, language, toolDetails, context) {
-  if (!Array.isArray(tools) || !tools.length) return;
   let disclosure = message.querySelector('.message-tools');
+  if (!Array.isArray(tools) || !tools.length) { disclosure?.remove(); return; }
   const revision = JSON.stringify(tools);
   if (disclosure?.dataset.revision === revision) return;
   if (!disclosure) {
-    disclosure = make('details', 'message-tools');
-    const summary = make('summary');
-    summary.append(make('span'), glyph('down'));
-    disclosure.append(summary, make('ul'));
+    disclosure = messageDisclosure('message-tools', '', make('ul'));
     message.append(disclosure);
   }
   disclosure.dataset.revision = revision;

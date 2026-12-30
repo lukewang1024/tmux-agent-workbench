@@ -18,6 +18,7 @@ export class ChatSession {
   get view() { return this.#view; }
   get transcript() { return this.#view?.transcript ?? null; }
   get busy() { return Boolean(this.#view && this.#busy(this.#view)); }
+  busyFor(view) { return Boolean(view && this.#busy(view)); }
 
   #busy(view) {
     for (const operation of this.#operations) if (blocks(view, operation)) return true;

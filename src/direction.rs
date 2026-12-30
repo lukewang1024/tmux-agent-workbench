@@ -20,10 +20,12 @@ use crate::model::{AgentKind, AgentSnapshot, Snapshot};
 use crate::paths::Paths;
 use crate::process::{self, AgentProcess, DirectionCaller};
 use crate::server::ServerIdentity;
-use crate::status_menu::{LaunchSettings, shell_quote};
+use crate::status_menu::{LaunchSettings, Tool, shell_quote};
 use crate::tmux::Tmux;
 
+pub mod agent_switch;
 pub mod auto_close;
+pub mod cli_defaults;
 mod continuation;
 pub mod executor_defaults;
 mod reports;
@@ -54,14 +56,13 @@ const HOST_OPTION: &str = "@workbench_direction_host_owner";
 const HOST_REQUEST: &str = "@workbench_direction_host_request";
 const LAUNCH_STATE: &str = "@workbench_direction_launch_state";
 const LAUNCH_DIR: &str = "@workbench_direction_launch_dir";
-const WINDOW_TITLE: &str = "Owner";
+const WINDOW_TITLE: &str = "Agent";
 const INSTRUCTIONS: &str = include_str!("../agent-conventions/direction-expert.md");
 const SUBDIRECTION_INSTRUCTIONS: &str = include_str!("../agent-conventions/subdirection-owner.md");
-const EXPERT_PROMPT: &str = "Read AGENTS.md and adopt the direction expert role. Wait for user guidance or a Workbench message before taking action.";
-const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. Write one closing report per assignment with outcomes, verification, and remaining blockers using tmux-agent-workbench direction report --message '...'. Workbench delivers your latest report when your turn finishes. Keep progress in your own conversation or task card. Request human decisions with tmux-agent-workbench direction confirmations request --title '...' --message '...'. If the user settles a listed item in chat, record it with tmux-agent-workbench direction confirmations resolve --id ID --message '...'.";
-const SUBDIRECTION_PROMPT: &str = "Read AGENTS.md and adopt the subdirection owner role. Wait for user guidance or an assignment from the direction owner.";
-const ASSIGNED_SUBDIRECTION_PROMPT: &str =
-    "Read AGENTS.md, adopt the subdirection owner role, and carry out the assignment below.";
+const EXPERT_PROMPT: &str = "You are a Workbench Agent. Read AGENTS.md. All managed Agents are peers. Use kanban show and update with the current revision. Verify reversible work end to end before closing it. Ask the user before high-risk or unverifiable work.";
+const SUBAGENT_PROMPT: &str = EXPERT_PROMPT;
+const SUBDIRECTION_PROMPT: &str = EXPERT_PROMPT;
+const ASSIGNED_SUBDIRECTION_PROMPT: &str = EXPERT_PROMPT;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TeamRoleOptions {
@@ -109,7 +110,7 @@ impl PaneRole {
     }
 
     fn completed(&self) -> bool {
-        self.role() == Role::SubdirectionOwner && self.team.complete == self.direction
+        !self.is_team_pane() && !self.direction.is_empty() && self.team.complete == self.direction
     }
 
     fn owner<'a>(&'a self, panes: &'a [Self]) -> Option<&'a str> {
@@ -141,7 +142,7 @@ enum Role {
     Subagent,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Identity {
     direction: String,
     session: String,
@@ -407,27 +408,175 @@ fn owner_profile(paths: &Paths, direction: &str) -> Result<LaunchSettings, Strin
     Ok(profile.unwrap_or_else(LaunchSettings::managed_default))
 }
 
+fn native_owner_record(directory: &std::path::Path) -> std::path::PathBuf {
+    directory.join("native-antigravity-owner.json")
+}
+
+fn remember_native_owner(
+    directory: &std::path::Path,
+    session: &workflow::NativeAntigravity,
+) -> Result<(), String> {
+    let path = native_owner_record(directory);
+    if crate::state_file::read::<Option<workflow::NativeAntigravity>>(&path)?.as_ref()
+        != Some(session)
+    {
+        crate::state_file::update(&path, |stored| {
+            *stored = Some(session.clone());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 fn launch(
     tmux_command: &Tmux,
     paths: &Paths,
     pane: &str,
     direction: &str,
     thread: &str,
+    goal: Option<&str>,
 ) -> Result<(), String> {
-    let directory = instruction_directory(paths, direction)?;
-    let profile = owner_profile(paths, direction)?;
+    let switched = agent_switch::saved_profile(paths, tmux_command, pane, direction)?;
+    let (profile, directory) = match &switched {
+        Some((profile, directory)) => {
+            agent_switch::install_owner_role(directory)?;
+            (profile.clone(), directory.clone())
+        }
+        None => (
+            owner_profile(paths, direction)?,
+            instruction_directory(paths, direction)?,
+        ),
+    };
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
-    let prompt = MessageEnvelope::ready(
-        MessageAddress {
+    let prompt = if switched.is_some() {
+        String::new()
+    } else {
+        let recipient = MessageAddress {
             direction: Some(Uuid::parse_str(direction).map_err(|error| error.to_string())?),
             thread: Uuid::parse_str(thread).ok(),
             ..MessageAddress::default()
-        },
-        EXPERT_PROMPT,
-        "Waiting for user guidance or a Workbench message.",
-    )?;
+        };
+        if let Some(goal) = goal {
+            MessageEnvelope::new(
+                Uuid::new_v4(),
+                MessageSender::workbench(),
+                recipient,
+                MessageContent::DirectionLaunchAssigned { title: None },
+                goal.to_owned(),
+                Some(format!("{EXPERT_PROMPT} Carry out the assignment below.")),
+            )
+            .text()?
+        } else {
+            MessageEnvelope::ready(
+                recipient,
+                EXPERT_PROMPT,
+                "Waiting for user guidance or a Workbench message.",
+            )?
+        }
+    };
+    if let Some(mode) = profile.native_antigravity_permission() {
+        let recovery = native_owner_record(std::path::Path::new(directory));
+        let saved: Option<workflow::NativeAntigravity> = crate::state_file::read(&recovery)?;
+        if let Some(saved) = saved {
+            let argv = LaunchSettings::native_antigravity_continuation(
+                paths,
+                &saved.id,
+                &saved.provider_id,
+                &saved.mode,
+            )
+            .map_err(|error| error.to_string())?;
+            let command = format!(
+                "exec {}",
+                argv.iter()
+                    .map(|arg| shell_quote(arg))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            return respawn(tmux_command, pane, directory, &command, None);
+        }
+        if switched.is_some() {
+            return Err(
+                "Workbench has no verified recovery record for the switched Antigravity Owner."
+                    .into(),
+            );
+        }
+        let selected = profile
+            .executor_live_profile()
+            .ok_or("The Antigravity profile is unavailable")?;
+        if !verified_antigravity_launch() {
+            return Err("This node cannot verify the Antigravity settings before the Owner's first message.".into());
+        }
+        let native_agy_model_label =
+            crate::kanban::routing::antigravity_model_label(&selected.model);
+        let command = direction_command(paths, "", "", &profile)?;
+        tmux(
+            tmux_command,
+            &["set-option", "-p", "-t", pane, LAUNCH_STATE, "starting"],
+        )?;
+        tmux(
+            tmux_command,
+            &["set-option", "-p", "-t", pane, LAUNCH_DIR, directory],
+        )?;
+        respawn(tmux_command, pane, directory, &command, None)?;
+        let pid = tmux(
+            tmux_command,
+            &["display-message", "-p", "-t", pane, "#{pane_pid}"],
+        )?
+        .parse()
+        .map_err(|_| "Could not identify the Antigravity Owner process")?;
+        let process_started_at = Some(
+            launch_process_started_at(pid)
+                .ok_or("The Antigravity Owner process could not be identified")?,
+        );
+        let (tier, reason) = profile.dispatch_context();
+        let pending = PendingLaunch {
+            pane: pane.into(),
+            pid,
+            process_started_at,
+            prompt,
+            tier,
+            reason: reason.to_owned(),
+            recommended: selected.clone(),
+            selected,
+            source: Default::default(),
+            defaults_revision: None,
+            strict: true,
+            scene: None,
+            permission: Some(mode.into()),
+            confirm_traex_prompt: false,
+            confirm_native_agy_prompt: true,
+            native_agy_model_label,
+            phase: "waiting".into(),
+        };
+        let path = std::path::Path::new(directory).join("pending-launch.json");
+        crate::state_file::update::<Option<PendingLaunch>, _>(&path, |stored| {
+            *stored = Some(pending);
+            Ok(())
+        })?;
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let exe = exe.to_str().ok_or("Invalid Workbench executable path")?;
+        let socket = tmux_command
+            .server()
+            .socket_path
+            .to_str()
+            .ok_or("Invalid tmux socket path")?;
+        let error_path = shell_quote(&format!("{directory}/native-owner-launch-error"));
+        let command = format!(
+            "umask 077; if TMUX_AGENT_WORKBENCH_TMUX_SOCKET={} {} direction finish-launch --pane {} >/dev/null 2>{error_path}; then rm -f {error_path}; else tmux -S {} display-message -t {} {}; fi",
+            shell_quote(socket),
+            shell_quote(exe),
+            shell_quote(pane),
+            shell_quote(socket),
+            shell_quote(pane),
+            shell_quote(&format!(
+                "Check Antigravity startup and retry: tmux-agent-workbench direction finish-launch --pane {pane}"
+            )),
+        );
+        tmux(tmux_command, &["run-shell", "-b", &command])?;
+        return Ok(());
+    }
     let command = direction_command(paths, thread, &prompt, &profile)?;
     respawn(tmux_command, pane, directory, &command, None)
 }
@@ -459,6 +608,7 @@ fn mark_and_launch(
     session: &str,
     pane: &str,
     direction: &str,
+    goal: Option<&str>,
 ) -> Result<(), String> {
     tmux(
         tmux_command,
@@ -505,7 +655,7 @@ fn mark_and_launch(
             &["set-option", "-p", "-t", pane, THREAD_OPTION, &thread],
         )?;
     }
-    launch(tmux_command, paths, pane, direction, &thread)
+    launch(tmux_command, paths, pane, direction, &thread, goal)
 }
 
 pub(crate) fn available() -> Result<(), String> {
@@ -662,6 +812,7 @@ fn ensure_expert(
                     &expert.pane,
                     &expert.direction,
                     &expert.thread,
+                    None,
                 )?;
             }
             return Ok(expert.pane.clone());
@@ -673,9 +824,13 @@ fn ensure_expert(
         .unwrap_or_else(|_| Uuid::new_v4())
         .to_string();
     if Uuid::parse_str(token).is_err() {
-        let directory = instruction_directory(paths, &direction)?;
-        let profile = LaunchSettings::installed_direction_default();
+        let selection = cli_defaults::current_owner(paths, None)?;
+        if let Some(issue) = selection.issue() {
+            return Err(issue);
+        }
+        let profile = selection.profile;
         direction_command(paths, "", "", &profile)?;
+        let directory = instruction_directory(paths, &direction)?;
         crate::state_file::update(&directory.join("launch-profile.json"), |stored| {
             *stored = Some(profile);
             Ok(())
@@ -701,19 +856,38 @@ fn ensure_expert(
     if !id(&pane, '%') {
         return Err("tmux did not return the expert pane".into());
     }
-    if let Err(error) = mark_and_launch(tmux_command, paths, session, &pane, &direction) {
+    if let Err(error) = mark_and_launch(tmux_command, paths, session, &pane, &direction, None) {
         let _ = tmux(tmux_command, &["kill-pane", "-t", &pane]);
         return Err(error);
     }
     Ok(pane)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedDirection {
+    pub pane: String,
+    launch_receipt: OwnerLaunchReceipt,
+}
+
+#[derive(Serialize)]
+struct OwnerLaunchReceipt {
+    cli: Tool,
+    source: cli_defaults::Source,
+}
+
+mod folders;
+pub use folders::move_to_folder;
+
 pub fn create(
     paths: &Paths,
     server: &ServerIdentity,
     name: &str,
     profile: Option<&LaunchSettings>,
-) -> Result<String, String> {
+    default_revision: Option<u32>,
+    goal: Option<&str>,
+    folder: Option<&str>,
+) -> Result<CreatedDirection, String> {
     let name = crate::task_placement::validate_session(name)?;
     if name.starts_with("__workbench_") {
         return Err("this is a reserved Workbench session".into());
@@ -721,29 +895,40 @@ pub fn create(
     if name.contains(';') {
         return Err("direction names cannot contain semicolons".into());
     }
-    let profile = profile
-        .cloned()
-        .unwrap_or_else(LaunchSettings::installed_direction_default)
-        .for_new_launch();
+    let selection = match profile {
+        Some(profile) => cli_defaults::Selection {
+            profile: profile.clone().for_new_launch(),
+            source: cli_defaults::Source::Explicit,
+        },
+        None => cli_defaults::current_owner(paths, default_revision)?,
+    };
+    if let Some(issue) = selection.issue() {
+        return Err(issue);
+    }
+    let profile = selection.profile;
     direction_command(paths, "", "", &profile)?;
     let _lock = lock(paths, server)?;
     let tmux_command = Tmux::new(server.clone());
     let direction = Uuid::new_v4().to_string();
-    let row = tmux(
-        &tmux_command,
-        &[
-            "new-session",
-            "-d",
-            "-s",
-            name,
-            "-n",
-            WINDOW_TITLE,
-            "-P",
-            "-F",
-            "#{session_id}\t#{pane_id}",
-            "exec sleep 45",
-        ],
-    )?;
+    let row = if let Some(group) = folder {
+        folders::allocate(&tmux_command, group, name)?
+    } else {
+        tmux(
+            &tmux_command,
+            &[
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-n",
+                WINDOW_TITLE,
+                "-P",
+                "-F",
+                "#{session_id}\t#{pane_id}",
+                "exec sleep 45",
+            ],
+        )?
+    };
     let (session, pane) = row
         .split_once('\t')
         .ok_or("tmux did not return the new direction")?;
@@ -756,13 +941,48 @@ pub fn create(
             *stored = Some(profile.clone());
             Ok(())
         })?;
-        mark_and_launch(&tmux_command, paths, session, pane, &direction)
+        if let Some(group) = folder {
+            tmux(
+                &tmux_command,
+                &[
+                    "set-option",
+                    "-p",
+                    "-t",
+                    pane,
+                    "remain-on-exit",
+                    "off",
+                    ";",
+                    "set-option",
+                    "-p",
+                    "-t",
+                    pane,
+                    "@workbench-web-pane",
+                    "window",
+                    ";",
+                    "set-option",
+                    "-w",
+                    "-t",
+                    pane,
+                    "@workbench_initial_folder",
+                    group,
+                ],
+            )?;
+            launch(&tmux_command, paths, pane, &direction, "", goal)
+        } else {
+            mark_and_launch(&tmux_command, paths, session, pane, &direction, goal)
+        }
     })();
     if let Err(error) = launched {
         let _ = tmux(&tmux_command, &["kill-pane", "-t", pane]);
         return Err(error);
     }
-    Ok(pane.into())
+    Ok(CreatedDirection {
+        pane: pane.into(),
+        launch_receipt: OwnerLaunchReceipt {
+            cli: profile.tool(),
+            source: selection.source,
+        },
+    })
 }
 
 pub fn catalog(paths: &Paths, server: &ServerIdentity, session: &str) -> Result<Value, String> {
@@ -896,17 +1116,15 @@ pub fn spawn(
     }
     let source = require_caller(paths, server)?;
     let caller = source.identity;
-    if caller.role != Role::DirectionOwner
-        || session.is_some_and(|session| session != caller.session)
-    {
-        return Err("only the direction owner can create a window in this direction".into());
+    if source.thread.is_none() || session.is_some_and(|session| session != caller.session) {
+        return Err("choose your current managed session".into());
     }
     let session = &caller.session;
     let tmux_command = Tmux::new(server.clone());
-    let expert = owner_target(server, session)?;
+
     let (_, token) = session_info(&tmux_command, session)?;
-    if caller.pane != expert.pane_id || caller.direction != token {
-        return Err("the direction owner changed before launch".into());
+    if caller.direction != token {
+        return Err("the session changed before launch".into());
     }
     let request = request_id
         .map(|id| {
@@ -932,7 +1150,7 @@ pub fn spawn(
     }
     drop(launch_lock);
     let sender = MessageSender {
-        role: MessageRole::Owner,
+        role: MessageRole::Agent,
         title: source.title,
         address: MessageAddress {
             direction: Some(Uuid::parse_str(&caller.direction).map_err(|error| error.to_string())?),
@@ -962,10 +1180,10 @@ pub fn spawn(
         launch_scope(&token, owner, scene, &settings)?,
     )?;
     let launch_lock = lock(paths, server)?;
-    let expert = owner_target(server, session)?;
+
     let (_, current_token) = session_info(&tmux_command, session)?;
-    if expert.pane_id != caller.pane || current_token != token {
-        return Err("the direction owner changed before launch".into());
+    if current_token != token {
+        return Err("the session changed before launch".into());
     }
     if let Some(request) = request.as_deref() {
         if let Some(pane) = existing_launch_request(&tmux_command, session, request)? {
@@ -1038,8 +1256,10 @@ fn executor_launch_profile(
     if let Some(profile) = profile {
         profile.validate_executor_launch()?;
     }
+    let machine_cli = cli_defaults::executor_cli(paths, profile.is_some())?;
     let selection = scope.settings.resolve(
         &crate::kanban::routing::Policy::load(paths)?,
+        machine_cli,
         scope.direction,
         scope.role,
         recommendation.tier,
@@ -1050,9 +1270,11 @@ fn executor_launch_profile(
         Some(profile) => profile.clone(),
         None => LaunchSettings::for_dispatch(&selection.selected, recommendation.tier)?,
     };
-    if (selection.strict
-        && (profile.is_none() || scope.settings.defaults.is_some() || scope.scene.is_some()))
-        || (profile.is_none() && !selected.uses_codex())
+    let uses_managed_defaults = profile.is_none()
+        || scope.settings.defaults.is_some()
+        || scope.scene.is_some()
+        || machine_cli.is_some();
+    if (selection.strict && uses_managed_defaults) || (profile.is_none() && !selected.uses_codex())
     {
         validate_direction_selection(&selected)?;
     } else {
@@ -1061,8 +1283,7 @@ fn executor_launch_profile(
     let selected =
         selected.with_dispatch_context(recommendation.tier, Some(&recommendation.reason));
     let mut selection = selection;
-    selection.strict = selection.strict
-        && (profile.is_none() || scope.settings.defaults.is_some() || scope.scene.is_some());
+    selection.strict = selection.strict && uses_managed_defaults;
     Ok(selected.with_executor_selection(selection))
 }
 
@@ -2291,8 +2512,7 @@ fn existing_launch_request(
                 .map_err(|_| "Could not identify the Executor process")?;
                 if pending.is_some_and(|pending| {
                     pending.pane == pane
-                        && pending.pid == pid
-                        && pid != 0
+                        && matches_launch_process(&pending, pid)
                         && pending.phase == "complete"
                 }) {
                     Ok(Some(pane.to_owned()))
@@ -2312,20 +2532,29 @@ fn existing_launch_request(
                 let pending: Option<PendingLaunch> = crate::state_file::read(
                     &std::path::Path::new(&directory).join("pending-launch.json"),
                 )?;
-                match pending
-                    .filter(|pending| pending.pane == pane)
-                    .map(|pending| pending.phase)
-                {
-                    Some(phase) if phase == "complete" => {
+                match pending.filter(|pending| pending.pane == pane) {
+                    Some(pending) if pending.phase == "complete" => {
+                        let pid = tmux(
+                            tmux_command,
+                            &["display-message", "-p", "-t", pane, "#{pane_pid}"],
+                        )?
+                        .parse::<u32>()
+                        .map_err(|_| "Could not identify the Executor process")?;
+                        if !matches_launch_process(&pending, pid) {
+                            return Err("The completed Executor process changed; inspect it before retrying".into());
+                        }
                         tmux(
                             tmux_command,
                             &["set-option", "-p", "-t", pane, LAUNCH_STATE, "complete"],
                         )?;
                         Ok(Some(pane.to_owned()))
                     }
-                    Some(phase) if phase == "waiting" => Err(format!(
+                    Some(pending) if pending.phase == "waiting" => Err(format!(
                         "Executor {pane} is waiting for startup. Resolve the prompt, then run tmux-agent-workbench direction finish-launch --pane {pane}."
                     )),
+                    Some(pending) if pending.phase == "delivering" && pending.confirms_prompt() => {
+                        Err(unconfirmed_launch_delivery(&pending))
+                    }
                     _ => Err(format!(
                         "Task delivery may have been accepted in {pane}; inspect the Executor before retrying"
                     )),
@@ -2903,6 +3132,8 @@ struct LegacyRequest {
 struct PendingLaunch {
     pane: String,
     pid: u32,
+    #[serde(default)]
+    process_started_at: Option<u64>,
     prompt: String,
     tier: crate::kanban::DispatchTier,
     reason: String,
@@ -2918,7 +3149,19 @@ struct PendingLaunch {
     scene: Option<String>,
     #[serde(default)]
     permission: Option<String>,
+    #[serde(default)]
+    confirm_traex_prompt: bool,
+    #[serde(default)]
+    confirm_native_agy_prompt: bool,
+    #[serde(default)]
+    native_agy_model_label: Option<String>,
     phase: String,
+}
+
+impl PendingLaunch {
+    fn confirms_prompt(&self) -> bool {
+        self.confirm_traex_prompt || self.confirm_native_agy_prompt
+    }
 }
 
 pub(crate) fn live_readback_helper() -> Option<std::path::PathBuf> {
@@ -2944,6 +3187,19 @@ pub(crate) fn live_readback_helper() -> Option<std::path::PathBuf> {
         })
 }
 
+#[derive(Clone, Copy)]
+enum LiveReadback<'a> {
+    Settings {
+        check_account: bool,
+    },
+    NativeAgyStartup {
+        model: &'a str,
+        label: Option<&'a str>,
+    },
+    Switch,
+    Permission,
+}
+
 fn live_readback(
     paths: &Paths,
     pane: &str,
@@ -2951,9 +3207,51 @@ fn live_readback(
     pid: u32,
     kind: &str,
     tmux_command: &Tmux,
-    check_account: bool,
+    purpose: LiveReadback<'_>,
 ) -> Option<Value> {
     let helper = live_readback_helper()?;
+    let switching = matches!(purpose, LiveReadback::Switch);
+    let permission_only = matches!(purpose, LiveReadback::Permission);
+    let request_directory = if permission_only || (switching && kind == "antigravity") {
+        &paths.state_dir
+    } else {
+        std::path::Path::new(directory)
+    };
+    if kind == "antigravity"
+        && paths
+            .state_dir
+            .join("agy-live")
+            .join(format!("{pid}.json"))
+            .is_file()
+    {
+        let native_startup = match purpose {
+            LiveReadback::NativeAgyStartup { model, label } => {
+                Some(json!({"model": model, "label": label}))
+            }
+            _ => None,
+        };
+        let request = json!({"action": "nativeAgyReadback", "state": paths.state_dir,
+            "socket": tmux_command.server().socket_path, "pid": pid, "pane": pane, "cwd": directory,
+            "nativeStartup": native_startup, "permissionOnly": permission_only,
+            "checkAccount": switching || native_startup.is_some() || matches!(purpose, LiveReadback::Settings { check_account: true })});
+        if let Some(result) = executor_readback_request(&helper, request_directory, &request) {
+            return Some(result);
+        }
+    }
+    if (switching || permission_only) && matches!(kind, "antigravity" | "dsh" | "pi") {
+        let mode = tmux(
+            tmux_command,
+            &["display-message", "-p", "-t", pane, "#{pane_in_mode}"],
+        )
+        .ok()?;
+        if mode != "0" {
+            return None;
+        }
+        let request = json!({"kind": kind, "pid": pid, "cwd": directory,
+            "state": paths.state_dir, "checkAccount": switching, "switching": switching,
+            "permissionOnly": permission_only});
+        return executor_readback_request(&helper, request_directory, &request);
+    }
     let position = tmux(
         tmux_command,
         &[
@@ -2968,7 +3266,16 @@ fn live_readback(
     let mut parts = position.split_whitespace();
     let cursor = parts.next()?.parse::<usize>().ok()?;
     let column = parts.next()?.parse::<usize>().ok()?;
-    if parts.next()? != "0" || parts.next()? != "1" {
+    if parts.next()? != "0" {
+        return None;
+    }
+    // Claude Code can keep the real terminal cursor hidden while its empty
+    // composer is visible. Only a blank switch can use that readback.
+    let visible = parts.next()?;
+    if visible != "1"
+        && !(visible == "0"
+            && (permission_only || matches!(kind, "claude" | "opencode") && switching))
+    {
         return None;
     }
     if kind == "traex" && parts.next()? != "1" {
@@ -2989,17 +3296,31 @@ fn live_readback(
     if position != after {
         return None;
     }
+    let check_account = matches!(
+        purpose,
+        LiveReadback::Settings {
+            check_account: true
+        }
+    );
     let request = json!({"kind": kind, "pid": pid, "cwd": directory,
-        "state": paths.state_dir, "checkAccount": check_account, "screen": {"text": screen, "cursor": cursor, "x": column}});
-    let request_path =
-        std::path::Path::new(directory).join(format!(".readback-{}", Uuid::new_v4()));
+        "state": paths.state_dir, "checkAccount": check_account, "switching": switching, "permissionOnly": permission_only,
+        "screen": {"text": screen, "cursor": cursor, "x": column, "cursorVisible": visible == "1"}});
+    executor_readback_request(&helper, request_directory, &request)
+}
+
+fn executor_readback_request(
+    helper: &std::path::Path,
+    directory: &std::path::Path,
+    request: &Value,
+) -> Option<Value> {
+    let request_path = directory.join(format!(".readback-{}", Uuid::new_v4()));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&request_path)
         .ok()?;
-    if serde_json::to_writer(&mut file, &request).is_err() {
+    if serde_json::to_writer(&mut file, request).is_err() {
         let _ = fs::remove_file(&request_path);
         return None;
     }
@@ -3117,8 +3438,26 @@ fn live_readback_matches(
             .is_some_and(|(model, effort)| {
                 format!("{model}-{effort}").eq_ignore_ascii_case(&expected.model)
             });
+    let native_agy = expected.cli == "antigravity" && actual["transport"] == "native";
+    let agy_permission = if native_agy {
+        permission.is_none_or(|wanted| {
+            actual["permission"] == wanted && actual["switchYolo"] == (wanted == "yolo")
+        })
+    } else {
+        expected.cli != "antigravity"
+            || permission != Some("auto")
+            || (actual["permission"] == "auto"
+                && actual["switchYolo"] == true
+                && actual["model"]
+                    .as_str()
+                    .is_some_and(|model| !model.is_empty())
+                && actual["effort"]
+                    .as_str()
+                    .is_some_and(|effort| !effort.is_empty()))
+    };
     actual.get("inputReady").and_then(Value::as_bool) == Some(true)
         && actual.get("authenticated").and_then(Value::as_bool) != Some(false)
+        && agy_permission
         && (matches("model", &expected.model) || agy_preset)
         && matches("effort", &expected.effort)
         && matches("permission", permission.unwrap_or_default())
@@ -3129,15 +3468,75 @@ mod live_readback_tests {
     use super::*;
 
     #[test]
+    fn ordinary_peers_are_only_eligible_for_unscoped_assignments() {
+        let id = Uuid::new_v4();
+        assert!(matches_board_target("", None));
+        assert!(!matches_board_target("", Some(id)));
+        assert!(!matches_board_target("broken", None));
+        assert!(matches_board_target(&id.to_string(), Some(id)));
+        assert!(!matches_board_target(&id.to_string(), Some(Uuid::new_v4())));
+    }
+
+    #[test]
     fn unknown_versions_keep_the_existing_launch_path() {
-        assert!(supported_staged_version(
-            "traex",
-            "traecli 0.221.0\ninstallation: internal\n"
+        assert_eq!(
+            supported_staged_version("traex", "traecli 0.221.0\ninstallation: internal\n"),
+            Some(StartupReadback::Terminal)
+        );
+        assert_eq!(
+            supported_staged_version("traex", "traecli 0.225.0\n"),
+            Some(StartupReadback::TraeHistory)
+        );
+        assert_eq!(
+            supported_staged_version("traex", "traecli 0.226.0\n"),
+            Some(StartupReadback::TraeHistory)
+        );
+        assert_eq!(
+            supported_staged_version("antigravity", "1.5.29\n"),
+            Some(StartupReadback::Terminal)
+        );
+        assert!(supported_staged_version("traex", "other 0.221.0\n").is_none());
+        assert!(supported_staged_version("traex", "traecli 0.220.0\n").is_none());
+        assert!(supported_staged_version("traex", "traecli invalid\n").is_none());
+        assert!(supported_staged_version("antigravity", "1.5.30\n").is_none());
+    }
+
+    #[test]
+    fn agy_yolo_requires_observed_model_effort_and_auto_permission() {
+        let expected = crate::kanban::routing::Profile {
+            cli: "antigravity".into(),
+            model: "gemini-4-neon-high".into(),
+            effort: String::new(),
+            speed: String::new(),
+        };
+        let ready = json!({"inputReady":true,"model":"gemini-4-neon","effort":"high","permission":"auto","switchYolo":true});
+        assert!(live_readback_matches(&ready, &expected, Some("auto")));
+        for field in ["model", "effort", "permission"] {
+            let mut missing = ready.clone();
+            missing[field] = Value::Null;
+            assert!(!live_readback_matches(&missing, &expected, Some("auto")));
+        }
+        let mut default_permission = ready.clone();
+        default_permission["permission"] = json!("default");
+        assert!(!live_readback_matches(
+            &default_permission,
+            &expected,
+            Some("auto")
         ));
-        assert!(supported_staged_version("antigravity", "1.5.29\n"));
-        assert!(!supported_staged_version("traex", "other 0.221.0\n"));
-        assert!(!supported_staged_version("traex", "traecli 0.220.0\n"));
-        assert!(!supported_staged_version("antigravity", "1.5.30\n"));
+        let mut normal_auto = ready.clone();
+        normal_auto["switchYolo"] = Value::Null;
+        assert!(!live_readback_matches(
+            &normal_auto,
+            &expected,
+            Some("auto")
+        ));
+        let mut wrong_model = ready;
+        wrong_model["model"] = json!("gemini-4-carbon");
+        assert!(!live_readback_matches(
+            &wrong_model,
+            &expected,
+            Some("auto")
+        ));
     }
 
     #[test]
@@ -3357,6 +3756,7 @@ mod live_readback_tests {
         let pending = PendingLaunch {
             pane: pane.clone(),
             pid,
+            process_started_at: None,
             prompt: "hello".into(),
             tier: crate::kanban::DispatchTier::Terra,
             reason: "test".into(),
@@ -3367,6 +3767,9 @@ mod live_readback_tests {
             strict: false,
             scene: None,
             permission: None,
+            confirm_traex_prompt: false,
+            confirm_native_agy_prompt: false,
+            native_agy_model_label: None,
             phase: "waiting".into(),
         };
         crate::state_file::update::<Option<PendingLaunch>, _>(
@@ -3442,11 +3845,17 @@ mod live_readback_tests {
 // Only versions for which the empty-session/readback protocol has been
 // validated are staged. Older and unknown versions keep their existing launch
 // path and its explicitly unverified receipt.
-fn supported_staged_cli(cli: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupReadback {
+    Terminal,
+    TraeHistory,
+}
+
+fn supported_staged_cli(cli: &str) -> Option<StartupReadback> {
     let executable = match cli {
         "traex" => "traex",
         "antigravity" => "agy",
-        _ => return false,
+        _ => return None,
     };
     let mut command = crate::command::new(executable);
     command.arg("--version");
@@ -3454,15 +3863,26 @@ fn supported_staged_cli(cli: &str) -> bool {
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
-        .is_some_and(|output| supported_staged_version(cli, &output))
+        .and_then(|output| supported_staged_version(cli, &output))
 }
 
-fn supported_staged_version(cli: &str, output: &str) -> bool {
+fn supported_staged_version(cli: &str, output: &str) -> Option<StartupReadback> {
     let first = output.lines().next().unwrap_or("").trim();
-    matches!(
-        (cli, first),
-        ("traex", "traecli 0.221.0" | "traecli 0.223.0") | ("antigravity", "1.5.29")
-    )
+    match cli {
+        "traex" => {
+            let raw = first.strip_prefix("traecli ")?.trim();
+            let version = semver::Version::parse(raw).ok()?;
+            if version >= semver::Version::new(0, 225, 0) {
+                Some(StartupReadback::TraeHistory)
+            } else if version >= semver::Version::new(0, 221, 0) {
+                Some(StartupReadback::Terminal)
+            } else {
+                None
+            }
+        }
+        "antigravity" if first == "1.5.29" => Some(StartupReadback::Terminal),
+        _ => None,
+    }
 }
 
 fn live_helper_supports(capability: &str) -> bool {
@@ -3480,23 +3900,49 @@ fn live_helper_supports(capability: &str) -> bool {
         == Some(1)
 }
 
+fn staged_readback(cli: &str) -> Option<StartupReadback> {
+    if cli == "codex" {
+        return Some(StartupReadback::Terminal);
+    }
+    let reader = match cli {
+        "claude" => StartupReadback::Terminal,
+        "traex" | "antigravity" => supported_staged_cli(cli)?,
+        _ => return None,
+    };
+    (live_readback_helper().is_some()
+        && LaunchSettings::executor_live_runtime_available()
+        && match cli {
+            "antigravity" => live_helper_supports(if cfg!(target_os = "linux") {
+                "nativeAntigravity"
+            } else {
+                "acpDelivery"
+            }),
+            "traex" => live_helper_supports(if reader == StartupReadback::TraeHistory {
+                "traexFirstPromptReceipt"
+            } else {
+                "traexFirstScreen"
+            }),
+            _ => true,
+        })
+    .then_some(reader)
+}
+
 fn staged_profile(cli: &str) -> bool {
-    cli == "codex"
-        || matches!(cli, "claude" | "traex" | "antigravity")
-            && (cli == "claude" || supported_staged_cli(cli))
-            && live_readback_helper().is_some()
-            && LaunchSettings::executor_live_runtime_available()
-            && match cli {
-                "antigravity" => live_helper_supports("acpDelivery"),
-                "traex" => live_helper_supports("traexFirstScreen"),
-                _ => true,
-            }
+    staged_readback(cli).is_some()
 }
 
 pub(crate) fn verified_antigravity_launch() -> bool {
     cfg!(target_os = "linux")
         && staged_profile("antigravity")
         && live_helper_supports("antigravityStartupAuth")
+}
+
+pub(crate) fn verified_executor_startup(cli: &str) -> bool {
+    if cli == "antigravity" {
+        verified_antigravity_launch()
+    } else {
+        staged_profile(cli)
+    }
 }
 
 fn validate_direction_selection(settings: &LaunchSettings) -> Result<(), String> {
@@ -3557,7 +4003,7 @@ fn require_launch_login(program: &str, label: &str) -> Result<(), String> {
             .ok()
             .is_some_and(|output| output.status.success())
     } else {
-        launch_login_status(command)
+        launch_login_status(command, program == "traex")
     };
     if authenticated {
         Ok(())
@@ -3568,21 +4014,52 @@ fn require_launch_login(program: &str, label: &str) -> Result<(), String> {
     }
 }
 
-fn launch_login_status(mut command: std::process::Command) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginEvidence {
+    SignedIn,
+    TraeSavedLogin,
+    Configured,
+    Unknown,
+}
+
+fn login_evidence(mut command: std::process::Command) -> LoginEvidence {
     command.args(["login", "status"]);
-    crate::manager_session::command_output_with_stderr(&mut command, Duration::from_secs(4))
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some_and(|output| {
-            [&output.stdout, &output.stderr].iter().any(|stream| {
-                String::from_utf8_lossy(stream).lines().any(|line| {
-                    let line = line.trim().to_ascii_lowercase();
-                    line == "logged in"
-                        || line.starts_with("logged in using ")
-                        || line.starts_with("logged in as ")
-                })
-            })
-        })
+    let Ok(output) =
+        crate::manager_session::command_output_with_stderr(&mut command, Duration::from_secs(4))
+    else {
+        return LoginEvidence::Unknown;
+    };
+    if !output.status.success() {
+        return LoginEvidence::Unknown;
+    }
+    let mut evidence = LoginEvidence::Unknown;
+    for stream in [&output.stdout, &output.stderr] {
+        for line in String::from_utf8_lossy(stream).lines() {
+            let line = line.trim().to_ascii_lowercase();
+            if line == "logged in"
+                || line.starts_with("logged in using ")
+                || line.starts_with("logged in as ")
+            {
+                return LoginEvidence::SignedIn;
+            }
+            if line == "已保存 trae 登录。" {
+                evidence = LoginEvidence::TraeSavedLogin;
+            } else if evidence == LoginEvidence::Unknown
+                && line.starts_with("api key configured - ")
+            {
+                evidence = LoginEvidence::Configured;
+            }
+        }
+    }
+    evidence
+}
+
+fn launch_login_status(command: std::process::Command, traex: bool) -> bool {
+    match login_evidence(command) {
+        LoginEvidence::SignedIn => true,
+        LoginEvidence::TraeSavedLogin => traex,
+        _ => false,
+    }
 }
 
 fn start_member(
@@ -3648,11 +4125,21 @@ fn start_member(
         .or_else(|| profile.executor_live_profile());
     // Preserve the old launch path for missing readers and unknown provider
     // versions; its receipt records that first-turn settings were not checked.
-    let staged = expected
+    let readback = expected
         .as_ref()
-        .is_some_and(|profile| staged_profile(&profile.cli));
+        .and_then(|profile| staged_readback(&profile.cli));
+    let staged = readback.is_some();
+    let confirm_traex_prompt = readback == Some(StartupReadback::TraeHistory);
+    let confirm_native_agy_prompt = profile.native_antigravity_permission().is_some();
+    let native_agy_model_label = expected
+        .as_ref()
+        .filter(|_| confirm_native_agy_prompt)
+        .and_then(|profile| crate::kanban::routing::antigravity_model_label(&profile.model));
     let metadata = profile.executor_selection();
-    let strict = metadata.is_some_and(|selection| selection.strict);
+    let strict = confirm_traex_prompt
+        || confirm_native_agy_prompt
+        || metadata.is_some_and(|selection| selection.strict)
+        || profile.executor_live_permission() == Some("auto");
     if strict && !staged {
         return Err("This node cannot verify the selected Executor before its first task. Choose an available CLI.".into());
     }
@@ -3759,6 +4246,7 @@ fn start_member(
         let pending = PendingLaunch {
             pane: pane.clone(),
             pid: 0,
+            process_started_at: None,
             prompt: prompt.clone(),
             tier,
             reason: reason.to_owned(),
@@ -3768,7 +4256,13 @@ fn start_member(
             defaults_revision,
             strict,
             scene: scene.map(str::to_owned),
-            permission: profile.executor_live_permission().map(str::to_owned),
+            permission: profile
+                .native_antigravity_permission()
+                .or_else(|| profile.executor_live_permission())
+                .map(str::to_owned),
+            confirm_traex_prompt,
+            confirm_native_agy_prompt,
+            native_agy_model_label,
             phase: if staged { "waiting" } else { "delivering" }.into(),
         };
         let path = std::path::Path::new(directory).join("pending-launch.json");
@@ -3849,6 +4343,7 @@ fn start_member(
             return Err(error);
         }
     }
+    let pending_path = std::path::Path::new(directory).join("pending-launch.json");
     if expected.is_some() {
         let pid = tmux(
             tmux_command,
@@ -3856,12 +4351,15 @@ fn start_member(
         )?
         .parse::<u32>()
         .map_err(|_| "Could not identify the Executor process")?;
-        let pending_path = std::path::Path::new(directory).join("pending-launch.json");
         crate::state_file::update::<Option<PendingLaunch>, _>(&pending_path, |value| {
-            value
-                .as_mut()
-                .ok_or("The pending launch is unavailable")?
-                .pid = pid;
+            let pending = value.as_mut().ok_or("The pending launch is unavailable")?;
+            pending.pid = pid;
+            if pending.confirms_prompt() {
+                pending.process_started_at = Some(
+                    launch_process_started_at(pid)
+                        .ok_or("The Executor startup process could not be identified")?,
+                );
+            }
             Ok(())
         })?;
     }
@@ -3879,9 +4377,21 @@ fn start_member(
             expected,
             models.as_deref().unwrap_or_default(),
         ) {
-            return Err(format!(
-                "{error} Executor {pane} is retained. If the instruction has not been sent, resolve the startup prompt, then run tmux-agent-workbench direction finish-launch --pane {pane}."
-            ));
+            let saved: Option<PendingLaunch> =
+                crate::state_file::read(&pending_path).ok().flatten();
+            let next = if let Some(saved) =
+                saved.filter(|pending| pending.confirms_prompt() && pending.phase == "delivering")
+            {
+                unconfirmed_launch_delivery(&saved)
+            } else {
+                format!(
+                    "Resolve the startup prompt, then run tmux-agent-workbench direction finish-launch --pane {pane}."
+                )
+            };
+            if error == next {
+                return Err(format!("Executor {pane} is retained. {error}"));
+            }
+            return Err(format!("{error} Executor {pane} is retained. {next}"));
         }
     }
     if let Some(expected) = expected.as_ref().filter(|_| !staged) {
@@ -3898,7 +4408,9 @@ fn start_member(
             pid,
             &expected.cli,
             tmux_command,
-            false,
+            LiveReadback::Settings {
+                check_account: false,
+            },
         );
         let receipt = json!({"tier": tier, "reason": reason, "recommended": recommended,
             "source": source, "defaultsRevision": defaults_revision, "scene": scene, "selected": expected, "selectedPermission": profile.executor_live_permission(),
@@ -3937,6 +4449,197 @@ fn start_member(
     Ok(pane)
 }
 
+fn matches_launch_process(pending: &PendingLaunch, pid: u32) -> bool {
+    pending.pid == pid
+        && pid != 0
+        && (!pending.confirms_prompt()
+            || pending
+                .process_started_at
+                .is_some_and(|start| launch_process_started_at(pid) == Some(start)))
+}
+
+#[derive(Deserialize)]
+struct StartupPromptReceipt {
+    #[serde(rename = "thread")]
+    native_thread: Uuid,
+    ordinal: u64,
+}
+
+fn observed_traex_prompt(
+    paths: &Paths,
+    tmux_command: &Tmux,
+    directory: &std::path::Path,
+    pending: &PendingLaunch,
+) -> Option<(Uuid, StartupPromptReceipt)> {
+    let server = tmux_command.server();
+    let current = snapshot(paths, server).ok()?;
+    let agent = current.agents.iter().find(|agent| {
+        agent.target.pane_id == pending.pane
+            && agent.kind == AgentKind::Trae
+            && agent
+                .process
+                .as_ref()
+                .is_some_and(|process| matches_launch_process(pending, process.pid))
+    })?;
+    let thread = workflow::observed_thread(paths, agent)?;
+    let session = Session::by_thread(paths, &current, thread)
+        .filter(|session| session.agent.target == agent.target)?;
+    let helper = live_readback_helper()?;
+    let request = json!({"action": "confirmTraexPrompt", "process": agent.process,
+        "thread": session.native_id, "text": pending.prompt});
+    let receipt: StartupPromptReceipt =
+        serde_json::from_value(executor_readback_request(&helper, directory, &request)?).ok()?;
+    (Uuid::parse_str(&session.native_id).ok() == Some(receipt.native_thread)
+        && matches_launch_process(pending, pending.pid))
+    .then_some((thread, receipt))
+}
+
+struct NativeAgyInput<'a> {
+    pane: &'a str,
+    directory: &'a std::path::Path,
+    pid: u32,
+    proc_start: u64,
+}
+
+impl NativeAgyInput<'_> {
+    fn matches_process(&self, pid: u32) -> bool {
+        self.pid == pid && launch_process_started_at(pid) == Some(self.proc_start)
+    }
+
+    fn request(
+        &self,
+        paths: &Paths,
+        tmux_command: &Tmux,
+        action: &str,
+        text: Option<&str>,
+        startup: Option<&Value>,
+    ) -> Option<Value> {
+        if !self.matches_process(self.pid) {
+            return None;
+        }
+        let server = tmux_command.server();
+        let target = crate::task_placement::target(server, self.pane).ok()?;
+        let helper = live_readback_helper()?;
+        let request = json!({"action": action,
+            "state": paths.state_dir, "socket": server.socket_path, "pane": self.pane,
+            "session": target.session_id, "window": target.window_id, "pid": self.pid,
+            "procStart": self.proc_start, "cwd": self.directory, "text": text, "startup": startup});
+        executor_readback_request(&helper, &paths.state_dir, &request)
+    }
+
+    fn receipt(
+        &self,
+        paths: &Paths,
+        tmux_command: &Tmux,
+        text: &str,
+    ) -> Option<(Uuid, StartupPromptReceipt)> {
+        let receipt: StartupPromptReceipt = serde_json::from_value(self.request(
+            paths,
+            tmux_command,
+            "nativeAgyReceipt",
+            Some(text),
+            None,
+        )?)
+        .ok()?;
+        let native_id = receipt.native_thread.to_string();
+        let thread = AgentKind::Antigravity.workflow_thread(&native_id)?;
+        let current = snapshot(paths, tmux_command.server()).ok()?;
+        let session = Session::by_thread(paths, &current, thread)?;
+        let native = session.native_antigravity.as_ref()?;
+        (native.id == native_id
+            && session.agent.target.pane_id == self.pane
+            && session
+                .agent
+                .process
+                .as_ref()
+                .is_some_and(|process| self.matches_process(process.pid)))
+        .then_some((thread, receipt))
+    }
+}
+
+fn native_agy_input<'a>(
+    directory: &'a std::path::Path,
+    pending: &'a PendingLaunch,
+) -> Option<NativeAgyInput<'a>> {
+    Some(NativeAgyInput {
+        pane: &pending.pane,
+        directory,
+        pid: pending.pid,
+        proc_start: pending.process_started_at?,
+    })
+}
+
+fn observed_native_agy_prompt(
+    paths: &Paths,
+    tmux_command: &Tmux,
+    directory: &std::path::Path,
+    pending: &PendingLaunch,
+) -> Option<(Uuid, StartupPromptReceipt)> {
+    native_agy_input(directory, pending)?.receipt(paths, tmux_command, &pending.prompt)
+}
+
+fn confirm_launched_task(
+    paths: &Paths,
+    tmux_command: &Tmux,
+    directory: &std::path::Path,
+    pending: &PendingLaunch,
+    wait: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + wait;
+    let (thread, receipt) = loop {
+        let observed = if pending.confirm_native_agy_prompt {
+            observed_native_agy_prompt(paths, tmux_command, directory, pending)
+        } else {
+            observed_traex_prompt(paths, tmux_command, directory, pending)
+        };
+        if let Some(receipt) = observed {
+            break receipt;
+        }
+        if Instant::now() >= deadline {
+            return Err(unconfirmed_launch_delivery(pending));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let selection =
+        crate::state_file::update::<Value, _>(&directory.join("launch-receipt.json"), |value| {
+            value["delivery"] = json!({"state": "confirmed", "thread": thread,
+                "nativeThread": receipt.native_thread, "ordinal": receipt.ordinal});
+            Ok(value.to_string())
+        })?;
+    tmux(
+        tmux_command,
+        &[
+            "set-option",
+            "-p",
+            "-t",
+            &pending.pane,
+            "@workbench_launch_receipt",
+            &selection,
+        ],
+    )?;
+    crate::state_file::update::<Option<PendingLaunch>, _>(
+        &directory.join("pending-launch.json"),
+        |value| {
+            let pending = value.as_mut().ok_or("The pending launch is unavailable")?;
+            pending.phase = "complete".into();
+            pending.prompt.clear();
+            Ok(())
+        },
+    )
+}
+
+fn unconfirmed_launch_delivery(pending: &PendingLaunch) -> String {
+    let provider = if pending.confirm_native_agy_prompt {
+        "Antigravity"
+    } else {
+        "TraeX"
+    };
+    let pane = &pending.pane;
+    format!(
+        "{provider} first task delivery in {pane} is unconfirmed. Check the terminal. Run tmux-agent-workbench direction finish-launch --pane {pane} to recheck its history without sending it again."
+    )
+}
+
 fn verify_and_deliver_launch(
     paths: &Paths,
     tmux_command: &Tmux,
@@ -3961,14 +4664,22 @@ fn verify_and_deliver_launch(
     .parse::<u32>()
     .map_err(|_| "Could not identify the Executor process")?;
     if pending.pane != pane
-        || pending.pid == 0
-        || pending.pid != live_pid
+        || !matches_launch_process(&pending, live_pid)
         || pending.selected != *expected
     {
         return Err("The pending Executor launch changed".into());
     }
     if pending.phase == "complete" {
         return Ok(());
+    }
+    if pending.phase == "delivering" && pending.confirms_prompt() {
+        return confirm_launched_task(
+            paths,
+            tmux_command,
+            directory_path,
+            &pending,
+            Duration::ZERO,
+        );
     }
     if pending.phase != "waiting" {
         return Err(
@@ -3983,14 +4694,23 @@ fn verify_and_deliver_launch(
     let matches = |status: &Value| {
         live_readback_matches(status, expected, pending.permission.as_deref())
             && (!pending.strict
-                || (status["authenticated"] == true
+                || ((status["authenticated"] == true
+                    || (expected.cli == "antigravity"
+                        && !pending.confirm_native_agy_prompt
+                        && pending.permission.as_deref() == Some("auto")
+                        && status["authenticated"].is_null()))
                     && status["model"]
                         .as_str()
                         .is_some_and(|model| !model.is_empty())
                     && (expected.effort.is_empty() || status["effort"].is_string())
                     && (pending.permission.is_none() || status["permission"].is_string())))
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now()
+        + Duration::from_secs(if pending.confirm_native_agy_prompt {
+            45
+        } else {
+            30
+        });
     let actual = loop {
         if expected.cli != "codex" {
             if let Some(actual) = live_readback(
@@ -4000,9 +4720,20 @@ fn verify_and_deliver_launch(
                 live_pid,
                 &expected.cli,
                 tmux_command,
-                pending.strict,
+                if pending.confirm_native_agy_prompt {
+                    LiveReadback::NativeAgyStartup {
+                        model: &expected.model,
+                        label: pending.native_agy_model_label.as_deref(),
+                    }
+                } else {
+                    LiveReadback::Settings {
+                        check_account: pending.strict,
+                    }
+                },
             ) {
-                if actual.get("authenticated").and_then(Value::as_bool) == Some(false) {
+                if !pending.confirm_native_agy_prompt
+                    && actual.get("authenticated").and_then(Value::as_bool) == Some(false)
+                {
                     return Err(
                         "The Executor CLI is not signed in. Sign in in its terminal, then retry."
                             .into(),
@@ -4011,7 +4742,9 @@ fn verify_and_deliver_launch(
                 if matches(&actual) {
                     break actual;
                 }
-                if actual.get("inputReady").and_then(Value::as_bool) == Some(true) {
+                if !pending.confirm_native_agy_prompt
+                    && actual.get("inputReady").and_then(Value::as_bool) == Some(true)
+                {
                     return Err("The Executor did not confirm the selected model, account or settings. Inspect its terminal or choose a verified configuration.".into());
                 }
             }
@@ -4090,11 +4823,14 @@ fn verify_and_deliver_launch(
     } else {
         "partial status before first instruction; unknown fields are not verified"
     };
-    let selection = json!({"tier": tier, "reason": reason, "recommended": recommended,
+    let mut selection = json!({"tier": tier, "reason": reason, "recommended": recommended,
         "source": pending.source, "defaultsRevision": pending.defaults_revision, "scene": pending.scene,
         "selected": expected, "selectedPermission": pending.permission, "actual": actual,
         "overrideReason": (pending.source == crate::kanban::routing::Source::Explicit).then_some("Explicit launch configuration"),
         "verification": verification});
+    if pending.confirms_prompt() {
+        selection["delivery"] = json!({"state": "unconfirmed"});
+    }
     let position = tmux(
         tmux_command,
         &[
@@ -4125,7 +4861,11 @@ fn verify_and_deliver_launch(
         .and_then(|row| screen.lines().nth(row))
         .and_then(|line| line.trim_start().strip_prefix('›'))
         .is_some_and(|text| matches!(text.trim(), "" | "Ask Codex to do anything"));
-    let ready = if expected.cli == "codex" {
+    let ready = if pending.confirm_native_agy_prompt {
+        // The native bridge checks the terminal and observed settings while
+        // holding the same input lock used by the Web gateway.
+        true
+    } else if expected.cli == "codex" {
         position == after && column == Some(2) && position.trim_end().ends_with(" 0") && empty
     } else {
         position == after
@@ -4136,7 +4876,9 @@ fn verify_and_deliver_launch(
                 live_pid,
                 &expected.cli,
                 tmux_command,
-                pending.strict,
+                LiveReadback::Settings {
+                    check_account: pending.strict,
+                },
             )
             .is_some_and(|status| status == actual && matches(&status))
     };
@@ -4151,7 +4893,7 @@ fn verify_and_deliver_launch(
     )?
     .parse::<u32>()
     .map_err(|_| "Could not identify the Executor process")?;
-    if live_pid != pending.pid {
+    if !matches_launch_process(&pending, live_pid) {
         return Err("The Executor process changed before task delivery".into());
     }
     let receipt = std::path::Path::new(directory).join("launch-receipt.json");
@@ -4175,6 +4917,36 @@ fn verify_and_deliver_launch(
         pending.phase = "delivering".into();
         Ok(())
     })?;
+    if pending.confirm_native_agy_prompt {
+        // A timeout can happen after the native terminal received the input. Once
+        // attempted, only the verified provider history may complete this delivery.
+        let startup = json!({"providerId": actual["providerId"], "label": actual["label"],
+            "effort": actual["effort"], "permission": pending.permission});
+        let delivery = native_agy_input(directory_path, &pending).and_then(|input| {
+            input.request(
+                paths,
+                tmux_command,
+                "nativeAgyDeliver",
+                Some(&pending.prompt),
+                Some(&startup),
+            )
+        });
+        if delivery.is_some_and(|value| value["notWritten"] == true) {
+            crate::state_file::update::<Option<PendingLaunch>, _>(&pending_path, |value| {
+                let pending = value.as_mut().ok_or("The pending launch is unavailable")?;
+                pending.phase = "waiting".into();
+                Ok(())
+            })?;
+            return Err("Antigravity did not accept the first message. Check its terminal and retry finish-launch.".into());
+        }
+        return confirm_launched_task(
+            paths,
+            tmux_command,
+            directory_path,
+            &pending,
+            Duration::from_secs(12),
+        );
+    }
     if expected.cli == "antigravity" {
         // The ACP terminal is line-oriented; a tmux paste can split a
         // multi-line Workbench envelope. Its local session control accepts the
@@ -4213,6 +4985,15 @@ fn verify_and_deliver_launch(
     tmux(tmux_command, &["send-keys", "-t", pane, "Enter"]).map_err(|error| {
         format!("Task delivery may have been accepted in {pane}; inspect the Executor before retrying: {error}")
     })?;
+    if pending.confirm_traex_prompt {
+        return confirm_launched_task(
+            paths,
+            tmux_command,
+            directory_path,
+            &pending,
+            Duration::from_secs(12),
+        );
+    }
     crate::state_file::update::<Option<PendingLaunch>, _>(&pending_path, |value| {
         let pending = value.as_mut().ok_or("The pending launch is unavailable")?;
         pending.phase = "complete".into();
@@ -4304,7 +5085,7 @@ pub fn finish_launch(paths: &Paths, server: &ServerIdentity, pane: &str) -> Resu
     )?
     .parse::<u32>()
     .map_err(|_| "Could not identify the Executor process")?;
-    if pending.pane != pane || pending.pid == 0 || pending.pid != live_pid {
+    if pending.pane != pane || !matches_launch_process(&pending, live_pid) {
         return Err("The pending Executor launch changed".into());
     }
     if pending.phase == "complete" {
@@ -4315,7 +5096,7 @@ pub fn finish_launch(paths: &Paths, server: &ServerIdentity, pane: &str) -> Resu
         )?;
         return Ok(());
     }
-    if pending.phase != "waiting" {
+    if pending.phase != "waiting" && !(pending.confirms_prompt() && pending.phase == "delivering") {
         return Err(
             "Task delivery may have been accepted; inspect the Executor before retrying".into(),
         );
@@ -4467,6 +5248,10 @@ enum Caller {
     Host(ObservedCaller),
 }
 
+const NO_LIVE_CALLER_PANE: &str = "the calling agent has no verified live pane";
+const UNVERIFIED_CALLER_THREAD: &str = "Workbench has not verified the calling Agent's session. Finish CLI login or open its terminal and retry.";
+const CALLER_CHANGED: &str = "the calling Agent changed; retry after Workbench refreshes";
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ObservedCaller {
     instance: String,
@@ -4525,7 +5310,11 @@ pub(crate) fn caller_rpc(
         &crate::ipc::Request::new(method, params),
         // Running an existing command on the host can include a paired node
         // dispatch, which has its own bounded deadline.
-        Duration::from_secs(if method == "kanban.run" { 38 } else { 3 }),
+        Duration::from_secs(if matches!(method, "kanban.run" | "kanban.recover-show") {
+            38
+        } else {
+            3
+        }),
     );
     match result {
         Ok(value) => Ok(Some(value)),
@@ -4570,31 +5359,43 @@ fn resolve_local_agent<'a>(
     snapshot: &'a Snapshot,
     source: &DirectionCaller,
 ) -> Result<&'a AgentSnapshot, String> {
+    find_local_agent(snapshot, source)?.ok_or_else(|| NO_LIVE_CALLER_PANE.into())
+}
+
+fn find_local_agent<'a>(
+    snapshot: &'a Snapshot,
+    source: &DirectionCaller,
+) -> Result<Option<&'a AgentSnapshot>, String> {
     let mut matches =
         snapshot
             .agents
             .iter()
             .filter(|agent| live(agent))
             .filter(|agent| match source {
-                DirectionCaller::Agent { kind, pid } => {
+                DirectionCaller::Agent {
+                    kind,
+                    fingerprint,
+                    kernel_start,
+                } => {
                     agent.kind == *kind
-                        && agent
-                            .process
-                            .as_ref()
-                            .is_some_and(|process| process.pid == *pid)
+                        && agent.process.as_ref() == Some(fingerprint)
+                        && kernel_start.is_none_or(|start| {
+                            process::read_proc_start_ticks(sysinfo::Pid::from_u32(fingerprint.pid))
+                                == Some(start)
+                        })
                 }
                 DirectionCaller::CodexTool(thread) => {
                     agent.kind == AgentKind::Codex
                         && agent.verified_session_id.as_deref() == Some(thread)
                 }
             });
-    let caller = matches
-        .next()
-        .ok_or("the calling agent has no verified live pane")?;
+    let Some(caller) = matches.next() else {
+        return Ok(None);
+    };
     if matches.next().is_some() || !interactive(caller) {
         return Err("could not verify the calling agent".into());
     }
-    Ok(caller)
+    Ok(Some(caller))
 }
 
 fn resolve_agent<'a>(snapshot: &'a Snapshot, source: &Caller) -> Result<&'a AgentSnapshot, String> {
@@ -4603,8 +5404,8 @@ fn resolve_agent<'a>(snapshot: &'a Snapshot, source: &Caller) -> Result<&'a Agen
         Caller::Host(source) => snapshot
             .agents
             .iter()
-            .find(|agent| live(agent) && agent.instance_id == source.instance)
-            .ok_or_else(|| "the calling Agent changed; retry after Workbench refreshes".into()),
+            .find(|agent| live(agent) && agent.instance_id == source.instance && interactive(agent))
+            .ok_or_else(|| CALLER_CHANGED.into()),
     }
 }
 
@@ -4615,9 +5416,10 @@ fn caller_thread(
     source: &Caller,
 ) -> Option<Uuid> {
     match source {
-        Caller::Host(observed) => observed
-            .thread
-            .filter(|thread| workflow_thread(paths, caller) == Some(*thread)),
+        Caller::Host(observed) => observed.thread.filter(|thread| {
+            Session::by_thread(paths, snapshot, *thread)
+                .is_some_and(|session| session.agent.instance_id == caller.instance_id)
+        }),
         Caller::Local(_) => Session::verify(paths, caller)
             .filter(|session| Session::by_thread(paths, snapshot, session.thread).is_some())
             .map(|session| session.thread),
@@ -4638,19 +5440,32 @@ fn verified_caller_in_snapshot(
     source: Caller,
     snapshot: Snapshot,
 ) -> Result<VerifiedCaller, String> {
+    verify_snapshot_caller(paths, server, source, snapshot, false)
+}
+
+// Only the board accepts verified peers outside legacy direction layouts.
+// Other workflows still require their original layout and ownership checks.
+fn verify_snapshot_caller(
+    paths: &Paths,
+    server: &ServerIdentity,
+    source: Caller,
+    snapshot: Snapshot,
+    allow_peer: bool,
+) -> Result<VerifiedCaller, String> {
     let caller = resolve_agent(&snapshot, &source)?;
     let session = &caller.target.session_id;
     let tmux_command = Tmux::new(server.clone());
     let (_, direction) = session_info(&tmux_command, session)?;
-    if Uuid::parse_str(&direction).is_err() {
+    if !allow_peer && Uuid::parse_str(&direction).is_err() {
         return Err("the calling agent is not in a managed direction".into());
     }
     let panes = panes(&tmux_command, session)?;
-    if panes
-        .iter()
-        .filter(|pane| !pane.dead && pane.is_expert())
-        .nth(1)
-        .is_some()
+    if !allow_peer
+        && panes
+            .iter()
+            .filter(|pane| !pane.dead && pane.is_expert())
+            .nth(1)
+            .is_some()
     {
         return Err("the direction has multiple live owners".into());
     }
@@ -4658,7 +5473,7 @@ fn verified_caller_in_snapshot(
         .iter()
         .find(|pane| {
             !pane.dead
-                && pane.direction == direction
+                && (allow_peer || pane.direction == direction)
                 && pane.pane == caller.target.pane_id
                 && pane.window == caller.target.window_id
         })
@@ -4698,6 +5513,62 @@ pub fn identity(paths: &Paths, server: &ServerIdentity) -> Result<Identity, Stri
     Ok(require_caller(paths, server)?.identity)
 }
 
+fn require_peer(paths: &Paths, server: &ServerIdentity) -> Result<VerifiedCaller, String> {
+    let source = direction_caller(paths, Some(server))?.ok_or("run from a Workbench Agent pane")?;
+    let caller = verify_snapshot_caller(paths, server, source, snapshot(paths, server)?, true)?;
+    caller.thread.ok_or(UNVERIFIED_CALLER_THREAD)?;
+    Ok(caller)
+}
+
+pub fn task_context(paths: &Paths, server: &ServerIdentity, task: u64) -> Result<Value, String> {
+    let caller = require_peer(paths, server)?;
+    let actor = kanban_actor_for_caller(server, &caller)?;
+    let role = "agent";
+    let state = crate::kanban::task_member_state(paths, server, task, actor.clone())?;
+    let agent = caller
+        .snapshot
+        .agents
+        .iter()
+        .find(|agent| live(agent) && agent.instance_id == caller.instance)
+        .ok_or("the calling Agent changed; retry from the original session")?;
+    Ok(json!({
+        "version": 1,
+        "task": task,
+        "direction": actor.direction,
+        "thread": actor.thread,
+        "role": role,
+        "cli": agent.kind,
+        "state": state,
+    }))
+}
+
+// A shared Codex backend may strip TMUX from its tool environment.
+// Discover only the server. The normal RPC still authenticates its peer.
+pub(crate) fn detached_board_server(paths: &Paths) -> Option<ServerIdentity> {
+    let source = process::direction_caller().ok()??;
+    if !matches!(source, DirectionCaller::CodexTool(_)) {
+        return None;
+    }
+    let mut matched = None;
+    for path in paths.daemon_sockets() {
+        let value = crate::ipc::call(
+            &path,
+            &crate::ipc::Request::new("snapshot.get", Value::Null),
+            Duration::from_millis(750),
+        )
+        .ok()?;
+        let current: Snapshot = serde_json::from_value(value).ok()?;
+        if find_local_agent(&current, &source).ok()?.is_some() {
+            let server = ServerIdentity::from_socket(current.server.into()).ok()?;
+            if matched.is_some() || path != paths.socket_for_server(&server.key) {
+                return None;
+            }
+            matched = Some(server);
+        }
+    }
+    matched
+}
+
 pub(crate) fn kanban_actor(
     paths: &Paths,
     server: Option<&ServerIdentity>,
@@ -4714,32 +5585,117 @@ pub(crate) fn kanban_peer_actor(
     kanban_actor_for(paths, Some(server), source)
 }
 
+pub(crate) fn can_retry_task_read(error: &str) -> bool {
+    matches!(error, NO_LIVE_CALLER_PANE | UNVERIFIED_CALLER_THREAD)
+}
+
+/// Let an already recognized process wait briefly for its first verified
+/// snapshot. A caller supplies neither the pane nor the session identity.
+pub(crate) fn recover_executor_task_reader(
+    paths: &Paths,
+    server: &ServerIdentity,
+    peer: u32,
+) -> Result<crate::kanban::Actor, String> {
+    use crate::kanban::ActorRole;
+    let pid = sysinfo::Pid::from_u32(peer);
+    let started = process::read_proc_start_ticks(pid).ok_or(CALLER_CHANGED)?;
+    let source =
+        process::direction_caller_from(peer)?.ok_or("run from a verified Workbench agent pane")?;
+    let same_caller = || -> Result<(), String> {
+        if process::read_proc_start_ticks(pid) == Some(started)
+            && process::direction_caller_from(peer)?.as_ref() == Some(&source)
+        {
+            Ok(())
+        } else {
+            Err(CALLER_CHANGED.into())
+        }
+    };
+    let mut waiting_pane = None;
+    for delay in [0, 120, 240] {
+        if delay != 0 {
+            crate::compat::sleep(Duration::from_millis(delay));
+            same_caller()?;
+        }
+        let current = snapshot(paths, server)?;
+        let Some(agent) = find_local_agent(&current, &source)? else {
+            if waiting_pane.is_some() {
+                return Err(CALLER_CHANGED.into());
+            }
+            continue;
+        };
+        let claimed_thread = workflow_thread(paths, agent);
+        let caller =
+            verify_snapshot_caller(paths, server, Caller::Local(source.clone()), current, true)?;
+        let pane = (
+            caller.instance.clone(),
+            caller.identity.direction.clone(),
+            caller.identity.session.clone(),
+            caller.identity.pane.clone(),
+            caller.identity.role,
+        );
+        if waiting_pane
+            .as_ref()
+            .is_some_and(|waiting| waiting != &pane)
+        {
+            return Err(CALLER_CHANGED.into());
+        }
+        if caller.thread.is_none() && claimed_thread.is_none() {
+            waiting_pane = Some(pane);
+            continue;
+        }
+        let actor = kanban_actor_for_caller(server, &caller)?;
+        if actor.role != ActorRole::Agent {
+            return Err("task read recovery requires a verified Agent".into());
+        }
+        let latest = verify_snapshot_caller(
+            paths,
+            server,
+            Caller::Local(source.clone()),
+            snapshot(paths, server)?,
+            true,
+        )?;
+        same_caller()?;
+        if latest.instance != caller.instance
+            || latest.identity != caller.identity
+            || latest.thread != actor.thread
+        {
+            return Err(CALLER_CHANGED.into());
+        }
+        return Ok(actor);
+    }
+    Err(if waiting_pane.is_some() {
+        UNVERIFIED_CALLER_THREAD.into()
+    } else {
+        NO_LIVE_CALLER_PANE.into()
+    })
+}
+
 fn kanban_actor_for(
     paths: &Paths,
     server: Option<&ServerIdentity>,
     source: Option<Caller>,
 ) -> Result<crate::kanban::Actor, String> {
-    use crate::kanban::{Actor, ActorRole};
+    use crate::kanban::Actor;
     let Some(source) = source else {
         return Ok(Actor::observer());
     };
     let server = server.ok_or("the calling agent has no Workbench tmux server")?;
-    let caller = verified_caller(paths, server, source)?;
+    let caller = verify_snapshot_caller(paths, server, source, snapshot(paths, server)?, true)?;
+    kanban_actor_for_caller(server, &caller)
+}
+
+fn kanban_actor_for_caller(
+    _server: &ServerIdentity,
+    caller: &VerifiedCaller,
+) -> Result<crate::kanban::Actor, String> {
+    use crate::kanban::{Actor, ActorRole};
     let identity = &caller.identity;
-    let (name, _) = session_info(&Tmux::new(server.clone()), &identity.session)?;
-    let role = match (identity.role, name.as_str()) {
-        (Role::DirectionOwner, "Inbox") => ActorRole::Inbox,
-        (Role::DirectionOwner, "Retrospective") => ActorRole::Retrospective,
-        (Role::DirectionOwner, _) => ActorRole::Owner,
-        _ => ActorRole::Worker,
-    };
+    let role = ActorRole::Agent;
     Ok(Actor {
         role,
         direction: Uuid::parse_str(&identity.direction).ok(),
-        thread: Some(caller.thread.ok_or(
-            "Workbench has not verified the calling Agent's session. Finish CLI login or open its terminal and retry.",
-        )?),
-        title: caller.title,
+        thread: Some(caller.thread.ok_or(UNVERIFIED_CALLER_THREAD)?),
+        title: caller.title.clone(),
         node: None,
     })
 }
@@ -4763,10 +5719,7 @@ pub(crate) fn kanban_directions(
             continue;
         };
         let (name, current) = session_info(&tmux_command, session)?;
-        if current == raw
-            && !matches!(name.as_str(), "Inbox" | "Retrospective")
-            && owner_target(server, session).is_ok()
-        {
+        if current == raw && owner_target(server, session).is_ok() {
             owners.push(Owner {
                 direction,
                 name,
@@ -4789,15 +5742,11 @@ pub(crate) fn ready_kanban_directions(
         .collect())
 }
 
-pub(crate) fn kanban_executor(
-    paths: &Paths,
-    server: &ServerIdentity,
-    direction: Uuid,
-    target: &str,
-) -> Result<crate::kanban::Executor, String> {
-    let mut executor = verified_kanban_executor(paths, server, Some(direction), target)?;
-    executor.direction = None;
-    Ok(executor)
+fn matches_board_target(raw: &str, expected: Option<Uuid>) -> bool {
+    if raw.is_empty() {
+        return expected.is_none();
+    }
+    Uuid::parse_str(raw).is_ok_and(|actual| expected.is_none_or(|id| actual == id))
 }
 
 pub(crate) fn verified_kanban_executor(
@@ -4809,24 +5758,16 @@ pub(crate) fn verified_kanban_executor(
     use crate::kanban::Executor;
     let at = crate::task_placement::target(server, target)?;
     let tmux_command = Tmux::new(server.clone());
-    let owner_window = if host_owner(&tmux_command, &at.session_id)?.is_empty() {
-        Some(owner_target(server, &at.session_id)?.window_id)
-    } else {
-        None
-    };
     let role = panes(&tmux_command, &at.session_id)?
         .into_iter()
         .find(|role| {
             !role.dead
                 && role.pane == at.pane_id
                 && role.window == at.window_id
-                && Uuid::parse_str(&role.direction)
-                    .is_ok_and(|actual| direction.is_none_or(|expected| actual == expected))
+                && matches_board_target(&role.direction, direction)
                 && !role.is_team_pane()
-                && !role.is_expert()
-                && owner_window.as_deref() != Some(role.window.as_str())
         })
-        .ok_or("choose an independent Window Subagent in this task's direction")?;
+        .ok_or("choose a live independent Agent matching the requested destination")?;
     require_finished_launch(&tmux_command, &role.pane)?;
     let snapshot = snapshot(paths, server)?;
     let session = Session::by_pane(paths, &snapshot, &role)
@@ -4921,13 +5862,14 @@ pub(crate) fn dispatch_agent_login(agent: &crate::model::AgentSnapshot) -> bool 
         },
         QUEUE_ENVIRONMENT,
     );
-    environment.is_some_and(|env| launch_login_status(queue_command("codex", &env)))
+    environment.is_some_and(|env| launch_login_status(queue_command("codex", &env), false))
 }
 
 pub(crate) fn provider_dispatch_profile(
     paths: &Paths,
     server: &ServerIdentity,
     agent: &crate::model::AgentSnapshot,
+    expected_thread: Uuid,
 ) -> (&'static str, Option<crate::kanban::routing::Profile>, bool) {
     let cli = match agent.kind {
         AgentKind::Trae => "traex",
@@ -4940,7 +5882,7 @@ pub(crate) fn provider_dispatch_profile(
     };
     let ready = dispatch_idle(agent);
     let actual = (|| {
-        if !ready || !matches!(cli, "traex" | "claude") || !staged_profile(cli) {
+        if !matches!(cli, "traex" | "claude" | "antigravity") || !staged_profile(cli) {
             return None;
         }
         let pid = agent.process.as_ref()?.pid;
@@ -4951,10 +5893,58 @@ pub(crate) fn provider_dispatch_profile(
             &["display-message", "-p", "-t", pane, "#{pane_current_path}"],
         )
         .ok()?;
-        let status = live_readback(paths, pane, &cwd, pid, cli, &tmux_command, true)?;
-        if status["inputReady"] != true || status["authenticated"] != true {
+        let session = if cli == "antigravity" {
+            let session = Session::verify(paths, agent)?;
+            if session.thread != expected_thread {
+                return None;
+            }
+            Some(session)
+        } else {
+            None
+        };
+        let mut status = live_readback(
+            paths,
+            pane,
+            &cwd,
+            pid,
+            cli,
+            &tmux_command,
+            if cli == "antigravity" {
+                LiveReadback::Switch
+            } else {
+                LiveReadback::Settings {
+                    check_account: true,
+                }
+            },
+        )?;
+        if status["authenticated"] != true {
             return None;
         }
+        if let Some(session) = session {
+            let ready_status = if session.native_antigravity.is_some() {
+                None
+            } else {
+                Some(session.local_status().ok()?)
+            };
+            let latest = verified_dispatch_agent(paths, server, pane, expected_thread).ok()?;
+            if latest.instance_id != agent.instance_id
+                || latest.target != agent.target
+                || latest.process.as_ref()?.checkpoint_key()
+                    != agent.process.as_ref()?.checkpoint_key()
+                || !live(&latest)
+                || latest.needs_hook_review()
+            {
+                return None;
+            }
+            if let Some(live) = ready_status {
+                status["inputReady"] = live["inputReady"].clone();
+                status["model"] = live["model"].clone();
+                status["effort"] = live["effort"].clone();
+            } else if status["thread"] != session.native_id {
+                return None;
+            }
+        }
+        // This is readback only. Delivery still checks drafts and CLI readiness.
         let model = status["model"].as_str().filter(|model| !model.is_empty())?;
         Some(crate::kanban::routing::Profile {
             cli: cli.into(),
@@ -5080,6 +6070,7 @@ pub(crate) fn kanban_owner_thread(
             role.is_expert() && role.pane == target.pane_id && role.window == target.window_id
         })
         .ok_or("the direction Owner is unavailable")?;
+    require_finished_launch(&tmux_command, &role.pane)?;
     let snapshot = snapshot(paths, server)?;
     let session = Session::by_pane(paths, &snapshot, &role)
         .ok_or("Workbench has not verified the Owner's session. Finish CLI login or open its terminal and retry.")?;
@@ -5161,48 +6152,10 @@ fn confirmation_participants_for(
     };
     let thread = caller_thread(paths, &snapshot, caller, &source)
         .ok_or("Workbench has not verified the calling Agent's session yet")?;
-    let mut parties = vec![participant(caller, thread)];
+    let parties = vec![participant(caller, thread)];
     let live = crate::task_placement::target(server, &caller.target.pane_id)?;
     if caller.target.session_id != live.session_id || caller.target.window_id != live.window_id {
         return Err("the calling agent moved; retry after Workbench refreshes".into());
-    }
-    let tmux_command = Tmux::new(server.clone());
-    let (_, direction) = session_info(&tmux_command, &live.session_id)?;
-    if Uuid::parse_str(&direction).is_err() {
-        return Ok(parties);
-    }
-    let roles = panes(&tmux_command, &live.session_id)?;
-    let Some(member) = roles.iter().find(|pane| {
-        !pane.dead
-            && pane.direction == direction
-            && pane.pane == live.pane_id
-            && pane.window == live.window_id
-    }) else {
-        return Ok(parties);
-    };
-    let mut experts = roles
-        .iter()
-        .filter(|pane| !pane.dead && pane.direction == direction && pane.is_expert());
-    let expert = experts.next().filter(|_| experts.next().is_none());
-    let parent = member
-        .owner(&roles)
-        .filter(|owner| *owner != live.pane_id)
-        .and_then(|owner| roles.iter().find(|pane| pane.pane == owner));
-    for owner in [parent, expert]
-        .into_iter()
-        .flatten()
-        .filter(|owner| owner.pane != live.pane_id)
-    {
-        let party = Session::by_pane(paths, &snapshot, owner)
-            .filter(|session| Session::by_thread(paths, &snapshot, session.thread).is_some())
-            .map(|session| participant(session.agent, session.thread));
-        if let Some(party) = party.filter(|party| {
-            !parties
-                .iter()
-                .any(|existing| existing.thread == party.thread)
-        }) {
-            parties.push(party);
-        }
     }
     Ok(parties)
 }
@@ -5215,21 +6168,15 @@ pub fn complete(
     let _lock = lock(paths, server)?;
     let caller = require_caller(paths, server)?;
     let identity = &caller.identity;
-    let target = match (identity.role, target) {
-        (Role::DirectionOwner, Some(pane)) => pane,
-        (Role::SubdirectionOwner, None) => &identity.pane,
-        _ => return Err("only the direction owner can mark another subdirection complete; subdirection owners can mark their own window".into()),
-    };
+    caller.thread.ok_or(UNVERIFIED_CALLER_THREAD)?;
+    let target = target.unwrap_or(&identity.pane);
     let pane = caller
         .panes
         .iter()
-        .find(|pane| {
-            !pane.dead
-                && pane.direction == identity.direction
-                && pane.pane == target
-                && pane.role() == Role::SubdirectionOwner
+        .find(|p| {
+            !p.dead && p.direction == identity.direction && p.pane == target && !p.is_team_pane()
         })
-        .ok_or("choose a live subdirection owner in this direction")?;
+        .ok_or("choose a live Agent in this session")?;
     tmux(
         &Tmux::new(server.clone()),
         &[
@@ -5254,50 +6201,47 @@ pub fn send(
     validate_message(message)?;
     let title = title.map(member_title).transpose()?;
     let _lock = lock(paths, server)?;
-    let caller = require_caller(paths, server)?;
+    let caller = require_peer(paths, server)?;
     let identity = &caller.identity;
-    let members = || {
-        caller
-            .panes
-            .iter()
-            .filter(|pane| !pane.dead && pane.direction == identity.direction)
-    };
-    let destination = match identity.role {
-        Role::DirectionOwner => {
-            let pane = members()
-                .find(|pane| pane.pane == target && pane.pane != identity.pane)
-                .ok_or("choose a different member of this direction")?;
-            if pane.is_team_pane() {
-                return Err("assign to an Agent Team pane through agent-team".into());
-            }
-            pane
-        }
-        _ => {
-            return Err(
-                "only the direction owner can assign, and members report to the owner".into(),
-            );
-        }
-    };
-    require_finished_launch(&Tmux::new(server.clone()), &destination.pane)?;
-    let recipient = Session::by_pane(paths, &caller.snapshot, destination)
-        .ok_or("Workbench has not verified the recipient's session yet")?;
+    if caller.thread.is_none() || target == identity.pane {
+        return Err("choose another verified Agent".into());
+    }
+    let verified = verified_kanban_executor(paths, server, None, target)?;
+    let recipient =
+        Session::by_thread(paths, &caller.snapshot, verified.thread).ok_or("recipient changed")?;
+    let target_roles = panes(
+        &Tmux::new(server.clone()),
+        &recipient.agent.target.session_id,
+    )?;
+    let destination = target_roles
+        .iter()
+        .find(|r| {
+            !r.dead
+                && r.pane == recipient.agent.target.pane_id
+                && r.direction
+                    == verified
+                        .direction
+                        .map(|id| id.to_string())
+                        .unwrap_or_default()
+        })
+        .ok_or("destination changed")?;
     let thread = recipient.thread;
     use crate::agent_message::{Address, Content, Envelope, Role as SenderRole, Sender};
-    let direction = Uuid::parse_str(&identity.direction).map_err(|error| error.to_string())?;
+    let direction = Uuid::parse_str(&identity.direction).ok();
     Envelope::new(
         Uuid::new_v4(),
         Sender {
-            role: SenderRole::Owner,
+            role: SenderRole::Agent,
             title: caller.title,
             address: Address {
-                direction: Some(direction),
+                direction,
                 thread: caller.thread,
                 node: None,
             },
             pane: Some(identity.pane.clone()),
         },
         Address {
-            direction: Some(direction),
+            direction: verified.direction,
             thread: Some(thread),
             node: None,
         },
@@ -5311,7 +6255,7 @@ pub fn send(
             paths,
             server,
             &recipient.agent.target,
-            &identity.direction,
+            &destination.direction,
             title,
         ) {
             Ok(applied) => applied,
@@ -5377,11 +6321,7 @@ pub(crate) fn queue_follow_up(
     let _activity = auto_close::lock_executor(paths, thread)?;
     let key = Uuid::parse_str(&envelope.header.id).map_err(|error| error.to_string())?;
     let body = envelope.queue_text(thread)?;
-    let path = paths
-        .state_dir
-        .join("kanban")
-        .join("continuation-deliveries")
-        .join(format!("{key}.json"));
+    let path = task_delivery_path(paths, key);
     let _lock = crate::state_file::lock(&path.with_extension("attempt.lock"))?;
     match crate::state_file::read::<Option<bool>>(&path)? {
         Some(true) => return Ok(()),
@@ -5404,6 +6344,18 @@ pub(crate) fn queue_follow_up(
         *attempt = Some(true);
         Ok(())
     })
+}
+
+fn task_delivery_path(paths: &Paths, key: Uuid) -> std::path::PathBuf {
+    paths
+        .state_dir
+        .join("kanban")
+        .join("continuation-deliveries")
+        .join(format!("{key}.json"))
+}
+
+pub(crate) fn task_delivery_attempt(paths: &Paths, key: Uuid) -> Result<Option<bool>, String> {
+    crate::state_file::read(&task_delivery_path(paths, key))
 }
 
 fn is_native_codex_path(path: &str) -> bool {
@@ -5539,43 +6491,90 @@ impl Maintenance {
             entry.0 = entry.0.min(pane.index);
             if pane.is_expert() {
                 entry.1 = Some(pane);
-                if let Some(thread) = snapshot
+                if let Some(native) = snapshot
                     .agents
                     .iter()
                     .find(|agent| {
                         agent.target.pane_id == pane.pane
                             && !agent.stale
                             && !agent.exited
-                            && agent.hook_session_id.as_deref().is_some_and(|thread| {
-                                thread != pane.thread && Uuid::parse_str(thread).is_ok()
-                            })
+                            && agent.kind == AgentKind::Antigravity
                     })
-                    .filter(|agent| {
-                        owner_profile(paths, &pane.direction)
-                            .ok()
-                            .and_then(|profile| profile.direction_thread_kind())
-                            == Some(agent.kind)
-                    })
-                    .and_then(|agent| agent.hook_session_id.as_deref())
+                    .and_then(|agent| workflow::native_antigravity(paths, agent))
                 {
-                    let path = paths
-                        .state_dir
-                        .join("directions")
-                        .join(&pane.direction)
-                        .join("thread");
-                    if let Ok(mut file) = OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .mode(0o600)
-                        .open(path)
-                    {
-                        let _ = file.write_all(thread.as_bytes());
-                    }
-                    let _ = tmux(
+                    let directory = match agent_switch::saved_profile(
+                        paths,
                         &tmux_command,
-                        &["set-option", "-p", "-t", &pane.pane, THREAD_OPTION, thread],
+                        &pane.pane,
+                        &pane.direction,
+                    ) {
+                        Ok(Some((profile, directory)))
+                            if profile.native_antigravity_permission().is_some() =>
+                        {
+                            Some(directory)
+                        }
+                        Ok(None)
+                            if owner_profile(paths, &pane.direction).is_ok_and(|profile| {
+                                profile.native_antigravity_permission().is_some()
+                            }) =>
+                        {
+                            Some(paths.state_dir.join("directions").join(&pane.direction))
+                        }
+                        _ => None,
+                    };
+                    if let Some(directory) = directory
+                        && let Err(error) = remember_native_owner(&directory, &native)
+                    {
+                        eprintln!(
+                            "tmux-agent-workbench: Antigravity Owner recovery record: {error}"
+                        );
+                    }
+                }
+                if let Some((agent, thread)) = snapshot.agents.iter().find_map(|agent| {
+                    if agent.target.pane_id != pane.pane || agent.stale || agent.exited {
+                        return None;
+                    }
+                    agent
+                        .hook_session_id
+                        .as_deref()
+                        .filter(|thread| *thread != pane.thread && Uuid::parse_str(thread).is_ok())
+                        .map(|thread| (agent, thread))
+                }) {
+                    let switched = agent_switch::saved_profile(
+                        paths,
+                        &tmux_command,
+                        &pane.pane,
+                        &pane.direction,
                     );
+                    let thread_kind = match &switched {
+                        Ok(Some((profile, _))) => profile.direction_thread_kind(),
+                        Ok(None) => owner_profile(paths, &pane.direction)
+                            .ok()
+                            .and_then(|profile| profile.direction_thread_kind()),
+                        Err(_) => None,
+                    };
+                    if thread_kind == Some(agent.kind) {
+                        if matches!(switched, Ok(None)) {
+                            let path = paths
+                                .state_dir
+                                .join("directions")
+                                .join(&pane.direction)
+                                .join("thread");
+                            if let Ok(mut file) = OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .truncate(true)
+                                .mode(0o600)
+                                .open(path)
+                            {
+                                let _ = file.write_all(thread.as_bytes());
+                            }
+                        }
+                        let _ = tmux(
+                            &tmux_command,
+                            &["set-option", "-p", "-t", &pane.pane, THREAD_OPTION, thread],
+                        );
+                    }
                 }
             }
         }
@@ -5630,6 +6629,21 @@ impl Maintenance {
                         eprintln!("tmux-agent-workbench: direction expert maintenance: {error}");
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Keep native provider IDs intact. Publish the same scoped UUID as task routing.
+pub fn annotate_agent_threads(paths: &Paths, snapshot: &mut Value) {
+    if let Some(agents) = snapshot.get_mut("agents").and_then(Value::as_array_mut) {
+        for item in agents {
+            if let Ok(agent) = serde_json::from_value::<AgentSnapshot>(item.clone())
+                && live(&agent)
+                && !agent.stale
+                && let Some(id) = workflow_thread(paths, &agent)
+            {
+                item["thread"] = json!(id);
             }
         }
     }

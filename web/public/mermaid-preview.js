@@ -90,7 +90,11 @@ export function diagramFigure(text, t) {
     const expand = make('span', 'diagram-expand');
     expand.append(glyph('expand-diagram', { inline: true }));
     image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
-    imageView.append(image, expand);
+    const viewport = make('span', 'diagram-viewport scrollable');
+    viewport.style.setProperty('--diagram-width', size.width + 'px');
+    viewport.style.setProperty('--diagram-ratio', String(size.width / size.height));
+    viewport.append(image);
+    imageView.append(viewport, expand);
     status.replaceWith(imageView);
   }).catch(() => {
     status.textContent = t('diagramFailed');
@@ -115,6 +119,8 @@ export function addDiagramButtons(container, t, open) {
   for (const code of container.querySelectorAll('pre > code.language-mermaid')) {
     const text = code.textContent;
     const preview = button(t('previewDiagram'), 'secondary diagram-trigger', () => open(text, preview));
-    code.parentElement.before(preview);
+    const tools = code.closest('.code-block')?.querySelector('.code-tools');
+    if (tools) tools.prepend(preview);
+    else code.parentElement.before(preview);
   }
 }

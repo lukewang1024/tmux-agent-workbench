@@ -75,7 +75,7 @@ impl RuntimeCheckpoint {
 }
 
 pub fn load(path: &Path) -> io::Result<Option<RuntimeCheckpoint>> {
-    let bytes = match fs::read(path) {
+    let bytes = match crate::state_db::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -90,7 +90,7 @@ pub fn store(path: &Path, checkpoint: &RuntimeCheckpoint) -> io::Result<()> {
 }
 
 pub fn load_server(path: &Path) -> io::Result<Option<ServerCheckpoint>> {
-    let bytes = match fs::read(path) {
+    let bytes = match crate::state_db::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -191,6 +191,9 @@ impl ServerWriter {
 }
 
 fn store_value(path: &Path, checkpoint: &impl Serialize) -> io::Result<()> {
+    if crate::state_db::save(path, &serde_json::to_vec(checkpoint)?)? {
+        return Ok(());
+    }
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("checkpoint path has no parent"))?;

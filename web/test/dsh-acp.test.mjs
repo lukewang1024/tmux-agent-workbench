@@ -11,7 +11,29 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { connectAgentAcp, connectDshAcp } from '../acp-session.mjs';
+import { LocalNode } from '../tmux.mjs';
 import { sessionControl } from '../local-agent-session.mjs';
+import { parseAcpHistory } from '../acp-workbench-session.mjs';
+
+test('ACP history reconstructs streaming text and tool state after reload', () => {
+  const rows = [
+    { id: 1, role: 'user', text: 'Hi' },
+    { id: 2, role: 'assistant', text: '' },
+    { id: 3, target: 2, update: { type: 'text', text: 'First ' } },
+    { id: 4, target: 2, update: { type: 'tool', toolCallId: 'x', title: 'Read file', status: 'in_progress', input: 'file' } },
+    { id: 5, target: 2, update: { type: 'text', text: 'second' } },
+    { id: 6, target: 2, update: { type: 'tool', toolCallId: 'x', status: 'completed', output: 'result' } },
+    { id: 7, target: 2, update: { type: 'finish' } },
+  ];
+  const body = rows.map(JSON.stringify).join('\n') + '\n';
+  const partial = parseAcpHistory(rows.slice(0, 4).map(JSON.stringify).join('\n') + '\n');
+  assert.equal(partial[1].text, 'First ');
+  assert.equal(partial[1].tools[0].state, 'running');
+  const restored = parseAcpHistory(body);
+  assert.equal(restored[1].text, 'First second');
+  assert.deepEqual(restored[1].tools[0], { id: 4, callId: 'x', name: 'Read file', state: 'finished', invocation: 'file', invocationTruncated: false, output: 'result', outputTruncated: false });
+  assert.equal(parseAcpHistory(body + '{incomplete').length, 2);
+});
 
 const cwd = join(tmpdir(), 'dsh-workspace');
 const id = 'operator-chosen-session';
@@ -129,12 +151,16 @@ test('prompt routes only this session’s text, declines permission, and reports
   await assert.rejects(session.prompt([{ type: 'image' }]), /non-empty text/);
 
   const observed = [];
-  const prompt = session.prompt('fixture input', { onText: (text) => observed.push(text) });
+  const tools = [];
+  const prompt = session.prompt('fixture input', { onText: (text) => observed.push(text), onTool: (tool) => tools.push(tool) });
   await assert.rejects(session.prompt('second prompt'), /already processing/);
   const request = fake.calls.at(-1);
   assert.deepEqual(request.params, { sessionId: id, prompt: [{ type: 'text', text: 'fixture input' }] });
   const chunk = (text) => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
   fake.event('different-session', chunk('unrelated'));
+  fake.event('different-session', { sessionUpdate: 'tool_call', toolCallId: 'unrelated' });
+  fake.event(id, { sessionUpdate: 'tool_call', toolCallId: 'tool-1', title: 'Read file', status: 'pending' });
+  fake.event(id, { sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', status: 'completed' });
   fake.event(id, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'reasoning' } });
   fake.event(id, { sessionUpdate: 'agent_message_chunk', content: { type: 'image' } });
   fake.event(id, chunk('你好'), '好');
@@ -147,6 +173,8 @@ test('prompt routes only this session’s text, declines permission, and reports
 
   assert.deepEqual(await prompt, { text: '你好 Workbench', stopReason: 'end_turn' });
   assert.deepEqual(observed, ['你好', ' Workbench']);
+  assert.deepEqual(tools.map(({ sessionUpdate, toolCallId }) => [sessionUpdate, toolCallId]),
+    [['tool_call', 'tool-1'], ['tool_call_update', 'tool-1']]);
   assert.equal(session.settings().model.current, 'pro');
   assert.deepEqual(fake.responses.get('approval').result, { outcome: { outcome: 'cancelled' } });
   assert.equal(fake.responses.get('other').error.code, -32601);
@@ -248,24 +276,41 @@ const write = (frame) => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }
 const reply = (id, result) => write({ id, result });
 const chunk = (text) => write({ method: 'session/update', params: { sessionId: 'native',
   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+const tool = (update) => write({ method: 'session/update', params: { sessionId: 'native', update } });
 let turn;
 let input;
+let permissionMode = 'default';
+const options = () => [{ id: 'model', type: 'select', currentValue: 'gemini',
+  options: [{ value: 'gemini', name: 'Gemini' }] }, { id: 'mode', type: 'select', currentValue: permissionMode,
+  options: [{ value: 'default', name: 'Default' }, { value: 'auto', name: 'Auto' }] }];
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
   appendFileSync(${JSON.stringify(audit)}, JSON.stringify(message) + '\\n');
   const { id, method, params, result } = message;
   if (method === 'initialize') {
-    reply(id, { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
+    reply(id, { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
       agentCapabilities: { sessionCapabilities: { close: {} } } });
   } else if (method === 'session/new') {
-    reply(id, { sessionId: 'native', configOptions: [{ id: 'model', type: 'select', currentValue: 'gemini',
-      options: [{ value: 'gemini', name: 'Gemini' }] }] });
+    reply(id, { sessionId: 'native', configOptions: options() });
+  } else if (method === 'session/set_config_option') {
+    permissionMode = params.value;
+    reply(id, { configOptions: options() });
   } else if (method === 'session/prompt') {
+    if (params.prompt[0].text === 'healthy steer') reply(turn, { stopReason: 'end_turn' });
     turn = id;
     input = params.prompt[0].text;
-    if (input.startsWith('approval')) write({ id: 'approval-' + turn, method: 'session/request_permission',
+    if (input === 'form') write({ id: 'form', method: 'elicitation/create', params: { mode: 'form',
+      message: 'Choose files', requestedSchema: { required: ['names'], properties: {
+        names: { type: 'array', items: { enum: ['a', 'b'] } }, note: { type: 'string' }, include: { type: 'boolean' },
+      } } } });
+    else if (input.startsWith('approval')) write({ id: 'approval-' + turn, method: 'session/request_permission',
       params: { sessionId: 'native', toolCall: { title: input }, options: [{ optionId: 'allow', name: 'Allow' }] } });
-    else if (input.startsWith('healthy')) { chunk('Reply to ' + input); reply(turn, { stopReason: 'end_turn' }); }
+    else if (input.startsWith('healthy')) { chunk('Reply to ' + input);
+      tool({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Read fixture', status: 'in_progress', rawInput: { path: 'fixture' } });
+      tool({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed', content: [{ type: 'text', text: 'done' }] });
+      reply(turn, { stopReason: 'end_turn' }); }
+  } else if (result?.action === 'accept') {
+    reply(turn, { stopReason: 'end_turn' });
   } else if (result?.outcome?.outcome === 'selected') {
     chunk('Approved');
     reply(turn, { stopReason: 'end_turn' });
@@ -304,6 +349,19 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const marker = await waitFor(() => readFile(markerPath, 'utf8').then(JSON.parse, () => null));
     assert.equal(marker.features.interruptRequiresTurn, true);
     const source = { ...marker, socket: join(profile, processUnderTest.pid + '.sock') };
+    assert.ok(marker.features.interactions && marker.features.steering);
+    const node = new LocalNode({});
+    t.after(() => node.close());
+    const target = { agent: 'fixture', thread: marker.id, pane: '1.2.3.4' };
+    const entry = { id: target.agent, thread: marker.id, pane: { key: target.pane }, kind: 'antigravity', state: 'working' };
+    node.agentHistories.set(entry, source);
+    node.agentProcesses.set(entry, { pid: processUnderTest.pid });
+    node.agentScreen = async () => null;
+    node.chatAgent = async () => entry;
+    node.verify = async () => entry.pane;
+    let receipt;
+    node.journal = { available: () => true, replay: () => receipt,
+      begin: () => ({ finish: (value) => { receipt = value; } }) };
     const control = (method, args) => sessionControl(source, method, args);
     const send = (text) => control('send', { text });
     const ready = () => control('status').then(({ inputReady }) => inputReady);
@@ -314,6 +372,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     await assert.rejects(control('interrupt'), /active turn changed/);
     await send('healthy first');
     await waitFor(async () => await ready() && output.includes('Reply to healthy first'));
+    const recorded = parseAcpHistory(await readFile(marker.filename, 'utf8'));
+    assert.equal(recorded.at(-1).text, 'Reply to healthy first');
+    assert.equal(recorded.at(-1).tools[0].name, 'Read fixture');
+    assert.equal(recorded.at(-1).tools[0].state, 'finished');
+    assert.match(recorded.at(-1).tools[0].output, /done/);
 
     await send('approval allowed');
     await waitFor(() => output.includes('Permission > '));
@@ -323,6 +386,37 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     processUnderTest.stdin.write('1\n');
     await waitFor(async () => await ready() && output.includes('Approved'));
 
+    await send('approval web');
+    const decision = await waitFor(async () => (await control('status')).decision);
+    assert.equal(decision.kind, 'permission');
+    const answer = { key: decision.key, turn: decision.turn, action: 'answer', index: 0 };
+    await assert.rejects(control('decide', { ...answer, key: 'stale' }));
+    await assert.rejects(control('steer', { turnId: decision.turn, text: 'blocked', deliveryId: marker.id }));
+    assert.equal((await node.settings(target)).decision.key, decision.key);
+    await assert.rejects(node.decideAcp({ ...target, ...answer, key: marker.id }), { code: 'picker_changed' });
+    assert.deepEqual(await node.decideAcp({ ...target, ...answer }), { answered: true });
+    await assert.rejects(control('decide', answer));
+    await waitFor(ready);
+    await send('form');
+    const form = await waitFor(async () => (await control('status')).decision);
+    const payload = { key: form.key, turn: form.turn, action: 'answer' };
+    await assert.rejects(control('decide', { ...payload, answers: [[], 'hi', 0] }));
+    await assert.rejects(control('decide', { ...payload, answers: [[3], 'hi', 0] }));
+    await control('decide', { ...payload, answers: [[0, 1], 'hi', 1] });
+    await waitFor(ready);
+    assert.deepEqual((await requests()).find((entry) => entry.id === 'form').result,
+      { action: 'accept', content: { names: ['a', 'b'], note: 'hi', include: false } });
+    await send('running');
+    const turn = await waitFor(async () => (await control('status')).steerTurnId);
+    await assert.rejects(control('steer', { turnId: 'wrong', text: 'stale', deliveryId: marker.id }));
+    const steer = { turnId: turn, text: 'healthy steer', deliveryId: marker.id };
+    assert.equal((await node.settings(target)).steerTurnId, turn);
+    const request = { ...target, requestId: marker.id, turnId: turn, text: steer.text };
+    const result = await node.steerPrompt(request);
+    assert.ok(result.steered && result.localAdmission && result.turnId === turn);
+    assert.deepEqual(await node.steerPrompt(request), result);
+    await assert.rejects(control('steer', steer));
+    await waitFor(ready);
     const beforeCancel = output.length;
     await send('approval cancelled');
     await waitFor(() => output.slice(beforeCancel).includes('Permission > '));
@@ -355,16 +449,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 
     const frames = await requests();
     assert.deepEqual(frames.filter(({ method }) => method === 'session/prompt').map(({ params }) => params.prompt[0].text),
-      ['healthy first', 'approval allowed', 'approval cancelled', 'late', 'healthy after timeout', 'stuck']);
+      ['healthy first', 'approval allowed', 'approval web', 'form', 'running', 'healthy steer', 'approval cancelled', 'late', 'healthy after timeout', 'stuck']);
     assert.equal(frames.filter(({ method }) => method === 'session/cancel').length, 3);
     assert.deepEqual(frames.filter(({ result }) => result?.outcome).map(({ result }) => result.outcome),
-      [{ outcome: 'selected', optionId: 'allow' }, { outcome: 'cancelled' }]);
+      [{ outcome: 'selected', optionId: 'allow' }, { outcome: 'selected', optionId: 'allow' }, { outcome: 'cancelled' }]);
     assert.doesNotMatch(output, /discard late chunk/);
     const approvalCancel = frames.findIndex(({ method }) => method === 'session/cancel');
     assert.deepEqual(frames[approvalCancel].params, { sessionId: 'native' });
     assert.equal(frames[approvalCancel + 1].result?.outcome?.outcome, 'cancelled');
-    const history = (await readFile(marker.filename, 'utf8')).trim().split('\n').map(JSON.parse);
-    assert.equal(history.filter(({ role }) => role === 'user').length, 6);
+    const history = parseAcpHistory(await readFile(marker.filename, 'utf8'));
+    assert.equal(history.filter(({ role }) => role === 'user').length, 10);
     assert.equal(history.filter(({ text }) => text.includes('timed out')).length, 2);
     assert.match(history.at(-1).text, /session is read-only/);
     processUnderTest.stdin.write('/exit\n');
@@ -469,4 +563,28 @@ test('published DSH 0.2.2-rc.5 runs the connector against a loopback model and r
     });
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('session/update events renew the ACP idle prompt timeout', async (t) => {
+  const fake = mocked(t, (request, { reply, event }) => {
+    if (request.method === 'session/new') reply(request, { sessionId: id });
+    if (request.method === 'session/prompt') {
+      const text = request.params.prompt[0].text;
+      if (text === 'streaming') {
+        for (let step = 1; step <= 4; step += 1) {
+          setTimeout(() => event(id, {
+            sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: String(step) },
+          }), step * 25);
+        }
+        setTimeout(() => reply(request, { stopReason: 'end_turn' }), 125);
+      } else {
+        setTimeout(() => reply(request, { stopReason: 'end_turn' }), 80);
+      }
+    }
+  }, { ...initialize, agentInfo: { name: 'Antigravity ACP Server' } });
+  const session = await connectAgentAcp({ provider: 'antigravity', input: fake.input, output: fake.output, cwd,
+    session: 'new', promptTimeoutMs: 60, cancelTimeoutMs: 30 });
+  const reply = await session.prompt('streaming');
+  assert.equal(reply.text, '1234');
+  assert.equal(reply.stopReason, 'end_turn');
 });

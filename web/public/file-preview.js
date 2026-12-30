@@ -1,3 +1,4 @@
+import { addCodeToolbars } from './code-block.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { bindMarkdownImage, embeddedImageURL, prepareEmbeddedImage } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
@@ -287,6 +288,7 @@ export function renderWorkspaceFile(file, source, options) {
       link.rel = 'noopener noreferrer';
     }
     renderMarkdownDiagrams(template.content, t);
+    addCodeToolbars(template.content, t);
     article.append(template.content);
     article.addEventListener('click', (event) => {
       const link = event.target.closest('a[href]');

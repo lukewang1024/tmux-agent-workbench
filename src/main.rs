@@ -86,11 +86,33 @@ enum RulesPeerCommand {
 
 #[derive(Debug, Subcommand)]
 enum DirectionCommand {
+    MoveToFolder {
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        folder: String,
+    },
     Create {
         #[arg(long)]
         name: String,
+        /// Read the new Agent's initial goal from stdin.
+        #[arg(long)]
+        goal_stdin: bool,
+        #[arg(long, requires = "goal_stdin")]
+        folder: Option<String>,
+        /// Choose the Owner CLI for this launch.
+        #[arg(long, value_enum, conflicts_with = "profile")]
+        cli: Option<tmux_agent_workbench::status_menu::Tool>,
         #[arg(long, hide = true)]
         profile: Option<String>,
+        #[arg(long, hide = true, conflicts_with_all = ["cli", "profile"])]
+        owner_defaults_revision: Option<u32>,
     },
     Ensure {
         #[arg(long)]
@@ -101,6 +123,11 @@ enum DirectionCommand {
         session: Option<String>,
     },
     Identity,
+    /// Resolve your verified identity and access to a formal task for an agent-team member.
+    TaskContext {
+        #[arg(long)]
+        task: u64,
+    },
     /// Recommend an Executor tier for a task description.
     Recommend {
         #[arg(long)]
@@ -252,6 +279,10 @@ enum DirectionCommand {
     },
     Report {
         #[arg(long)]
+        task: Option<u64>,
+        #[arg(long)]
+        to: Option<uuid::Uuid>,
+        #[arg(long)]
         message: String,
     },
     /// Request a human decision or record an answer from the user.
@@ -300,7 +331,7 @@ enum WebConfirmationCommand {
     Counts,
     List {
         #[arg(long)]
-        thread: uuid::Uuid,
+        thread: Option<uuid::Uuid>,
         #[arg(long)]
         resolved: bool,
         #[arg(long)]
@@ -451,6 +482,11 @@ enum Command {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+    #[command(hide = true)]
+    ResurrectSession {
+        tool: String,
+        identity: String,
+    },
     Snapshot {
         #[arg(long)]
         json: bool,
@@ -484,6 +520,22 @@ enum Command {
     },
     #[command(hide = true)]
     WebLaunchProfiles,
+    /// Read or update the default permission for new Agents on this machine.
+    AgentPermission {
+        #[arg(long, value_enum, requires = "revision")]
+        mode: Option<tmux_agent_workbench::direction::cli_defaults::LaunchMode>,
+        #[arg(long, requires = "mode")]
+        revision: Option<u32>,
+        #[arg(long, conflicts_with = "mode")]
+        plain: bool,
+    },
+    /// Manage the default CLI for new Agents on this machine.
+    DirectionCliDefaults {
+        #[arg(value_enum)]
+        role: tmux_agent_workbench::direction::cli_defaults::Role,
+        #[command(subcommand)]
+        command: tmux_agent_workbench::direction::cli_defaults::Command,
+    },
     #[command(hide = true)]
     WebTraeProfiles,
     #[command(hide = true)]
@@ -528,12 +580,16 @@ enum Command {
     WebExecutorCloseCandidates {
         #[arg(long)]
         since: u64,
+        #[arg(long)]
+        force_thread: Option<uuid::Uuid>,
     },
     #[command(hide = true)]
     WebExecutorAutoClose {
         #[arg(long)]
         recover: bool,
     },
+    #[command(hide = true)]
+    WebSwitchAgent,
     #[command(hide = true)]
     WebRenameAgent,
     #[command(hide = true)]
@@ -2516,6 +2572,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ManifestSet::load(&paths.manifests_dir())?;
             println!("configuration valid: {}", paths.config_file().display());
         }
+        Command::ResurrectSession { tool, identity } => {
+            use std::os::unix::process::CommandExt;
+            let argv = tmux_agent_workbench::status_menu::LaunchSettings::resurrect_session(
+                &paths, &tool, &identity,
+            )?;
+            return Err(std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .exec()
+                .into());
+        }
         Command::Snapshot {
             json,
             observe,
@@ -2549,6 +2615,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
             }
             if json {
+                tmux_agent_workbench::direction::annotate_agent_threads(&paths, &mut value);
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 let snapshot: tmux_agent_workbench::model::Snapshot =
@@ -2605,7 +2672,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             println!(
                 "{}",
-                tmux_agent_workbench::kanban::read_operator(&paths, id, state, before, node)?
+                tmux_agent_workbench::kanban::read_operator_compatible(
+                    &paths,
+                    id,
+                    state,
+                    before,
+                    node,
+                    std::env::var("TMUX_AGENT_WORKBENCH_KANBAN_SCHEMA").as_deref() == Ok("2")
+                )?
             );
         }
         Command::WebKanbanBridgeInfo => {
@@ -2630,7 +2704,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::WebTasks => {
-            let (sort, tasks) = tmux_agent_workbench::kanban::task_summaries(&paths)?;
+            let (sort, tasks) = tmux_agent_workbench::kanban::task_summaries_compatible(
+                &paths,
+                std::env::var("TMUX_AGENT_WORKBENCH_KANBAN_SCHEMA").as_deref() == Ok("2"),
+            )?;
             println!("{}", serde_json::json!({ "tasks": tasks, "sort": sort }));
         }
         Command::WebTaskCreate {
@@ -2702,13 +2779,57 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     scene.as_deref(),
                     &serde_json::from_str(&defaults)?,
                 )?,
-                DirectionCommand::Create { name, profile } => {
-                    let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
-                    let pane = direction::create(&paths, &server, &name, profile.as_ref())?;
-                    if let Some(profile) = profile {
+                DirectionCommand::MoveToFolder {
+                    pane,
+                    key,
+                    agent,
+                    source,
+                    folder,
+                } => {
+                    let destination = direction::move_to_folder(
+                        &paths, &server, &pane, &key, &agent, &source, &folder,
+                    )?;
+                    serde_json::json!({"pane":pane,"session":destination})
+                }
+                DirectionCommand::Create {
+                    name,
+                    folder,
+                    goal_stdin,
+                    cli,
+                    profile,
+                    owner_defaults_revision,
+                } => {
+                    let saved_profile = profile.as_deref().map(serde_json::from_str).transpose()?;
+                    let explicit_cli = cli
+                        .map(tmux_agent_workbench::status_menu::LaunchSettings::new_direction_cli);
+                    let goal = if goal_stdin {
+                        use std::io::Read;
+                        let mut text = String::new();
+                        std::io::stdin().take(65537).read_to_string(&mut text)?;
+                        let text = text.trim();
+                        if text.is_empty()
+                            || text.encode_utf16().count() > 16384
+                            || text.contains('\0')
+                        {
+                            return Err("invalid Agent goal".into());
+                        }
+                        Some(text.to_owned())
+                    } else {
+                        None
+                    };
+                    let created = direction::create(
+                        &paths,
+                        &server,
+                        &name,
+                        saved_profile.as_ref().or(explicit_cli.as_ref()),
+                        owner_defaults_revision,
+                        goal.as_deref(),
+                        folder.as_deref(),
+                    )?;
+                    if let Some(profile) = saved_profile {
                         profile.remember_direction_launch(&paths, false);
                     }
-                    serde_json::json!({ "pane": pane })
+                    serde_json::to_value(created)?
                 }
                 DirectionCommand::Ensure { session } => {
                     serde_json::json!({ "pane": direction::ensure(&paths, &server, &resolve(session)?)? })
@@ -2720,6 +2841,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 DirectionCommand::Identity => {
                     serde_json::to_value(direction::identity(&paths, &server)?)?
+                }
+                DirectionCommand::TaskContext { task } => {
+                    direction::task_context(&paths, &server, task)?
                 }
                 DirectionCommand::Recommend { title, message } => {
                     direction::recommend_executor(&paths, title.as_deref(), &message)?
@@ -2864,8 +2988,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     result
                 }
-                DirectionCommand::Report { message } => {
-                    direction::stage_report(&paths, &server, &message)?;
+                DirectionCommand::Report { message, task, to } => {
+                    direction::stage_report(&paths, &server, &message, task, to)?;
                     serde_json::json!({ "staged": true, "delivery": "after-turn" })
                 }
                 DirectionCommand::Confirmations { command } => {
@@ -2883,14 +3007,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         ConfirmationCommand::List { resolved, before } => {
                             serde_json::to_value(board.list(&actor()?, resolved, before)?)?
                         }
-                        ConfirmationCommand::Resolve { id, message } => {
-                            serde_json::to_value(board.resolve(&actor()?, id, &message, true)?)?
+                        ConfirmationCommand::Resolve { .. } | ConfirmationCommand::Skip { .. } => {
+                            return Err(
+                                "Only the user can resolve or skip a confirmation in Workbench Web"
+                                    .into(),
+                            );
                         }
                         ConfirmationCommand::Retry { id } => {
                             serde_json::to_value(board.retry(&actor()?, id)?)?
-                        }
-                        ConfirmationCommand::Skip { id } => {
-                            serde_json::to_value(board.skip(&actor()?, id)?)?
                         }
                     }
                 }
@@ -2902,6 +3026,34 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "{}",
                 tmux_agent_workbench::status_menu::web_launch_options_catalog(&paths)
             );
+        }
+        Command::AgentPermission {
+            mode,
+            revision,
+            plain,
+        } => {
+            let value = tmux_agent_workbench::direction::cli_defaults::agent_permission(
+                &paths,
+                mode.zip(revision),
+            )?;
+            if plain {
+                println!(
+                    "{}",
+                    value["mode"].as_str().ok_or("Missing Agent permission")?
+                );
+            } else {
+                println!("{value}");
+            }
+        }
+        Command::DirectionCliDefaults { role, command } => {
+            let server = ServerIdentity::discover().ok();
+            let settings = tmux_agent_workbench::direction::cli_defaults::run(
+                &paths,
+                server.as_ref(),
+                role,
+                command,
+            )?;
+            println!("{}", serde_json::to_string(&settings)?);
         }
         Command::WebLaunchAgent {
             pane,
@@ -2955,7 +3107,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     thread,
                     resolved,
                     before,
-                } => serde_json::to_value(board.list(&thread.to_string(), resolved, before)?)?,
+                } => serde_json::to_value(board.user_list(thread, resolved, before)?)?,
                 WebConfirmationCommand::Resolve {
                     thread,
                     id,
@@ -2984,8 +3136,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             println!("{value}");
         }
-        Command::WebExecutorCloseCandidates { since } => {
-            let candidates = tmux_agent_workbench::kanban::auto_close::candidates(&paths, since)?;
+        Command::WebExecutorCloseCandidates {
+            since,
+            force_thread,
+        } => {
+            let candidates =
+                tmux_agent_workbench::kanban::auto_close::candidates(&paths, since, force_thread)?;
             println!("{}", serde_json::to_string(&candidates)?);
         }
         Command::WebExecutorAutoClose { recover } => {
@@ -2999,6 +3155,23 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     tmux_agent_workbench::direction::auto_close::run(&paths, &server, input)?;
                 println!("{result}");
             }
+        }
+        Command::WebSwitchAgent => {
+            use std::io::Read;
+            let mut input = Vec::new();
+            std::io::stdin().take(4097).read_to_end(&mut input)?;
+            if input.len() > 4096 {
+                return Err("Invalid Agent switch request.".into());
+            }
+            let server = ServerIdentity::discover()?;
+            println!(
+                "{}",
+                tmux_agent_workbench::direction::agent_switch::run(
+                    &paths,
+                    &server,
+                    serde_json::from_slice(&input)?
+                )?
+            );
         }
         Command::WebRenameAgent => {
             use std::io::Read;
@@ -3156,8 +3329,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             action,
             page,
             quick_agent,
-            options,
+            mut options,
         } => {
+            options.apply_launch_default();
             if quick_agent {
                 tmux_agent_workbench::status_menu::quick_agent_or_create(&pane, &client, &options)?;
             } else {
@@ -3743,6 +3917,7 @@ fn parse_display_state(value: &str) -> Result<DisplayState, String> {
         "working" => Ok(DisplayState::Working),
         "blocked" => Ok(DisplayState::Blocked),
         "done" => Ok(DisplayState::Done),
+        "background" => Ok(DisplayState::Background),
         "idle" => Ok(DisplayState::Idle),
         "unknown" | "checking" => Ok(DisplayState::Unknown),
         _ => Err(format!("unknown conversation state: {value}")),

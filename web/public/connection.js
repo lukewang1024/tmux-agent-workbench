@@ -3,7 +3,7 @@ const failuresBeforeDisconnect = 3;
 const minimumFailureSpacing = 2500;
 
 function probe(path, timeout) {
-  return fetch(path, { cache: 'no-store', signal: AbortSignal.timeout(timeout) }).catch(() => null);
+  return fetch(path, { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(timeout) }).catch(() => null);
 }
 
 export function monitorGateway(report, authGeneration, checkWhenHidden) {

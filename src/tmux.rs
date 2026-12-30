@@ -72,6 +72,11 @@ pub(crate) struct PaneProbe {
     pub surface: Option<SurfaceInventory>,
 }
 
+pub(crate) struct PaneCapture {
+    pub bottom: String,
+    pub visible: String,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SurfaceInventory {
     pub rows: String,
@@ -130,7 +135,7 @@ impl Tmux {
         self.sampling_interruptible = enabled;
     }
 
-    fn interactive_waiting(&self) -> bool {
+    pub(crate) fn interactive_waiting(&self) -> bool {
         self.sampling_interruptible
             && self
                 .interactive_waiters
@@ -278,7 +283,8 @@ impl Tmux {
             let mut bytes = Vec::new();
             stderr.read_to_end(&mut bytes).map(|_| bytes)
         });
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let deadline = started + timeout;
         loop {
             if let Some(status) = child.try_wait()? {
                 let stdout = stdout_reader.join().expect("stdout reader")?;
@@ -290,7 +296,12 @@ impl Tmux {
                 }
                 return Ok(String::from_utf8_lossy(&stdout).into_owned());
             }
-            let interrupted = self.interactive_waiting();
+            // A new writer can arrive on every 50 ms accept cycle. Cancelling
+            // an already running query at the first such arrival can starve
+            // every shared inventory. Allow a short command to finish, still
+            // preempting stalled commands well inside the hook IPC budget.
+            let interrupted =
+                self.interactive_waiting() && started.elapsed() >= Duration::from_millis(120);
             if interrupted || Instant::now() >= deadline {
                 // The child owns a process group so wrappers cannot leave a
                 // descendant holding the output pipes open after cancellation.
@@ -690,24 +701,95 @@ impl ClientPanes {
 }
 
 impl Tmux {
+    /// Read just the due panes. Repeating the full inventory here would make
+    /// every capture batch walk all the windows and clients on the server.
+    pub(crate) fn capture_batch(
+        &self,
+        panes: &[&str],
+        lines: usize,
+        bytes: usize,
+    ) -> Result<Vec<PaneCapture>, TmuxError> {
+        let lines = lines.clamp(1, 200);
+        let start = format!("-{lines}");
+        let marker = format!("__workbench_capture_{}__", uuid::Uuid::new_v4().simple());
+        let header = format!("{marker}#{{pane_id}}:#{{pane_height}}");
+        let mut args = Vec::new();
+        for &pane in panes {
+            if !valid_pane_id(pane) {
+                return Err(TmuxError::InvalidRow(pane.to_owned()));
+            }
+            if !args.is_empty() {
+                args.push(";");
+            }
+            args.extend([
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                &header,
+                ";",
+                "capture-pane",
+                "-p",
+                "-t",
+                pane,
+                "-S",
+                &start,
+            ]);
+        }
+        if args.is_empty() {
+            return Ok(Vec::new());
+        }
+        let output = self.output_with_timeout(&args, self.capture_timeout())?;
+        // Validate every association before applying any part of the batch.
+        // A pane can vanish while the command queue is running.
+        let invalid = || TmuxError::InvalidRow("incomplete capture batch".into());
+        let mut rows = output
+            .strip_prefix(&marker)
+            .ok_or_else(invalid)?
+            .split(&marker);
+        let mut result = Vec::with_capacity(panes.len());
+        for &expected in panes {
+            let row = rows.next().ok_or_else(invalid)?;
+            let (header, content) = row.split_once('\n').ok_or_else(invalid)?;
+            let (pane, height) = header.split_once(':').ok_or_else(invalid)?;
+            let height = height.parse::<usize>().map_err(|_| invalid())?;
+            if pane != expected || height == 0 {
+                return Err(invalid());
+            }
+            // -S includes the entire visible viewport. Keep it separate from
+            // the bounded bottom sample for tall-pane picker detection.
+            result.push(PaneCapture {
+                bottom: tail_utf8(tail_lines(content, lines), bytes.min(65_536)),
+                visible: tail_utf8(tail_lines(content, height).trim_end(), 16_384),
+            });
+        }
+        if rows.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(result)
+    }
+
     pub(crate) fn capture_visible(&self, pane_id: &str, bytes: usize) -> Result<String, TmuxError> {
         let output = self.capture(pane_id, &[])?;
         Ok(tail_utf8(output.trim_end(), bytes.min(65_536)))
+    }
+
+    fn capture_timeout(&self) -> Duration {
+        // Background samples remain interruptible by foreground requests.
+        if self.sampling_interruptible {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(250)
+        }
     }
 
     fn capture(&self, pane_id: &str, range: &[&str]) -> Result<String, TmuxError> {
         if !valid_pane_id(pane_id) {
             return Err(TmuxError::InvalidRow(pane_id.to_owned()));
         }
-        // Background samples remain interruptible by foreground requests.
-        let timeout = if self.sampling_interruptible {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(250)
-        };
         let mut args = vec!["capture-pane", "-p", "-t", pane_id];
         args.extend_from_slice(range);
-        self.output_with_timeout(&args, timeout)
+        self.output_with_timeout(&args, self.capture_timeout())
     }
 }
 
@@ -1082,6 +1164,34 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+
+        // The active scanner must preserve bounds, per-pane identity, and
+        // the viewport used by overlay detection, including in tall panes.
+        for (lines, bytes) in [(40, 4096), (3, 7)] {
+            let panes = [second.as_str(), first.as_str()];
+            let batch = tmux.capture_batch(&panes, lines, bytes).unwrap();
+            assert_eq!(batch.len(), panes.len());
+            for (pane, sample) in panes.into_iter().zip(batch) {
+                assert_eq!(
+                    sample.bottom,
+                    tmux.capture_bottom(pane, lines, bytes).unwrap()
+                );
+                assert_eq!(sample.visible, tmux.capture_visible(pane, 16_384).unwrap());
+            }
+        }
+        assert!(matches!(
+            tmux.capture_batch(&[&first, "%1;kill-server"], 40, 4096),
+            Err(TmuxError::InvalidRow(_))
+        ));
+        assert!(
+            tmux.capture_batch(&[&first, "%999999", &second], 40, 4096)
+                .is_err()
+        );
+        assert!(
+            tmux.capture_bottom(&second, 40, 4096)
+                .unwrap()
+                .contains("workbench-second")
+        );
 
         // Only the actual previous non-sidebar pane is a selection target.
         // The active pane must not become an implicit fallback when the last

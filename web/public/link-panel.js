@@ -187,7 +187,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   }
 
   function linkKey(target, path, entry, line) {
-    return JSON.stringify([target.node, target.pane, target.thread, path, entry, line]);
+    return JSON.stringify([target.node, target.pane, target.thread, path.startsWith('/') ? null : target.message, path, entry, line]);
   }
 
   function openLink(link, target) {

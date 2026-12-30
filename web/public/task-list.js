@@ -16,6 +16,8 @@ export function mountTaskList(root, {
   t, read, writePin, movePin, openPinMenu, openTask, mountMenu, dismissMenu, focusFallback, onTasks, onError, onFilterChange, onSortChange,
   includesTask, selectedStates,
 }) {
+  const pinnedList = root.querySelector('.pinned-list');
+  const regularList = root.querySelector('.list-rows');
   const pending = new Set();
   let rows;
   let sort = defaultSort;
@@ -114,29 +116,31 @@ export function mountTaskList(root, {
     onFilterChange();
     if (!rows || pinOrder.active) return;
     pinOrder.cancel();
-    const pinnedScroll = root.querySelector('.task-pinned')?.scrollTop || 0;
+    const pinnedScroll = pinnedList.scrollTop;
     const restoreFocus = preserveRecordListFocus(root, dismissMenu, focusFallback);
     const visible = rows.filter((task) => includesTask(task) && matchesSelection(selectedStates, task.state));
     const pins = visible.filter((task) => task.pinned);
     const pinned = pendingOrder ? placePin(pins, pendingOrder, (task) => String(task.id)) : pins;
     const regular = visible.filter((task) => !task.pinned);
-    const content = [];
+    pinnedList.hidden = !pinned.length;
     if (pinned.length) {
       const group = make('section', 'pinned-records task-pinned');
       group.append(make('h2', 'subheading', t('pinned')),
         ...pinned.map((task) => taskRow(task, editable && pinned.length > 1)));
-      content.push(group);
+      pinnedList.replaceChildren(group);
+    } else pinnedList.replaceChildren();
+    const content = regular.map((task) => taskRow(task));
+    if (!pinned.length && !content.length) {
+      content.push(make('p', 'empty', t(rows.length || selectedStates.size ? 'taskFilteredEmpty' : 'kanbanEmpty')));
     }
-    content.push(...regular.map((task) => taskRow(task)));
-    if (!content.length) content.push(make('p', 'empty', t(rows.length || selectedStates.size ? 'taskFilteredEmpty' : 'kanbanEmpty')));
-    root.replaceChildren(...content);
-    if (pinnedScroll && pinned.length) content[0].scrollTop = pinnedScroll;
+    regularList.replaceChildren(...content);
+    pinnedList.scrollTop = pinnedScroll;
     restoreFocus();
   }
 
   function refresh(force = false, { renderRows = true } = {}) {
     if (request && !force) return;
-    if (!rows && !request) root.replaceChildren(make('p', 'empty', t('kanbanLoading')));
+    if (!rows && !request) regularList.replaceChildren(make('p', 'empty', t('kanbanLoading')));
     const operation = read();
     request = operation;
     return operation.then(({ tasks, sort: savedSort }) => {
@@ -153,7 +157,7 @@ export function mountTaskList(root, {
       onTasks?.(tasks);
     }).catch(() => {
       if (request === operation && !rows) {
-        root.replaceChildren(make('p', 'empty', t('tasksError')), button(t('refresh'), 'secondary task-retry', () => refresh(true)));
+        regularList.replaceChildren(make('p', 'empty', t('tasksError')), button(t('refresh'), 'secondary task-retry', () => refresh(true)));
       }
     }).finally(() => { if (request === operation) request = null; });
   }
@@ -179,7 +183,9 @@ export function mountTaskList(root, {
       sort = defaultSort;
       pendingOrder = null;
       pending.clear();
-      root.replaceChildren();
+      pinnedList.hidden = true;
+      pinnedList.replaceChildren();
+      regularList.replaceChildren();
     },
   };
 }

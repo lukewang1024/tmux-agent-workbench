@@ -286,15 +286,15 @@ test('gateway and connector bind paired identity, discover targets and deliver o
     const own = { command: 'create', title: 'Direct intake', description: 'Verify the direction', node: 'local' };
     assert.deepEqual(await run(connectorPath, own, { owner: { direction: 'fake', name: 'fake' } }),
       { result: { accepted: true } });
-    assert.deepEqual(calls.at(-1).owner, { direction: 'remote-id', name: 'Peer', node: 'other' });
+    assert.equal(calls.at(-1).owner, undefined);
     assert.equal(calls.at(-1).executor, undefined);
     assert.deepEqual(await run(connectorPath, { ...own, executor: '%3' }), { result: { accepted: true } });
-    assert.deepEqual(remoteCalls.findLast(({ mode }) => mode === 'executor'), { mode: 'executor', pane: '%3', direction: 'remote-id' });
+    assert.deepEqual(remoteCalls.findLast(({ mode }) => mode === 'executor'), { mode: 'executor', pane: '%3' });
     assert.deepEqual(calls.at(-1).executor, { direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', node: 'other' });
 
     const sameNode = await run(connectorPath, { command: 'delegate', pane: '%3', direction: 'ignored' });
     assert.deepEqual(sameNode, { result: { accepted: true } });
-    assert.deepEqual(remoteCalls.find(({ mode }) => mode === 'executor'), { mode: 'executor', pane: '%3', direction: 'remote-id' });
+    assert.deepEqual(remoteCalls.find(({ mode }) => mode === 'executor'), { mode: 'executor', pane: '%3' });
     assert.deepEqual(calls.at(-1).executor,
       { direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', node: 'other' });
     await run(connectorPath, { command: 'delegate', pane: '%4', node: 'local' });
@@ -450,14 +450,23 @@ test('protected close requires acceptance, preserves browser input, and retains 
   const store = new Store(join(path, 'web'));
   const since = Date.now() - 120_000;
   await writeFile(join(store.directory, 'executor-auto-close.json'),
-    JSON.stringify({ version: 1, since, legacy: {}, views: {}, cases: {} }), { mode: 0o600 });
+    JSON.stringify({ version: 1, since, legacy: { '1.2.5.4': true }, views: {}, cases: {} }), { mode: 0o600 });
   const webOrigin = 'https://workbench.example';
-  store.writeKeys([{ id: 'owner' }]);
-  const cookie = new Auth(store, new URL(webOrigin)).issueSession('owner').split(';')[0];
+  const ownerKey = { id: 'owner' };
+  const operatorGrant = { role: 'operator', nodes: ['local'] };
+  const keys = [ownerKey, { id: 'second-owner' }, { id: 'operator', grant: operatorGrant },
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['local'] } }];
+  store.writeKeys(keys);
+  const auth = new Auth(store, new URL(webOrigin));
+  const session = (credential) => auth.issueSession(credential).split(';')[0];
+  const cookie = session('owner');
+  const secondDevice = session('second-owner');
+  const operator = session('operator');
+  const viewer = session('viewer');
   const direction = randomUUID();
   const member = (index, title, options = {}) => ({
     id: 'agent-' + String(index).padStart(24, '0'), thread: randomUUID(), title, kind: 'codex',
-    direction, state: 'done', canClose: true, instanceStartedAt: since + 1000,
+    direction, state: 'done', canClose: true, instanceStartedAt: since + 1000, chat: true, structured: true,
     pane: { key: '1.2.' + index + '.4', pane: '%' + index }, ...options,
   });
   const owner = member(1, 'Owner', { expert: true });
@@ -470,9 +479,13 @@ test('protected close requires acceptance, preserves browser input, and retains 
     task, revision: 3, acceptedAt: Date.now(), owner: { direction }, executor: { thread: agent.thread, direction },
   });
   const candidates = [accept(legacy, 2), accept(otherCli, 3), accept(legacyBrowser, 4)];
+  const companion = { pid: 14, startTicks: 55, kind: 'botmux-mcp' };
+  const childJob = { pid: 15, startTicks: 56, kind: 'work', name: 'test-worker' };
   const stopped = [];
   let active = false;
   let paused;
+  let nativePause;
+  let deliveryPause;
   const local = {
     cleanup() {}, close() {}, recoverExecutorClose() {},
     executorCloseCandidates: async () => candidates,
@@ -481,23 +494,45 @@ test('protected close requires acceptance, preserves browser input, and retains 
     })),
     kanbanBridgeInfo: () => ({ socket: join(path, 'gateway.sock'), marker: join(path, 'gateway.json') }),
     kanbanCall: () => ({ deliveries: [] }),
-    async autoCloseExecutor({ agent, key, task, thread }) {
-      assert.equal(agent, executor.id);
-      assert.equal(key, executor.pane.key);
-      assert.equal(task, 1);
-      assert.equal(thread, executor.thread);
+    async reviewExecutorForce({ agent }) {
+      assert.ok([executor.id, legacy.id].includes(agent));
+      return { force: { children: [companion, childJob], otherPanes: ['%9'],
+        interruptedTasks: active ? [{ task: 1, revision: 3, state: 'in-progress', title: 'Current task' }] : [],
+        provider: { thread: active ? 'active' : 'idle', goalPending: active, terminal: 'empty' } } };
+    },
+    async autoCloseExecutor({ agent, key, task, thread, manual, force }) {
+      const closing = force ? legacy : executor;
+      assert.equal(agent, closing.id);
+      assert.equal(key, closing.pane.key);
+      assert.equal(task, force ? 2 : 1);
+      assert.equal(thread, closing.thread);
+      assert.equal(manual, true);
       const records = readJson(join(store.directory, 'direction-roster.json'), []);
-      assert.ok(records.find(({ id }) => id === agent && thread === executor.thread));
+      assert.ok(records.find(({ id }) => id === agent && thread === closing.thread));
       stopped.push(agent);
+      if (nativePause) {
+        agents.set(agent, { ...closing, exited: true, terminatedAt: Date.now() });
+        nativePause.started.resolve();
+        await nativePause.reply.promise;
+      }
       agents.delete(agent);
       return { exited: true };
     },
     async request(method, args = {}) {
       switch (method) {
         case 'catalog': return { snapshotAvailable: true, agents: [...agents.values()] };
+        case 'kanban':
+          assert.equal(args.id, '2');
+          return { id: 2, state: 'done', assignee: { thread: legacy.thread, direction } };
+        case 'prompt':
+          assert.equal(args.pane, executor.pane.key);
+          assert.ok(deliveryPause);
+          deliveryPause.started.resolve();
+          await deliveryPause.reply.promise;
+          return {};
         case 'history':
           assert.equal(args.archivedKind, 'codex');
-          assert.equal(args.thread, executor.thread);
+          assert.ok([executor.thread, legacy.thread].includes(args.thread));
           if (paused) {
             paused.started.resolve();
             await paused.reply.promise;
@@ -514,13 +549,13 @@ test('protected close requires acceptance, preserves browser input, and retains 
     listen: '127.0.0.1:0', origin: webOrigin });
   t.after(() => server.close());
   const origin = 'http://127.0.0.1:' + server.address.port;
-  const get = (route, guarded = true) => fetch(origin + route, { headers: { cookie,
-    ...(guarded && { 'x-workbench-executor-views': '1' }) } });
-  const post = (route, body) => fetch(origin + route, {
-    method: 'POST', headers: { origin: webOrigin, cookie, 'content-type': 'application/json' },
+  const get = (route, protocol = '2') => fetch(origin + route, { headers: { cookie,
+    ...(protocol && { 'x-workbench-executor-views': protocol }) } });
+  const post = (route, body, grant = cookie) => fetch(origin + route, {
+    method: 'POST', headers: { origin: webOrigin, cookie: grant, 'content-type': 'application/json' },
     body: JSON.stringify({ node: 'local', ...body }),
   });
-  const close = ({ id: agent, pane }) => post('/api/close', { scope: 'agent', agent, pane: pane.key, inactiveOnly: true });
+  const close = ({ id: agent, pane }, grant) => post('/api/close', { scope: 'agent', agent, pane: pane.key, inactiveOnly: true }, grant);
   const reason = async (agent, pattern) => {
     const reply = await close(agent);
     assert.equal(reply.status, 409, agent.title);
@@ -528,19 +563,79 @@ test('protected close requires acceptance, preserves browser input, and retains 
   };
   await reason(owner, /acceptance/);
   await reason(executor, /acceptance/);
-  await reason(legacy, /predates/);
   await reason(otherCli, /live queue and input draft/);
-  agents.delete(executor.id);
-  await get('/api/workspace', false);
-  agents.set(executor.id, executor);
-  await reason(legacyBrowser, /browser that cannot verify/);
+  const workspace = async (protocol) => (await (await get('/api/workspace', protocol)).json()).nodes
+    .find(({ id }) => id === 'local').agents.find(({ id }) => id === executor.id);
+  const unsupported = await workspace(null);
+  assert.equal(unsupported.chat, false);
+  assert.equal(unsupported.structured, false);
+  assert.equal(unsupported.executorViewGuard, undefined);
+  const oldClient = await workspace('1');
+  assert.equal(oldClient.chat, true);
+  assert.equal(oldClient.executorViewGuard, true);
+  assert.equal(oldClient.executorDraftReview, undefined);
+  assert.equal((await workspace('2')).executorDraftReview, true);
+  assert.deepEqual(readJson(join(store.directory, 'executor-auto-close.json')).legacy, { '1.2.5.4': true });
+  for (const member of [legacy, legacyBrowser]) {
+    const preview = await post('/api/executor-close-review', { scope: 'agent', agent: member.id, pane: member.pane.key });
+    assert.equal(preview.status, 200);
+    assert.deepEqual(await preview.json(), { blockers: [], historical: [], review: true });
+  }
   candidates.push(accept(executor, 1));
+  const protectedTarget = { scope: 'agent', agent: executor.id, pane: executor.pane.key };
+  const forceReview = (grant, input = {}) => post('/api/executor-close-review', { ...protectedTarget, forceReview: true, ...input }, grant);
+  const forceQuit = (forceConfirmation, grant) => post('/api/close', { ...protectedTarget, inactiveOnly: true, forceConfirmation }, grant);
+  for (const unauthorized of [viewer, operator]) {
+    assert.equal((await forceReview(unauthorized)).status, 403);
+    assert.equal((await close(executor, unauthorized)).status, 403);
+    assert.equal((await forceQuit(randomUUID(), unauthorized)).status, 403);
+  }
+  assert.equal((await forceReview(cookie, { node: 'peer' })).status, 400);
+  assert.equal((await post('/api/close', { ...protectedTarget, forceConfirmation: randomUUID() })).status, 400);
+  assert.equal((await forceQuit(randomUUID())).status, 409);
+  const firstForce = (await (await forceReview(cookie)).json()).force;
+  assert.deepEqual({ ...firstForce, confirmation: undefined }, { confirmation: undefined,
+    processes: [{ kind: 'botmux-mcp' }, { kind: 'work', name: 'test-worker' }], otherPaneCount: 1,
+    browserDrafts: 0, tasks: [], thread: 'idle', goalPending: false, terminal: 'empty' });
+  assert.equal(JSON.stringify(firstForce).includes('startTicks'), false);
+  assert.equal((await post('/api/close', { ...protectedTarget, node: 'peer', inactiveOnly: true,
+    forceConfirmation: firstForce.confirmation })).status, 400);
+  executor.instanceStartedAt += 100;
+  assert.equal((await forceQuit(firstForce.confirmation)).status, 409);
+  executor.instanceStartedAt -= 100;
+  const beforeDraft = (await (await forceReview(cookie)).json()).force;
+  const draft = { ...protectedTarget, view: randomUUID(), protocol: 2, evidence: 'draft', hold: true };
+  assert.equal((await post('/api/executor-view', draft)).status, 200);
+  const blockedForce = await (await forceReview(cookie)).json();
+  assert.deepEqual(blockedForce.blockers, ['draft']);
+  assert.equal(blockedForce.force.browserDrafts, 1);
+  assert.equal((await forceQuit(beforeDraft.confirmation)).status, 409);
+  await reason(executor, /unsent draft/);
+  const saved = (await (await forceReview(cookie, { view: draft.view })).json()).force;
+  assert.equal(saved.browserDrafts, 1);
+  assert.equal((await post('/api/executor-view', { ...draft, evidence: 'unsaved', report: true })).status, 200);
+  const unsafe = await (await forceReview(cookie, { view: draft.view })).json();
+  assert.deepEqual(unsafe.blockers, ['unsaved']);
+  assert.equal(unsafe.force, undefined);
+  assert.equal((await forceQuit(saved.confirmation)).status, 409);
+  assert.equal((await post('/api/executor-view', { ...draft, hold: false, evidence: 'clear' })).status, 200);
   active = true;
   await reason(executor, /unfinished work/);
+  const working = (await (await forceReview(cookie)).json()).force;
+  assert.equal(working.thread, 'active');
+  assert.deepEqual(working.tasks, [{ task: 1, revision: 3, state: 'in-progress', title: 'Current task' }]);
   active = false;
   const view = { agent: executor.id, pane: executor.pane.key, view: randomUUID() };
   assert.equal((await post('/api/executor-view', { ...view, hold: true })).status, 200);
-  await reason(executor, /browser is viewing.*draft/);
+  const passive = await post('/api/executor-close-review', protectedTarget, secondDevice);
+  assert.deepEqual((await passive.json()).blockers, []);
+  deliveryPause = { started: Promise.withResolvers(), reply: Promise.withResolvers() };
+  const sending = post('/api/prompt', { ...protectedTarget, thread: executor.thread, text: 'Send race' });
+  await deliveryPause.started.promise;
+  try {
+    await reason(executor, /preparing or sending input/);
+  } finally { deliveryPause.reply.resolve(); }
+  assert.equal((await sending).status, 200);
   assert.deepEqual(stopped, []);
   assert.equal((await post('/api/executor-view', { ...view, hold: false })).status, 200);
 
@@ -559,15 +654,28 @@ test('protected close requires acceptance, preserves browser input, and retains 
     const { nodes } = await reply.json();
     return nodes[0]?.agents.some(({ id, executorViewGuard }) => id === executor.id && executorViewGuard);
   });
+  const reviewedForce = (await (await forceReview(cookie)).json()).force;
   paused = { started: Promise.withResolvers(), reply: Promise.withResolvers() };
-  const automatic = close(executor);
+  const revoked = forceQuit(reviewedForce.confirmation);
+  try {
+    await paused.started.promise;
+    store.writeKeys([{ ...ownerKey, grant: operatorGrant }, ...keys.slice(1)]);
+  } finally { paused.reply.resolve(); }
+  assert.equal((await revoked).status, 403);
+  assert.deepEqual(stopped, []);
+  store.writeKeys(keys);
+  assert.equal((await forceQuit(reviewedForce.confirmation)).status, 409);
+  paused = { started: Promise.withResolvers(), reply: Promise.withResolvers() };
+  const manual = close(executor);
   try {
     await paused.started.promise;
     const late = await post('/api/executor-view', { ...view, hold: true });
     assert.equal(late.status, 409);
+    const lastSend = await post('/api/prompt', { ...protectedTarget, thread: executor.thread, text: 'Close won' });
+    assert.equal(lastSend.status, 409);
     assert.deepEqual(stopped, []);
   } finally { paused.reply.resolve(); }
-  const result = await automatic;
+  const result = await manual;
   assert.equal(result.status, 200, JSON.stringify(await result.json()));
   assert.deepEqual(stopped, [executor.id]);
   assert.equal((await close(executor)).status, 409);
@@ -581,6 +689,31 @@ test('protected close requires acceptance, preserves browser input, and retains 
   }))).json();
   assert.equal(archive.messages[0].text, 'Recorded result');
   assert.equal((await post('/api/direction-roster/dismiss', { agent: archived.thread, terminatedAt: archived.terminatedAt })).status, 200);
+
+  const legacyTarget = { scope: 'agent', agent: legacy.id, pane: legacy.pane.key };
+  const force = (await (await post('/api/executor-close-review', { ...legacyTarget, forceReview: true })).json()).force;
+  const submitForce = () => post('/api/close', { ...legacyTarget, inactiveOnly: true, forceConfirmation: force.confirmation });
+  nativePause = { started: Promise.withResolvers(), reply: Promise.withResolvers() };
+  const forcing = submitForce();
+  await nativePause.started.promise;
+  const noEndedEntry = async () => {
+    for (const credential of [cookie, secondDevice]) {
+      const res = await fetch(origin + '/api/workspace', { headers: { cookie: credential, 'x-workbench-executor-views': '2' } });
+      const { nodes } = await res.json();
+      assert.ok(nodes.find(({ id }) => id === 'local'));
+      assert.ok(!directionForest(nodes, [], () => false).some(({ children }) =>
+        children.some(({ agent }) => agent.id === legacy.id && agent.terminatedAt)));
+    }
+  };
+  try {
+    await noEndedEntry();
+    assert.equal((await submitForce()).status, 409);
+  } finally { nativePause.reply.resolve(); }
+  assert.equal((await forcing).status, 200);
+  await noEndedEntry();
+  const taskArchive = await get('/api/history?' + new URLSearchParams({ task: '2', agent: legacy.thread, thread: legacy.thread }));
+  assert.equal(taskArchive.status, 200);
+  assert.equal((await taskArchive.json()).messages[0].text, 'Recorded result');
   assert.equal((await get('/healthz')).status, 200);
 });
 
@@ -699,6 +832,16 @@ test('bulk dismissal rechecks Owner scope and exits without modifying tasks or r
   assert.deepEqual(nodes.find(({ id }) => id === 'local').endedDirectionCounts, { [other.id]: 1 });
   const dismissals = JSON.parse(await readFile(dismissalPath, 'utf8'));
   assert.deepEqual(dismissals.map(({ id }) => id).sort(), [ended.thread, 'offline-ended', 'peer-ended'].sort());
+  const batch = (records, user = 'user') => fetch(origin + '/api/direction-roster/dismiss-ended', {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: webOrigin, cookie: cookies.get(user) },
+    body: JSON.stringify({ node: 'local', records }),
+  });
+  const target = { id: unrelated.thread, at: 2000 };
+  assert.equal((await batch([target], 'viewer')).status, 403);
+  assert.equal((await batch([target, target])).status, 400);
+  assert.deepEqual(await (await batch([{ ...target, at: 1999 }])).json(), { dismissed: 0, skipped: 1 });
+  assert.deepEqual(await (await batch([target, { id: resumed.thread, at: 2000 }])).json(), { dismissed: 1, skipped: 1 });
+  assert.deepEqual(await (await batch([target])).json(), { dismissed: 0, skipped: 0 });
   assert.deepEqual(await get('/api/kanban/144'), task);
 });
 
@@ -720,9 +863,8 @@ test('Web task APIs scope queues by node and route linked confirmations to their
   const localItem = { id: '01944000-1111-7777-aaaa-555555555555', taskId: 10, title: 'Local confirmation' };
   const remoteItem = { id: '01944000-1111-7777-aaaa-444444444444', taskId: 10, title: 'Peer confirmation' };
   const unrelated = { id: '01944000-1111-7777-aaaa-333333333333', taskId: 11, title: 'Unrelated confirmation' };
-  const task = { id: 10, title: 'Mixed task', state: 'blocked', owner: { direction: 'first' },
-    executor: { node: 'peer', thread: 'executor' }, confirmations: [localItem] };
-  const remoteTask = { id: 9, title: 'Peer task', state: 'todo', owner: { node: 'peer', direction: 'second' } };
+  const task = { id: 10, title: 'Mixed task', state: 'blocked', assignee: { node: 'peer', thread: 'executor' }, confirmations: [localItem] };
+  const remoteTask = { id: 9, title: 'Peer task', state: 'todo', assignee: { node: 'peer', thread: 'second' } };
   const local = new LocalNode({ socket: '/fixture/tmux.sock' });
   const localArgs = [];
   local.coreCommand = async (args) => {
@@ -795,12 +937,12 @@ test('Web task APIs scope queues by node and route linked confirmations to their
     ]);
     const tagged = { ...remoteItem, node: 'peer' };
     assert.deepEqual((await (await get('/10')).json()).confirmations, [localItem, tagged]);
-    assert.deepEqual((await (await get('/10', 'local')).json()).confirmations, [localItem]);
+    assert.equal((await get('/10', 'local')).status, 403);
     assert.deepEqual((await (await get('/10', 'peer')).json()).confirmations, [tagged]);
     assert.equal((await get('/10', 'unassigned')).status, 403);
     assert.equal((await get('/9', 'local')).status, 403);
     assert.equal((await post(10, { id: remoteItem.id, skip: true }, 'viewer')).status, 403);
-    assert.equal((await post(10, { id: remoteItem.id, skip: true }, 'local')).status, 404);
+    assert.equal((await post(10, { id: remoteItem.id, skip: true }, 'local')).status, 403);
     assert.equal((await post(10, { id: unrelated.id, skip: true }, 'peer')).status, 404);
     assert.equal((await post(10, { id: remoteItem.id, node: 'peer', skip: true })).status, 400);
     assert.deepEqual(peerArgs, []);
@@ -833,7 +975,7 @@ test('cross-node continuation checks the old node and resolves only the selected
   const nextDirection = randomUUID();
   const actor = { role: 'owner', direction, thread: randomUUID(), title: 'Owner' };
   const card = { id: 159, revision: 5, state: 'blocked',
-    owner: { direction }, executor: { thread: oldThread, node: 'old-node' } };
+    assignee: { thread: oldThread, node: 'old-node' } };
   const command = { command: 'reassign', id: card.id, revision: card.revision,
     pane: '%17', node: 'next-node', note: 'Use the new model for the remaining work' };
   const localCalls = [];
@@ -845,7 +987,7 @@ test('cross-node continuation checks the old node and resolves only the selected
       localCalls.push(input);
       if (input.command?.command === 'show') return card;
       if (input.mode === 'pending') return { deliveries: [] };
-      return { ...card, executor: input.executor };
+      return { ...card, assignee: input.executor };
     },
   }, (node) => ({
     async request(method, input) {
@@ -860,18 +1002,23 @@ test('cross-node continuation checks the old node and resolves only the selected
   }), () => ['old-node', 'next-node'], directory);
   t.after(() => shared.stop());
   const input = { mode: 'run', actor, command };
-  await assert.rejects(shared.run({ ...input, actor: { ...actor, role: 'worker' } }), /current Owner/);
+  await assert.rejects(shared.run({ ...input, actor: { ...actor, role: 'worker' } }), /pending confirmations/);
   await assert.rejects(shared.run(input), /pending confirmations/);
-  assert.deepEqual(peerCalls, [{ node: 'old-node', mode: 'confirmations', task: card.id }]);
+  assert.deepEqual(peerCalls.slice(1), [{ node: 'old-node', mode: 'confirmations', task: card.id }]);
   assert.ok(!localCalls.some((call) => call.command?.command === 'reassign'));
 
+  const close = { ...input, command: { command: 'update', id: card.id, revision: card.revision,
+    state: 'done', verification: 'E2E passed' } };
+  await assert.rejects(shared.run(close), /pending confirmations/);
   oldOnline = false;
+  await assert.rejects(shared.run(close), /previous Executor node is offline/);
+  assert.ok(!localCalls.some((call) => call.command?.state === 'done'));
   await assert.rejects(shared.run(input), /previous Executor node is offline/);
   oldOnline = true;
   oldConfirmation = { ...oldConfirmation, resolution: { message: 'Approved', awaitingDelivery: [] } };
   const result = await shared.run(input);
   assert.equal(result.state, 'blocked');
-  assert.deepEqual(result.executor, {
+  assert.deepEqual(result.assignee, {
     thread: nextThread, direction: nextDirection, title: 'Neon Executor', node: 'next-node',
   });
   assert.deepEqual(peerCalls.at(-1), { node: 'next-node', mode: 'executor', pane: '%17' });
@@ -1138,7 +1285,7 @@ test('paired follow-ups retain their pane fence across connector upgrades', { ti
   assert.deepEqual(acknowledged, [{ mode: 'ack', task: notice.task, key: notice.key }]);
 });
 
-test('the default intake forwards the verified paired Owner when a new card may be opened', async (t) => {
+test('paired Agent intake works without a session owner', async (t) => {
   const directory = await scratch(t);
   const direction = randomUUID();
   const actor = { role: 'owner', title: 'Owner', direction, thread: randomUUID() };
@@ -1164,8 +1311,156 @@ test('the default intake forwards the verified paired Owner when a new card may 
   assert.equal(calls.at(-1).actor.node, 'owner-node');
   assert.equal(calls.at(-1).owner, undefined);
   await shared.run({ mode: 'run', actor, command: { ...command, preview: false } }, 'owner-node');
-  assert.deepEqual(peer, [{ node: 'owner-node', method: 'kanban-call', input: { mode: 'owner', direction } }]);
-  assert.deepEqual(calls.at(-1).owner, { direction, name: 'Verified Owner', node: 'owner-node' });
+  assert.deepEqual(peer, []);
+  assert.equal(calls.at(-1).owner, undefined);
+});
+
+test('a paired Agent submits a review and only Web admins can accept or return it', {
+  skip: !process.env.WORKBENCH_TEST_CORE, timeout: 30_000,
+}, async (t) => {
+  const path = await scratch(t);
+  const local = new LocalNode({ core: process.env.WORKBENCH_TEST_CORE, socket: join(path, 'gateway.tmux.sock') });
+  local.env.XDG_STATE_HOME = join(path, 'gateway', 'state');
+  local.env.XDG_RUNTIME_DIR = join(path, 'gateway', 'runtime');
+  local.env.XDG_CONFIG_HOME = join(path, 'gateway', 'config');
+  await mkdir(local.env.XDG_RUNTIME_DIR, { recursive: true, mode: 0o700 });
+  const owner = { node: 'owner-host', direction: randomUUID(), name: 'Task Owner' };
+  const executor = { node: 'executor-host', direction: randomUUID(), thread: randomUUID(), title: 'Assigned Executor' };
+  const card = { id: 1, revision: 1, state: 'in-progress', title: 'Verify paired review', description: 'Check the review path',
+    source: null, history: [], delivery: null, routing: owner, assignee: executor };
+  const board = join(local.env.XDG_STATE_HOME, 'tmux-agent-workbench', 'kanban');
+  local.taskBoardDirectory = board;
+  await mkdir(board, { recursive: true, mode: 0o700 });
+  await writeFile(join(board, 'tasks.json'), JSON.stringify({ schema: 'peer-v2', tasks: { 1: card }, reviews: [] }));
+
+  const origin = 'https://workbench.example';
+  const store = new Store(join(path, 'web'));
+  store.writeKeys([{ id: 'admin' }, { id: 'operator', grant: { role: 'operator', nodes: [owner.node, executor.node] } },
+    { id: 'viewer', grant: { role: 'viewer', nodes: [owner.node, executor.node] } }]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = Object.fromEntries(store.keys().map(({ id }) => [id, auth.issueSession(id).split(';')[0]]));
+  const server = await startServer({ local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin });
+  const gateway = 'http://127.0.0.1:' + server.address.port;
+  const controller = new AbortController();
+  const deliveries = [];
+  const previousConnector = process.env.WORKBENCH_TEST_LEGACY_WEB
+    ? (await import(pathToFileURL(process.env.WORKBENCH_TEST_LEGACY_WEB))).runConnector
+    : runConnector;
+  const connect = (node, run = runConnector) => {
+    const config = store.enroll(store.issue('node', node));
+    config.gateway = gateway;
+    const socket = join(path, node, 'bridge.sock');
+    const connection = run(config, {
+      cleanup() {}, close() {},
+      kanbanBridgeInfo: async () => ({ socket, marker: join(path, node, 'bridge.json') }),
+      async kanbanCall({ mode, notice }) {
+        assert.equal(mode, 'queue');
+        deliveries.push({ node, notice });
+        return { queued: true };
+      },
+    }, controller.signal, { sharedTasks: true });
+    return { socket, connection };
+  };
+  const ownerPeer = connect(owner.node);
+  const executorPeer = connect(executor.node, previousConnector);
+  const endpoint = gateway + '/api/kanban/1';
+  const setStatus = (principal, revision, state) => fetch(endpoint + '/status', {
+    method: 'POST', headers: { Origin: origin, Cookie: cookies[principal], 'Content-Type': 'application/json' },
+    body: JSON.stringify({ revision, state, note: 'Human task decision' }),
+  });
+  const readCard = () => local.kanban({ id: 1 });
+  const update = (socket, revision, state = 'review', note) => socketRequest(socket, JSON.stringify({
+    mode: 'run', actor: { ...executor, role: 'worker' }, command: { command: 'update', id: 1, revision, state, note },
+  }) + '\n');
+  try {
+    await eventually(() => Promise.all([ownerPeer, executorPeer].map(({ socket }) => stat(socket))).catch(() => null));
+    assert.match((await update(ownerPeer.socket, 0)).error, /current revision/);
+    assert.equal((await readCard()).revision, 1);
+    const concurrent = await Promise.all([update(executorPeer.socket, 1), update(executorPeer.socket, 1)]);
+    assert.equal(concurrent.filter(({ result }) => result?.state === 'review' && result.revision === 2).length, 1,
+      JSON.stringify(concurrent));
+    assert.equal(concurrent.filter(({ error }) => /current revision/.test(error)).length, 1);
+    await eventually(async () => (await readCard()).delivery?.queuedAt);
+    assert.equal(deliveries.length, 1);
+    const [{ node, notice }] = deliveries;
+    assert.equal(node, owner.node);
+    assert.equal(notice.direction, owner.direction);
+    assert.equal(notice.envelope.sender.thread, executor.thread);
+    assert.equal(notice.envelope.sender.node, executor.node);
+    assert.equal(notice.envelope.task.id, 1);
+    assert.equal(notice.envelope.task.revision, 2);
+    assert.match(notice.envelope.body, /Status: .* → (In review|待验收)\.$/);
+    assert.equal((await readCard()).history.at(-1).note, null);
+    assert.equal((await update(executorPeer.socket, 2)).result.revision, 2);
+    assert.match((await update(executorPeer.socket, 2, 'done')).error, /verification/);
+    assert.equal(deliveries.length, 1);
+
+    const viewed = await fetch(endpoint, { headers: { Cookie: cookies.viewer } });
+    assert.equal(viewed.status, 200);
+    assert.equal((await viewed.json()).state, 'review');
+    assert.equal((await setStatus('operator', 2, 'done')).status, 403);
+    assert.equal((await setStatus('viewer', 2, 'in-progress')).status, 403);
+    assert.equal((await setStatus('admin', 1, 'in-progress')).status, 409);
+    const returned = await setStatus('admin', 2, 'in-progress');
+    assert.equal(returned.status, 200);
+    assert.deepEqual(await returned.json(), { revision: 3, state: 'in-progress' });
+    assert.equal((await update(executorPeer.socket, 3, 'review', 'Revised result')).result.state, 'review');
+    const accepted = await setStatus('admin', 4, 'done');
+    assert.equal(accepted.status, 200);
+    assert.deepEqual(await accepted.json(), { revision: 5, state: 'done' });
+    await eventually(async () => (await readCard()).delivery?.queuedAt);
+    assert.equal(deliveries.length, 2);
+    assert.equal(deliveries[1].node, owner.node);
+    assert.match(deliveries[1].notice.envelope.body, /Revised result/);
+    assert.match((await update(executorPeer.socket, 5)).error, /open task/);
+
+    assert.equal((await setStatus('viewer', 5, 'cancelled')).status, 403);
+    assert.equal((await setStatus('operator', 5, 'cancelled')).status, 403);
+    const requests = await Promise.all([setStatus('admin', 5, 'cancelled'), setStatus('admin', 5, 'cancelled')]);
+    assert.deepEqual(requests.map(({ status }) => status).sort(), [200, 409]);
+    const cancelled = await readCard();
+    assert.equal(cancelled.state, 'cancelled');
+    assert.equal(cancelled.revision, 6);
+    assert.equal('routing' in cancelled, false);
+    assert.equal(cancelled.assignee.thread, executor.thread);
+    assert.equal(cancelled.history.filter(({ state }) => state === 'cancelled').length, 1);
+    const duplicate = await setStatus('admin', 6, 'cancelled');
+    assert.deepEqual(await duplicate.json(), { revision: 6, state: 'cancelled' });
+
+    await eventually(() => deliveries.length >= 4);
+    const cancellationNotices = deliveries.slice(2);
+    assert.deepEqual(cancellationNotices.map(({ node }) => node).sort(), [executor.node, owner.node]);
+    for (const { notice: cancellation } of cancellationNotices) {
+      assert.equal(cancellation.envelope.task.revision, 6);
+      assert.match(cancellation.envelope.body, /Status: .* → (Cancelled|已取消)\./);
+      assert.match(cancellation.envelope.body, /Human task decision/);
+    }
+    assert.match((await update(executorPeer.socket, 6, 'in-progress')).error, /reopen/);
+    const legacyRead = await fetch(endpoint, { headers: { Cookie: cookies.admin } });
+    assert.equal(legacyRead.status, 409);
+    assert.equal((await legacyRead.json()).code, 'kanban_cancelled_client');
+    const currentRead = await fetch(endpoint, { headers: { Cookie: cookies.viewer, 'X-Workbench-Task-States': '2' } });
+    assert.equal(currentRead.status, 200);
+    assert.equal((await currentRead.json()).state, 'cancelled');
+    assert.deepEqual((await local.kanban({ state: 'cancelled' })).tasks.map(({ id }) => id), [1]);
+    assert.deepEqual((await local.kanban({ state: 'done' })).tasks, []);
+    assert.equal((await local.directionAssignments())[0].active, false);
+    const peerRead = await socketRequest(executorPeer.socket, JSON.stringify({
+      mode: 'run', actor: { ...executor, role: 'worker' }, command: { command: 'show', id: 1 },
+    }) + '\n');
+    assert.equal(peerRead.result.state, 'cancelled');
+    assert.equal((await setStatus('admin', 6, 'done')).status, 400);
+    const reopened = await setStatus('admin', 6, 'todo');
+    assert.deepEqual(await reopened.json(), { revision: 7, state: 'todo' });
+    const restored = await readCard();
+    assert.equal(restored.history.at(-2).state, 'cancelled');
+    assert.equal(restored.assignee.thread, executor.thread);
+    assert.equal((await local.directionAssignments())[0].active, true);
+  } finally {
+    controller.abort();
+    try { await Promise.all([ownerPeer.connection, executorPeer.connection]); }
+    finally { await server.close(); }
+  }
 });
 
 test('relations remain on the authoritative board across real connector versions', {
@@ -1269,7 +1564,8 @@ test('relations remain on the authoritative board across real connector versions
     await eventually(() => stat(socket).catch(() => null));
     const run = (command) => socketRequest(socket, JSON.stringify({ mode: 'run', actor, command }) + '\n');
     assert.deepEqual((await run({ command: 'relate', id: 3, target: 2 })).result, { changed: false });
-    assert.match((await run({ command: 'relate', id: 3, target: 1 })).error, /related task not found/);
+    assert.equal((await run({ command: 'relate', id: 3, target: 1 })).result.changed, true);
+    assert.equal((await run({ command: 'relate', id: 3, target: 1, remove: true })).result.changed, true);
     assert.deepEqual((await run({ command: 'relate', id: 3, target: 2, remove: true })).result, { changed: true });
     assert.deepEqual(await related(2, 'viewer'), []);
 

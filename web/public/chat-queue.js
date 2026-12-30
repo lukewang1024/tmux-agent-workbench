@@ -1,25 +1,34 @@
+import { ViewCache, deadline } from './refresh.js?v=WORKBENCH_CACHE_VERSION';
 import { activityStatus, button, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function mountChatQueue({ t, read, changed, renderItem }) {
   const panel = make('div', 'chat-queue-panel');
-  const cache = new Map();
+  const unsent = make('div', 'chat-unsent-panel');
+  const isFailure = (item) => ['terminal_process', 'input_unverified'].includes(item.agyQueue);
+  function list(items) {
+    const rows = make('ol', 'chat-queue-items');
+    rows.append(...items.map((item, index) => {
+      const row = make('li');
+      row.append(renderItem(item, index));
+      return row;
+    }));
+    return rows;
+  }
+  const cache = new ViewCache();
   let key = '';
   let state;
 
   function paint() {
+    const failed = state?.saved?.items.filter(isFailure) || [];
+    unsent.replaceChildren(...(failed.length ? [list(failed)] : []));
     if (!state) {
       panel.replaceChildren();
       return;
     }
-    const total = state.saved?.items.length;
+    const items = state.saved?.items.filter((item) => !isFailure(item));
+    const total = items?.length;
     if (total) {
-      const list = make('ol', 'chat-queue-items');
-      list.append(...state.saved.items.map((item) => {
-        const row = make('li');
-        row.append(renderItem(item));
-        return row;
-      }));
-      panel.replaceChildren(list);
+      panel.replaceChildren(list(items));
     } else {
       const note = total === 0 ? 'chatQueueEmpty' : state.error ? 'chatQueueUnavailable' : 'chatQueueLoading';
       panel.replaceChildren(activityStatus(t(note), {
@@ -33,7 +42,7 @@ export function mountChatQueue({ t, read, changed, renderItem }) {
     if (!state || document.hidden || state.request || (!force && Date.now() < state.next)) return;
     const current = state;
     const request = current.request = new AbortController();
-    current.next = Date.now() + 2500;
+    current.next = deadline('queue');
     if (force && current.error) {
       current.error = false;
       paint();
@@ -84,7 +93,9 @@ export function mountChatQueue({ t, read, changed, renderItem }) {
 
   return {
     panel,
-    get count() { return state?.saved?.items.length; },
+    unsent,
+    get unsentCount() { return state?.saved?.items.filter(isFailure).length || 0; },
+    get count() { return state?.saved?.items.filter((item) => !isFailure(item)).length; },
     paint,
     setTarget,
     pause,

@@ -7,6 +7,12 @@ export function make(tag, className, text) {
   return element;
 }
 
+// Animate only the changed control, including when a render replaces its DOM node.
+export function animateChange(element, { opacity = 1, transform = 'none' }) {
+  if (document.hidden || document.documentElement.dataset.motion !== 'full') return;
+  element.animate([{ opacity, transform }, {}], { duration: 140, easing: 'ease-out' });
+}
+
 export function button(text, className, action) {
   const element = make('button', className, text);
   element.type = 'button';
@@ -87,4 +93,13 @@ export function bindTextareaEnter(input, submit) {
     submit();
   });
   return () => nativeLineBreak;
+}
+
+// Decorative shell only. Keep each surface's semantic element, accessible
+// name, focus order and action handlers, including reusable notification hosts.
+export function systemMessageCard(element, variant) {
+  element.classList.toggle('system-message-card', Boolean(variant));
+  if (variant) element.dataset.cardVariant = variant;
+  else delete element.dataset.cardVariant;
+  return element;
 }

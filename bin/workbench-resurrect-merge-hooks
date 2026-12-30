@@ -66,6 +66,12 @@ if ! printf '%s\n' "$snapshot" | jq -ce '
 	exit 1
 fi
 
+if printf '%s\n' "$snapshot" | jq -e 'any(.agents[]?; .kind == "antigravity" or .kind == "dsh" or .kind == "pi" or (.kind == "codex" and (.hook_session_id // "") == "" and ((.thread_name // "") | test("^[a-fA-F0-9-]{36}$"))))' >/dev/null; then
+	node "$script_dir/../web/resurrect-sessions.mjs" "$overlay" <<EOF
+$snapshot
+EOF
+fi
+
 overlay_count=$(jq 'length' "$overlay")
 [ "$overlay_count" -gt 0 ] || exit 0
 
@@ -80,10 +86,11 @@ if jq --slurpfile workbench "$overlay" '
 		.sessions = ((.sessions // [])
 			| reduce ($workbench[0] | group_by([.pane, .tool])[]) as $group (. ;
 				$group[0] as $new |
-				[ to_entries[] | select(.value.pane == $new.pane and .value.tool == $new.tool) | .key ] as $matches
+				[ to_entries[] | select(.value.pane == $new.pane and (.value.tool == $new.tool or ($new.tool == "pi-live" and .value.tool == "pi"))) | .key ] as $matches
 				| if ($group | length) > 1 then
 				    if ($matches | length) >= 2 then . else . + $group end
 				  elif ($matches | length) == 0 then . + [$new]
+				  elif ($matches | length) == 1 and $new.tool == "pi-live" then .[$matches[0]] = $new
 				  elif ($matches | length) == 1 then .[$matches[0]].session_id = $new.session_id
 				  else . end))
 	end

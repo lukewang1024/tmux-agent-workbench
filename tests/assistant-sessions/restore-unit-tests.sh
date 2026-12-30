@@ -246,7 +246,7 @@ assert_contains "option-shaped session id is rejected" "$restore_log" "invalid o
 assert_contains "stale cwd is rejected" "$restore_log" "no longer exists"
 assert_not_contains "stale cwd pane is not cleared" "$(cat "$TMUX_LOG")" "send-keys|%3|clear"
 assert_contains "later valid entry is still replayed" "$(cat "$TMUX_LOG")" "send-keys|%4|command claude --resume 'sid-good'"
-assert_contains "only the valid entry is counted" "$restore_log" "restored 1 of 5"
+assert_contains "only the valid entry is counted" "$restore_log" "dispatched 1 of 5"
 
 export MOCK_PANES='%6|0|0|broader-id'
 jq -n '{sessions:[{
@@ -269,7 +269,7 @@ restore_log=$(cat "$RESURRECT_DIR/assistant-restore.log")
 assert_eq "tmux race is handled without aborting restore" "0" "$RESTORE_STATUS"
 assert_contains "failed pane is reported" "$restore_log" "disappeared while clearing"
 assert_contains "later pane is replayed" "$(cat "$TMUX_LOG")" "send-keys|%2|command claude --resume 'sid-survives'"
-assert_contains "summary excludes the failed pane" "$restore_log" "restored 1 of 2"
+assert_contains "summary excludes the failed pane" "$restore_log" "dispatched 1 of 2"
 export MOCK_FAIL_CLEAR_PANE=''
 
 echo "== duplicate panes and log integrity =="
@@ -283,7 +283,7 @@ restore_log=$(cat "$RESURRECT_DIR/assistant-restore.log")
 replay_count=$(grep -c '^send-keys|%5|command claude' "$TMUX_LOG" || true)
 assert_eq "a pane receives at most one replay command" "1" "$replay_count"
 assert_contains "duplicate pane is reported" "$restore_log" "duplicate sidecar entry"
-assert_contains "duplicate pane is excluded from summary" "$restore_log" "restored 1 of 2"
+assert_contains "duplicate pane is excluded from summary" "$restore_log" "dispatched 1 of 2"
 
 evil_tool=$(printf 'claude\nFORGED-LOG-LINE')
 jq -n --arg tool "$evil_tool" '{sessions:[
@@ -475,6 +475,24 @@ assert_not_contains "legacy sidecar secret is not logged" "$legacy_restore_log" 
 assert_not_contains "legacy sidecar secret is not sent to the pane" "$legacy_tmux_log" "sk-LEGACYSECRET"
 assert_contains "legacy sidecar strip is reported" "$legacy_restore_log" "stripped credential flag(s) from saved pi cli_args: --api-key"
 assert_contains "surrounding args from the legacy sidecar survive" "$legacy_tmux_log" "'--model' 'gpt-4'"
+
+export MOCK_CAPTURE_ENV=CODEX_HOME
+mkdir -p "$SANDBOX/default/.codex"
+ln -s "$SANDBOX/default/.codex" "$SANDBOX/alias"
+for profile in alias independent; do
+	jq -n --arg home "$SANDBOX/$profile" '{sessions:[{
+	  pane:"legacy-sidecar:0.0", session_name:"legacy-sidecar", window_index:"0", pane_index:"0",
+	  tool:"codex", session_id:"codex-thread", env:{CODEX_HOME:$home}
+	}]}' >"$RESURRECT_DIR/assistant-sessions.json"
+	: >"$TMUX_LOG"
+	HOME="$SANDBOX/default" run_restore
+	assert_contains "Codex resumes with $profile profile" "$(cat "$TMUX_LOG")" "codex resume"
+	if [ "$profile" = alias ]; then
+		assert_not_contains "omits the default Codex path alias" "$(cat "$TMUX_LOG")" "CODEX_HOME="
+	else
+		assert_contains "retains independent Codex profile" "$(cat "$TMUX_LOG")" "CODEX_HOME="
+	fi
+done
 
 echo
 echo "restore unit tests: $PASS passed, $FAIL failed"

@@ -18,9 +18,9 @@ the rollout open in the verified Codex process identifies the saved conversation
 Scroll up to load earlier messages. Messages can be copied individually or
 together through the selection control. Chat sends follow-ups while the Agent
 is idle, working or done. Codex handles submitting the message in the active
-conversation. Open the Agent's terminal for CLI permission prompts. The
+conversation. Chat shows supported prompts as interactive cards. The
 conversation activity panel shows pending Workbench confirmations and queued
-messages. Assignments and Executor reports appear as cards with the sender.
+messages. Assignments and Agent reports appear as cards with the sender.
 Use **Attach images** or paste an image into the composer to send up to three
 images with an optional caption. Remote Agents need an updated Web connector.
 Press **Enter** to send from the composer. Hold **Shift**, **Ctrl**, **Alt**, or
@@ -29,6 +29,67 @@ skill suggestion. Expand an Agent message's tool activity and select an entry
 to view its status and recorded duration. For exec calls, the detail also shows
 the command, available text output and any recorded exit code. Output is fetched when the
 detail opens. Remote output requires a connector that supports tool results.
+
+Open **CLI and account** from the Chat menu to check the selected node's
+default CLI version and session capabilities. The default command can differ
+from a running Agent's custom executable. Availability depends on the connector,
+the foreground prompt, and whether the session has a pending decision or draft.
+
+| CLI | Controls in Chat |
+| --- | --- |
+| Codex | Check sign-in status, start device sign-in when signed out, and review startup updates |
+| Claude Code | Claude subscription sign-in, account status, built-in update |
+| Antigravity | Browser sign-in, account status, built-in update |
+| TraeX | ByteCloud SSO device sign-in, account status, built-in update |
+| OpenCode | Provider configuration check and built-in upgrade |
+| Pi | Active provider readiness for managed sessions and CLI self-update |
+| DSH | Version check and isolated npm upgrade for a Workbench-managed launcher |
+
+Only the Workbench account owner can use these controls. Check the node and
+account before starting. Keep the panel open while signing in. Follow the
+provider's verification link and return to Chat if the provider supplies a
+one-time authorization code. Workbench never requests a password or API key.
+Unsupported login links stay hidden. Use **Check again** after completion.
+
+Updates require confirmation and idle Agents on the same node. Pi updates the
+CLI only. DSH keeps the old package, verifies a separate installation and
+changes the launcher link after checking activity again. A custom launcher
+can have different update requirements. Existing processes keep their version.
+
+On Linux, Chat recognizes numbered choices, supported unnumbered menus,
+directory trust prompts and complete command approval prompts in the foreground
+CLI. Review the path and command before confirming. A visible cancel action
+requires the CLI to advertise a matching shortcut. Managed Antigravity and DSH
+sessions can also present native permission requests and forms with text,
+single and multiple choices. An expired decision requires a fresh prompt.
+
+For Antigravity ACP 1.5.25 through 1.5.x and updated Pi sessions, **Steer
+current turn** submits text to the running session. Pi also offers **Send after
+this turn** and a stop action bound to the current turn. A receipt confirms
+local handoff. Check the conversation for the Agent's reply. On supported managed Antigravity terminals, Chat immediately tries to send
+plain user text during a turn, in queue order. It checks the running conversation,
+terminal ownership and empty editor before writing. Approval prompts, drafts
+and active terminal viewers pause delivery. Attachments and settings changes
+wait for an idle terminal. An uncertain write is never automatically repeated.
+
+The seven adapters use the same capability registry. Third-party provider
+setup in Pi, OpenCode and DSH, unsupported login methods, custom interactive
+menus and CLI-specific profile switching can still require the provider UI.
+Old connectors need a new session to expose new controls.
+
+When Codex is still at its startup update menu, the chat can show the installed
+and offered versions and the machine that runs that Agent. **Install latest** is
+available to a Workbench Administrator when the node can verify the foreground process
+and its standard Linux standalone installation. Updating changes the shared
+Codex installation on that machine for future launches. Choose **Open terminal
+to skip** to continue through the original Codex menu. Existing Agents retain
+their binaries and Workbench keeps browser drafts.
+
+Workbench checks the current stable release before starting the official
+standalone installer. You can cancel while the release is being checked.
+During installation Workbench reports progress and verifies the version using
+the installed command. Unsupported install methods and older connectors use
+the Agent terminal for update and skip decisions.
 
 Drag the separators to resize the list, conversation and preview. You can also
 focus a separator and use the arrow keys. Workbench remembers widths per
@@ -46,12 +107,23 @@ available in its workspace. Selecting a suggestion fills in the draft. Send a
 slash command to run it, and open the session Pane for commands that require
 further terminal interaction. Drafts and failed sends stay in the browser.
 
-Use **New Direction** from the Web or tmux status bar **+** menu. In a
-managed direction, use **Add Subdirection** in the Web creation menu or
-conversation's direction picker, or **Add Executor** in the tmux menu.
-Enter a name and an optional initial goal.
-Workbench starts the Executor in a separate tmux window. In Web, open it once
-the conversation becomes available.
+Use **New Agent** to start a peer in its own tmux window. Inbox is an
+ordinary entry point. Agents can work on multiple tasks and transfer them.
+The sidebar shows each Agent once under its main group or in pins. Use
+**Edit title and group** to adjust its goal, primary group and extra tags.
+Changing the primary group moves the independent window on its current
+machine, keeping the pane, process and conversation. Clear the group to
+restore automatic placement. Editing tags alone leaves the window in place.
+Workbench protects linked windows, team layouts and the last window of a
+personal session. Closing the last Agent retires an otherwise empty managed
+session. Existing personal sessions keep their names and windows.
+
+In **Agents**, open **Filters** in the header. Select any combination of
+tags. An Agent matching any selected tag must also match the machine,
+state and message filters. **Invert** reverses the tag selection. **Reset**
+clears only tags and restores saved group folds. By default all tags and
+untagged Agents are included. Under **View options**, choose **Collapse all**
+or **Expand all** to change the visible groups together.
 
 Choose a web link preference in **Settings**. **Smart preview** is
 the default. Workbench renders public GitHub Markdown files and READMEs,
@@ -92,12 +164,34 @@ the [Anthropic press kit], [OpenCode's brand assets], and the [TRAE website].
 [OpenCode's brand assets]: https://opencode.ai/brand
 [TRAE website]: https://www.trae.ai/
 
-**New Agent** asks for the target machine and tmux session. It starts the
-Agent in that session using the machine's saved Sidebar launch settings.
-Choose **New tmux Session** and enter a name to start in a new session, with
-the machine's home directory as the starting directory. On a
-machine with no saved setup, it uses the first installed Agent CLI in the
-Sidebar's tool order.
+In **New Agent**, choose a machine and describe the task. The first line
+supplies a short window title. Workbench uses the full goal to choose the
+primary folder and deliver the first assignment. Unmatched goals go to
+**其他任务**. On each updated machine, Agents in a folder share one managed
+tmux session. Workbench creates it on demand and adds a suffix if a personal
+session already uses the name. Older connectors retain their launch behavior
+until upgraded.
+With Antigravity, choose the model once and select a supported reasoning
+effort separately. Workbench saves the corresponding CLI preset.
+
+### Model routing and resumed conversations
+
+In a Codex conversation, open **Model & thinking** to compare the current
+selection with the last successful request recorded by the local model router. The account
+owner can see the served model, upstream provider and timestamp. A different
+requested model is shown separately. Only complete records from the last MiB
+of the node's local usage log are considered. Missing or ambiguous evidence
+leaves the route unknown. No setting in this panel changes the gateway.
+
+Web Chat remembers observed model, effort and permission mode per conversation
+in this browser. After the same conversation reopens in another Agent or pane,
+review changed or unavailable settings before resending a draft. Returning to
+the editor does not submit the draft or change permissions.
+
+The Web node rejects overlapping sends and close or switch operations on the
+same pane. Background deliveries wait for the transition to finish. This guard
+covers requests handled by that node. Independent terminal input and separate
+gateway processes do not share its in-memory state.
 
 ## Start a local preview
 
@@ -273,11 +367,11 @@ is equivalent to local Workbench access.
 
 ### Device access
 
-An Owner can manage passkeys and operate every machine. An Operator can view
+An Administrator can manage passkeys and operate every machine. An Operator can view
 and control the machines named in its grant. A Viewer can read the selected
 machines' conversations, files and terminal output. A Viewer cannot submit
 messages, type in a terminal or change workspace state. Existing passkeys
-retain Owner access. All sessions associated with a credential end when
+retain Administrator access. All sessions associated with a credential end when
 its grant changes or the credential is revoked.
 
 Open Settings → Passkeys to issue an invitation or edit a grant. The CLI
@@ -445,9 +539,45 @@ flowchart TD
     Remote --> History
 ```
 
+### Sending instructions during a turn
+
+On a running Codex or TraeX turn, **Steer current turn** sends text to that specific
+turn. It requires a verified CLI process, canonical history, an available
+local control socket and SQLite receipts. The connector checks for drafts,
+pending approvals and a changed turn before submitting. If steering is not
+available, a supported CLI can still offer its separate next-turn queue.
+A failed steering request never falls back to the queue or terminal input.
+
+An acceptance receipt confirms input delivery only. If the connection drops
+before confirmation, check the conversation before continuing. The connector
+retains the unresolved request and blocks further steering on that turn.
+On reconnect, the browser reads up to eight history pages to bridge gaps.
+Use the older history control for larger gaps. Program status shown in the
+terminal is informational and never grants input or answers prompts.
+
+### Answering a CLI in Chat
+
+Linux connectors can show a verified foreground choice directly in Chat.
+Choose an option, then confirm the highlighted answer. Directory trust has
+an additional confirmation showing the exact working directory. Closing it
+leaves the decision pending. Only the user can act on these cards. A stale
+card cannot send arbitrary text or replay a submitted answer.
+
+Codex, Claude Code, Antigravity, TraeX, OpenCode, Pi and DeepSeek Harness
+share the picker for recognized layouts. Native Antigravity and TraeX
+question flows keep their own structured answers. A Codex upgrade uses its
+verified installer. The picker can select Skip or Skip until next version.
+Sign-in, unverified directories, custom notes and unmatched CLI layouts
+may still need the terminal.
+
+During an active turn, a verified Codex or TraeX control connection can
+accept text directly. Managed Antigravity terminals can deliver plain user text
+during a turn through the guarded queue. For a provider without a verified running input channel, Chat
+keeps the draft for the user to send when the CLI becomes ready.
+
 ### Messages between Agents
 
-Workbench uses a versioned envelope for Agent setup, direction assignments
+Workbench uses a versioned envelope for Agent setup, assignments
 and reports, task notifications, confirmation answers, handoffs, and automatic
 split tickets. Core writes exactly one `[Workbench message] {JSON}` line at the
 start of the prompt, then a newline and the Markdown body. The JSON carries
@@ -477,10 +607,69 @@ receipt are separate operations, so a crash between them can cause a retry.
 Use the current task revision or confirmation ID when applying an instruction.
 
 The shared Tasks bridge retains the legacy text alongside task envelopes so
-older connector cores can receive them during an upgrade. Executor handoff
+older connector cores can receive them during an upgrade. Agent handoff
 notifications retain their legacy bridge format and are encoded for chat on
 the receiving Core. The gateway also recognizes older Workbench message formats
 from stored history and older connectors.
+
+### Completing assigned work
+
+For reversible changes, verify the result end to end and check the authorized
+deployment. Record what you tested, the observed result and a build or evidence
+reference with `tmux-agent-workbench kanban update ID --revision REV --state done --verification "EVIDENCE"`.
+Read the current card before retrying a revision conflict. Ask the user to
+confirm work that cannot be verified, irreversible production changes,
+permission or credential changes and bulk deletion or cleanup.
+
+### Cancelling and reopening tasks
+
+Under **Adjust status** in a task's details, choose **Cancelled** and enter the
+reason. The card moves to the Cancelled lane and stays searchable. Its
+description, history, assignments, confirmations, and related tasks remain
+available. A Web Administrator can choose **Reopen task** and enter a reason.
+Check the current assignments before restarting work.
+
+## Switching a coding agent
+
+In **Agents**, open **Switch coding agent** from the Agent menu.
+The selector starts on the current CLI. Choose a different
+CLI on the same machine and confirm. For a Codex source, you can also select
+**New Codex session** to start another Codex session with the current
+configuration. Optionally enter a Codex model ID, such as a gateway routing
+group; leave it blank to use the configured default. The node checks Codex, Claude Code,
+TraeX, Antigravity, OpenCode, Pi and DeepSeek Harness. The dialog explains
+unavailable choices. For providers with configured credentials, the first
+send can still require account verification. Complete native setup via
+**Open setup terminal** and retry the same switch. DeepSeek Harness ACP can
+verify the default DeepSeek API-key route through `DEEPSEEK_API_KEY`.
+OpenCode must report a configurable provider and an unambiguous active model.
+
+Workbench prepares a blank session in a private directory. It keeps the
+original process, native history, terminal input and browser drafts in a
+**Previous Agent** session. An optional handoff summary becomes an editable
+browser draft. If the new conversation already has a draft, use
+**Review handoff summary** to copy and combine the text. Review it before using
+**Send**.
+
+The confirmation shows the local Agent assignments that can move. When
+the original Agent is working, keep the dialog open so the confirmed switch
+can continue after its turn. Release terminal input control and resolve
+outstanding confirmations. Workbench verifies the replacement's conversation
+before moving an assignment. For a task with a dispatch profile, it also asks
+you to confirm the replacement's verified model. Task messages confirmed
+unsent follow the assignment. Workbench retains notices of uncertain delivery
+for review with the original terminal. The task board keeps the original
+assignment and the switch in its history. If a handoff is interrupted after
+switching the pane, retry the same request to finish recording it.
+
+The authoritative task board and the selected Agent must be on the same
+updated machine. An Agent with a cross-machine or unresolved task handoff
+can show a separate reason for waiting. Team panes use the Agent Team
+lifecycle. The switch works with a single Agent at a time.
+
+For Web rollback after switching an Agent, use the previous gateway with a
+switch-aware Core. Retain the Workbench state directory and its `agent-switch`
+records for the verified provider, previous terminal and task receipt.
 
 ## Verify a local checkout
 
@@ -489,58 +678,117 @@ from stored history and older connectors.
 
 The Web tests create and remove disposable tmux servers on isolated sockets.
 
-## Executor defaults by direction
+## Agent defaults
 
-Open the direction Owner's menu in Agents and choose **Executor defaults**.
-Set a shared default or select **Executor** or **Add Executor** to configure
-the independent Executor and subdirection launch roles separately. Leave
-**Scene** blank to edit that role's default. Set a scene ID to edit the
+Use **Agent defaults** to configure launch profiles. Choose shared settings
+or a specific launch type. Leave **Scene** blank to edit the default.
+Set a scene ID to edit the
 profile used when a launch or a graded dispatch names that scene. Choose
 **Inherit default** to remove the selected setting.
 
 Agent Team resolves a one-time profile first, then the matching role and scene,
-the direction's defaults, and the execution node's Agent Team global policy.
-With no scene, resolution starts at the direction's defaults. The Luna,
-Terra and Sol risk tiers remain independent of the CLI. A direction with
-Executor defaults uses graded routing to assign its cards. Preview the target
-and confirm with the returned Executor thread, settings revision and selection
+the saved defaults, and the execution node's Agent Team global policy.
+With no scene, resolution starts at the saved defaults. The Luna,
+Terra and Sol risk tiers remain independent of the CLI. A configuration with
+Agent defaults uses graded routing to assign its cards. Preview the target
+and confirm with the returned Agent thread, settings revision and selection
 key. The record shows the profile source and the model observed on the target.
 
 A launch checks the execution node's CLI and catalog. It waits for the live
 profile and account whenever Agent Team selected a new managed profile. Missing
 credentials or an unverifiable profile leave the task undelivered and give the
-Owner a chance to choose another eligible profile or Executor. Continuation
+user a chance to choose another eligible profile or Agent. Continuation
 verifies the original session and uses its recorded profile when reopening it.
-Existing directions with no scene or custom configuration use the prior Workbench
-tier settings until an Agent Team global policy replaces them. Update the gateway,
-Owner and execution node for hosted defaults and verified scene dispatch.
 
-## Automatic Executor close
+## Peer assignments and archived work
 
-The shared Tasks gateway automatically closes an eligible Executor after its
-local direction Owner accepts a task from Review. Set
+A card has zero or one current assignee. A verified Agent can hold multiple
+cards, including cards from different sessions. For parallel work with
+independent evidence, link the cards. To transfer one card, use reassign with
+a handoff note. The previous assignee remains in history. Use an explicit
+recipient thread for a peer report. A busy Agent can accept another assignment
+when its live profile is verified. Delivery still protects unsent input.
+
+In the task status editor, the user can archive a blocked, review or to-do
+card and record a reason. Resolve outstanding confirmations, notices and
+handoffs first. Archived cards retain their history and assignment and leave
+the active list. Archiving does not approve delivery or close a terminal.
+Reopen the card from Archived and choose Blocked, Review or To do. Check the
+current revision before each change.
+
+Use `kanban update ID --revision N --requires-user --note REASON` whenever
+verification is unavailable or the change involves credentials, permissions,
+irreversible production writes or bulk cleanup. Automatic text checks are
+only a fallback. The user decides the outcome in the task status editor.
+
+## Automatic Agent close
+
+The shared Tasks gateway checks eligibility before closing a local Agent.
+Keep automatic close disabled when multiple Web instances share a board.
+
+Set
 `--executor-auto-close off` on `web serve` or `web start` to pause automatic
-closes. The Owner can read the current results and hold reasons at
+closes. The Administrator can read the current results and hold reasons at
 `GET /api/executor-auto-close`.
 
 Automatic close currently supports a verified Codex process in a dedicated
 pane on the Linux task-board machine. Workbench checks the original launch,
-task revision, pending notices and follow-ups, direction ownership, living
-subordinates, native queue and turn, terminal input, and archived transcript.
+task revision, pending notices and follow-ups, session identity, related processes, native queue and turn, terminal input, and archived transcript.
 An attached tmux session, an open browser view, or an unresolved input lease
-keeps the Executor open. A browser releases its view when it leaves without
-a draft or unconfirmed send. The view remains protected after a disconnect
-or restart if the browser cannot confirm this.
+keeps the Agent open. A browser releases its view when it leaves without
+a draft or unconfirmed send. After a crash or disconnect, open Workbench
+using the same browser profile and sign-in. Workbench can then recheck that
+profile’s orphaned views after any other tab using them releases its lock.
+The checks read drafts, attachments and pending submissions in that profile.
+The gateway keeps the hold if the browser cannot verify its input.
 
-The protection applies prospectively to new Executor processes with the
-shared Tasks gateway as their browser entry point. Older browser clients,
-earlier Executor processes, reopened threads, paired nodes, and CLIs without
-queue and draft proof stay open with the reason recorded when considered.
+Automatic close uses draft tracking prospectively and waits on uncertain
+browser records. For a locally accepted Agent, use **Close Agent**
+from the conversation or list using an Administrator sign-in on any device.
+Other browsers may keep the conversation open and switch to read-only history
+when the exit is verified. Workbench checks reported drafts, input and send
+operations, pending work, and the current process and window identity again
+when you confirm. An open terminal with a tmux attachment or input lease
+still requires verification. Workbench can close a verified reopened Agent
+while preserving companion panes in its window. Known Codex companions can
+stay present during ordinary close. Unrecognized jobs still block it.
+Older browser clients without view protection can reload to use the
+structured composer. The protected close supports local Codex Agents
+whose queue and terminal draft can be verified.
+
+An Administrator can select **Force quit Agent** for an assigned local Codex
+Agent. The confirmation lists the verified child processes, including
+known companions and other child jobs, and identifies any current task and
+Codex activity that may be interrupted. The task stays on the board with its
+saved conversation, and other panes are preserved. A forced Agent does
+not appear in the ended list.
+A turn may continue in a separate Codex service after the terminal exits.
+Saved web drafts stay with their browsers and can be copied from history on
+those devices. The confirmation warns that
+terminal drafts are discarded and calls out an obscured composer.
+
+Force quit is manual. Workbench rechecks the target and consequences when you
+confirm. A separate interactive agent, unbounded process scope, unsaved web
+input, queued messages, and in-flight deliveries can block the action.
+Workbench signals only the verified processes associated with the original
+Agent.
+
 For independent Web instances serving the same task-board socket, keep
 automatic close disabled on the shared Tasks gateway.
 
-When a close succeeds, the Executor appears in its Owner’s ended history
-and the original transcript remains readable. A restarted gateway checks the
-original process and completes its history record. A durable native receipt
+Automatic and ordinary protected closes keep an entry in the ended
+list. A restarted gateway checks the original process and restores the
+corresponding outcome. A durable native receipt
 limits the close signal to one attempt per process. A pending continuation
 can use the existing original-session recovery flow after the process exits.
+
+### Local integrations
+
+Set deployment-specific values in `$XDG_CONFIG_HOME/tmux-agent-workbench/web-local.json`
+(default directory `~/.config/tmux-agent-workbench`) and restart the Web service.
+Both settings are optional. Without them the corresponding integrations stay disabled.
+
+- `traexLoginHosts` is an array of exact HTTPS login hostnames. Configure the
+  gateway and the execution node. The comma-separated environment variable
+  `WORKBENCH_TRAEX_LOGIN_HOSTS` takes precedence.
+- `modelRouteFile` is the absolute path to the local router's usage JSONL file.

@@ -1,3 +1,4 @@
+use crate::direction::cli_defaults::{LaunchMode, default_permission, machine_cli};
 use crate::ui_language::text as tr;
 use crate::{
     menu_context::{Context, Result, executable, tmux},
@@ -55,6 +56,7 @@ pub enum Tool {
     Opencode,
     #[value(hide = true)]
     OpencodeTrae,
+    #[value(alias = "agy")]
     Antigravity,
     Pi,
     #[value(hide = true)]
@@ -86,7 +88,7 @@ impl Tool {
         }
     }
 
-    fn executable(self) -> &'static str {
+    pub(crate) fn executable(self) -> &'static str {
         if self == Self::Antigravity {
             "agy"
         } else {
@@ -104,6 +106,10 @@ impl Tool {
 
     fn supports_direction(self) -> bool {
         !matches!(self, Self::Dsh | Self::Antigravity) || executable("node")
+    }
+
+    fn supports_yolo(self) -> bool {
+        matches!(self, Self::Codex | Self::Traex | Self::Antigravity)
     }
 
     fn team(self) -> bool {
@@ -132,7 +138,7 @@ impl Tool {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
@@ -249,8 +255,10 @@ pub struct MenuOptions {
     speed: Option<CodexSpeed>,
     #[arg(long, hide = true)]
     yolo: bool,
-    #[arg(long, value_enum, default_value = "daily")]
-    pub scene: Scene,
+    #[arg(long, hide = true, value_enum, conflicts_with = "yolo")]
+    permission: Option<LaunchMode>,
+    #[arg(long, value_enum)]
+    pub scene: Option<Scene>,
     #[arg(long, hide = true, value_parser = parse_recommendation_id)]
     pub recommendation: Option<String>,
     #[arg(long, hide = true, value_parser = parse_launch_model)]
@@ -280,7 +288,66 @@ pub struct MenuOptions {
     #[arg(long)]
     pub focus_agent: bool,
 }
+impl LaunchMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ask => tr("Ask when needed", "按需询问"),
+            Self::Auto => tr("Auto approval", "自动审批"),
+            Self::Default => tr("CLI default", "CLI 默认值"),
+            Self::Yolo => "YOLO",
+        }
+    }
+    fn extra(self) -> Option<Self> {
+        (self != Self::Yolo).then_some(self)
+    }
+    fn flags(self, tool: Tool) -> &'static [&'static str] {
+        match (tool, self) {
+            (Tool::Codex, Self::Ask) => &[
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                r#"approvals_reviewer="user""#,
+            ],
+            (Tool::Codex, Self::Auto) => &["--approve-for-me"],
+            (Tool::Traex, Self::Ask) => &["--permission-mode", "default"],
+            (Tool::Traex, Self::Auto) => &["--permission-mode", "auto"],
+            (Tool::Antigravity, Self::Ask) => &["--settings", r#"{"agentMode":"default"}"#],
+            (Tool::Antigravity, Self::Auto) => &["--mode", "auto"],
+            _ => &[],
+        }
+    }
+}
+
 impl MenuOptions {
+    fn mode(&self) -> LaunchMode {
+        if self.yolo {
+            LaunchMode::Yolo
+        } else {
+            self.permission.unwrap_or(LaunchMode::Default)
+        }
+    }
+    fn next_permission(&self) -> LaunchMode {
+        match self.mode() {
+            LaunchMode::Yolo => LaunchMode::Auto,
+            LaunchMode::Auto => LaunchMode::Ask,
+            LaunchMode::Ask => LaunchMode::Default,
+            LaunchMode::Default => LaunchMode::Yolo,
+        }
+    }
+
+    pub fn apply_launch_default(&mut self) {
+        // Menu callbacks carry a guard and the user's current selection.
+        if self.guard.is_none() && self.view == View::Configure && self.tool.supports_yolo() {
+            if !self.yolo {
+                let mode = self.permission.unwrap_or_else(default_permission);
+                self.yolo = mode == LaunchMode::Yolo;
+                self.permission = mode.extra();
+            }
+        }
+    }
+
     fn route(&self) -> String {
         let mut route = format!(
             "--view {} --tool {} --preset {}{}{}{} --language {}{}",
@@ -288,7 +355,9 @@ impl MenuOptions {
             self.tool.name(),
             self.preset.name(),
             if self.tool == Tool::Traex {
-                format!(" --scene {}", self.scene.name())
+                self.scene
+                    .map(|s| format!(" --scene {}", s.name()))
+                    .unwrap_or_default()
             } else {
                 String::new()
             },
@@ -341,14 +410,15 @@ impl MenuOptions {
                 route.push_str(" --no-fast");
             }
         }
-        if (self.tool == Tool::Codex || self.trae_executor_permission()) && self.yolo {
+        if self.tool.supports_yolo() && self.yolo {
             route.push_str(" --yolo");
+        } else if let Some(mode) = self.permission {
+            route.push_str(&format!(
+                " --permission {}",
+                mode.to_possible_value().unwrap().get_name()
+            ));
         }
         route
-    }
-
-    fn trae_executor_permission(&self) -> bool {
-        self.tool == Tool::Traex && self.launch_target == LaunchTarget::Executor
     }
 
     fn at(&self, view: View) -> Self {
@@ -401,6 +471,8 @@ pub struct LaunchSettings {
     speed: Option<CodexSpeed>,
     #[serde(skip_serializing_if = "Option::is_none")]
     yolo: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission: Option<LaunchMode>,
     panes: bool,
     #[serde(skip_serializing_if = "is_false")]
     show_model_status: bool,
@@ -410,10 +482,30 @@ pub struct LaunchSettings {
     dispatch_reason: Option<String>,
     #[serde(skip)]
     executor_selection: Option<crate::direction::executor_defaults::Selection>,
+    #[serde(skip)]
+    switch_launch: bool,
 }
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+// The native recorder must verify the same cycle mode that AGY starts in.
+// Tool approval policy is separate and must never imply a YOLO launch.
+fn agy_configured_mode(contents: &[u8]) -> Option<&'static str> {
+    let settings: serde_json::Value = serde_json::from_slice(contents).ok()?;
+    match settings.get("agentMode")?.as_str()? {
+        "" | "default" => Some("default"),
+        "accept-edits" => Some("accept-edits"),
+        "plan" => Some("plan"),
+        "auto" => Some("auto"),
+        _ => None,
+    }
+}
+
+fn agy_startup_mode() -> Option<&'static str> {
+    let path = dirs::home_dir()?.join(".gemini/antigravity-cli/settings.json");
+    agy_configured_mode(&std::fs::read(path).ok()?)
 }
 
 fn agy_has_custom_statusline() -> bool {
@@ -456,13 +548,28 @@ impl LaunchSettings {
     // Existing directions read their own profile to resume. Only fresh
     // launches and reusable preferences move to the native CLI defaults.
     pub(crate) fn for_new_launch(self) -> Self {
-        match self.tool.native_replacement() {
+        let mut profile = match self.tool.native_replacement() {
             Some(tool) => Self {
                 tool,
                 ..Self::default()
             },
             None => self,
+        };
+        profile.resolve_permission();
+        profile
+    }
+
+    fn resolve_permission(&mut self) {
+        if !self.tool.supports_yolo() {
+            return;
         }
+        let mode = self.permission.unwrap_or_else(|| match self.yolo {
+            Some(true) => LaunchMode::Yolo,
+            Some(false) => LaunchMode::Default,
+            None => default_permission(),
+        });
+        self.yolo = Some(mode == LaunchMode::Yolo);
+        self.permission = mode.extra();
     }
 
     fn from_options(options: &MenuOptions) -> Self {
@@ -470,7 +577,8 @@ impl LaunchSettings {
             tool: options.tool,
             preset: options.preset,
             scene: (options.tool == Tool::Traex && options.launch_target == LaunchTarget::Agent)
-                .then_some(options.scene),
+                .then_some(options.scene)
+                .flatten(),
             recommendation: if options.tool == Tool::Codex {
                 options.recommendation.clone()
             } else {
@@ -484,15 +592,15 @@ impl LaunchSettings {
             } else {
                 None
             },
-            yolo: (options.trae_executor_permission()
-                || (options.tool == Tool::Codex && options.yolo))
-                .then_some(options.yolo),
+            yolo: options.tool.supports_yolo().then_some(options.yolo),
+            permission: options.permission,
             panes: options.preset.is_team() && options.panes,
             show_model_status: options.launch_target == LaunchTarget::Executor
                 && options.tool == Tool::Codex,
             dispatch_tier: options.dispatch_tier,
             dispatch_reason: None,
             executor_selection: None,
+            switch_launch: false,
         }
     }
 
@@ -500,7 +608,7 @@ impl LaunchSettings {
         MenuOptions {
             tool: self.tool,
             preset: self.preset,
-            scene: self.scene.unwrap_or_default(),
+            scene: self.scene,
             recommendation: self.recommendation.clone(),
             model: self.model.clone(),
             effort: self.effort.clone(),
@@ -508,6 +616,7 @@ impl LaunchSettings {
             no_fast: self.no_fast,
             speed: self.speed,
             yolo: self.yolo.unwrap_or(false),
+            permission: self.permission,
             panes: self.panes,
             launch_error: None,
             ..options.clone()
@@ -515,7 +624,13 @@ impl LaunchSettings {
     }
 
     fn load(paths: &Paths) -> Result<Option<Self>> {
-        Self::load_for(paths, LaunchTarget::Agent)
+        let saved = Self::load_for(paths, LaunchTarget::Agent)?;
+        if let Some(tool) = machine_cli(paths)?
+            && saved.as_ref().is_none_or(|s| s.tool != tool)
+        {
+            return Ok(Some(Self::new_direction_cli(tool)));
+        }
+        Ok(saved)
     }
 
     fn load_for(paths: &Paths, target: LaunchTarget) -> Result<Option<Self>> {
@@ -527,7 +642,7 @@ impl LaunchSettings {
         target: LaunchTarget,
         agent_team_available: impl FnOnce() -> bool,
     ) -> Result<Option<Self>> {
-        match std::fs::read(
+        match crate::state_db::read(
             paths
                 .state_dir
                 .join(format!("{}.json", target.state_file())),
@@ -541,7 +656,13 @@ impl LaunchSettings {
                 {
                     return Ok(None);
                 }
-                let settings = serde_json::from_slice::<Self>(&bytes)?.for_new_launch();
+                let mut settings = serde_json::from_slice::<Self>(&bytes)?.for_new_launch();
+                // Reuse model choices, not a previous launch's permission override.
+                if settings.tool.supports_yolo() {
+                    let mode = default_permission();
+                    settings.yolo = Some(mode == LaunchMode::Yolo);
+                    settings.permission = mode.extra();
+                }
                 if target == LaunchTarget::Agent {
                     launch_argv_with_agent_team(
                         &settings.options(&MenuOptions::default()),
@@ -564,6 +685,12 @@ impl LaunchSettings {
     fn save_for(&self, paths: &Paths, target: LaunchTarget) -> Result<()> {
         std::fs::create_dir_all(&paths.state_dir)?;
         let name = target.state_file();
+        if crate::state_db::save(
+            &paths.state_dir.join(format!("{name}.json")),
+            &serde_json::to_vec(self)?,
+        )? {
+            return Ok(());
+        }
         let temporary = paths
             .state_dir
             .join(format!(".{name}-{}.json", uuid::Uuid::new_v4()));
@@ -581,6 +708,26 @@ impl LaunchSettings {
             let _ = std::fs::remove_file(&temporary);
         }
         result
+    }
+
+    pub(crate) fn switch_profile(tool: Tool) -> Self {
+        Self {
+            tool,
+            yolo: Some(false),
+            switch_launch: true,
+            show_model_status: tool == Tool::Codex,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_switch_yolo(mut self, yolo: bool) -> Self {
+        self.yolo = Some(yolo);
+        self
+    }
+
+    pub(crate) fn with_switch_model(mut self, model: Option<String>) -> Self {
+        self.model = model;
+        self
     }
 
     pub(crate) fn uses_codex(&self) -> bool {
@@ -624,7 +771,11 @@ impl LaunchSettings {
     }
 
     pub(crate) fn executor_live_permission(&self) -> Option<&'static str> {
-        (self.tool == Tool::Traex && self.yolo == Some(true)).then_some("full-access")
+        match (self.tool, self.yolo) {
+            (Tool::Traex, Some(true)) => Some("full-access"),
+            (Tool::Antigravity, Some(true)) => Some("auto"),
+            _ => None,
+        }
     }
 
     pub(crate) fn with_executor_status(mut self) -> Self {
@@ -688,7 +839,7 @@ impl LaunchSettings {
         }
         if self.tool.native_replacement().is_some() {
             return Err(
-                "The selected CLI is unavailable for new Executors; choose an available CLI".into(),
+                "The selected CLI is unavailable for new Agents; choose an available CLI".into(),
             );
         }
         self.direction_available()
@@ -701,14 +852,14 @@ impl LaunchSettings {
         let model = self
             .model
             .as_ref()
-            .ok_or("Choose a Codex model for the Executor")?;
+            .ok_or("Choose a Codex model for the Agent")?;
         let effort = self
             .effort
             .as_ref()
-            .ok_or("Choose a thinking level for the Executor")?;
+            .ok_or("Choose a thinking level for the Agent")?;
         let speed = self.speed.map(|speed| speed.name()).unwrap_or("standard");
         if self.speed.is_none() && !self.no_fast {
-            return Err("Choose an explicit Codex speed for the Executor".into());
+            return Err("Choose an explicit Codex speed for the Agent".into());
         }
         crate::kanban::routing::validate_launch_profile(&crate::kanban::routing::Profile {
             cli: "codex".into(),
@@ -737,7 +888,10 @@ impl LaunchSettings {
         if self.tool != Tool::Codex && (self.no_fast || self.speed.is_some()) {
             return Err("The selected CLI does not support Codex speed settings".into());
         }
-        if self.yolo == Some(true) && !matches!(self.tool, Tool::Codex | Tool::Traex) {
+        if self.yolo == Some(true)
+            && !matches!(self.tool, Tool::Codex | Tool::Traex | Tool::Antigravity)
+            && !(self.switch_launch && self.tool == Tool::Claude)
+        {
             return Err("The selected CLI does not support the YOLO launch setting".into());
         }
         let options = self.options(&MenuOptions::default());
@@ -750,6 +904,23 @@ impl LaunchSettings {
         }
         let mut args = vec![self.tool.executable().into()];
         let resume = uuid::Uuid::parse_str(thread).is_ok();
+        if matches!(self.tool, Tool::Codex | Tool::Traex) && !self.switch_launch {
+            args.extend(
+                options
+                    .mode()
+                    .flags(self.tool)
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
+        }
+        if self.switch_launch && self.tool == Tool::Claude {
+            let mode = if self.yolo == Some(true) {
+                "bypassPermissions"
+            } else {
+                "manual"
+            };
+            args.extend(["--permission-mode".into(), mode.into()]);
+        }
         if self.tool == Tool::Codex {
             if self.show_model_status {
                 args.extend([
@@ -759,6 +930,16 @@ impl LaunchSettings {
             }
             if self.yolo == Some(true) && resume {
                 args.push("--yolo".into());
+            }
+            if self.switch_launch && self.yolo != Some(true) {
+                args.extend([
+                    "--sandbox".into(),
+                    "workspace-write".into(),
+                    "--ask-for-approval".into(),
+                    "on-request".into(),
+                    "-c".into(),
+                    r#"approvals_reviewer="user""#.into(),
+                ]);
             }
             if resume {
                 args.extend([
@@ -780,6 +961,8 @@ impl LaunchSettings {
         }
         if self.tool == Tool::Traex && self.yolo == Some(true) {
             args.push("--dangerously-bypass-approvals-and-sandbox".into());
+        } else if self.switch_launch && self.tool == Tool::Traex {
+            args.extend(["--permission-mode".into(), "default".into()]);
         }
         if self.tool == Tool::Traex && resume {
             args.extend(["resume".into(), thread.into()]);
@@ -833,7 +1016,13 @@ impl LaunchSettings {
                         "stack_with_default": true,
                     }
                 });
-                argv.splice(1..1, ["--settings".into(), settings.to_string()]);
+                if let Some(index) = argv.iter().position(|arg| arg == "--settings") {
+                    let mut existing: serde_json::Value = serde_json::from_str(&argv[index + 1])?;
+                    existing["statusLine"] = settings["statusLine"].clone();
+                    argv[index + 1] = existing.to_string();
+                } else {
+                    argv.splice(1..1, ["--settings".into(), settings.to_string()]);
+                }
             }
             _ => unreachable!(),
         }
@@ -845,7 +1034,54 @@ impl LaunchSettings {
         workbench_id: &str,
         native_id: &str,
     ) -> Result<Vec<String>> {
-        let directory = paths.state_dir.join("agy-acp");
+        Self::resume_acp(paths, "agy-acp", "agy".into(), workbench_id, native_id)
+    }
+
+    pub fn resurrect_session(paths: &Paths, tool: &str, identity: &str) -> Result<Vec<String>> {
+        let (id, native) = identity.split_once(':').ok_or("Missing resume identity")?;
+        if uuid::Uuid::parse_str(id).is_err()
+            || id.len() != 36
+            || native.is_empty()
+            || native.len() > 128
+            || !native
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+        {
+            return Err("Invalid Workbench resume identity".into());
+        }
+        match tool {
+            "antigravity" => Self::native_antigravity_continuation(
+                paths,
+                id,
+                native,
+                agy_startup_mode().unwrap_or("default"),
+            ),
+            "agy-acp" => Self::antigravity_continuation(paths, id, native),
+            "dsh" => {
+                let launcher = crate::dsh::launcher()
+                    .ok_or("Missing DeepSeek Harness launcher")?
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "Invalid DeepSeek Harness path")?;
+                Self::resume_acp(paths, "dsh-live", launcher, id, native)
+            }
+            "pi-live" if id == native => {
+                let mut argv = vec!["pi".into(), "--session".into(), id.into()];
+                Self::bind_terminal_session(Tool::Pi, paths, &mut argv)?;
+                Ok(argv)
+            }
+            _ => Err("Invalid Workbench resume provider".into()),
+        }
+    }
+
+    fn resume_acp(
+        paths: &Paths,
+        directory: &str,
+        launcher: String,
+        workbench_id: &str,
+        native_id: &str,
+    ) -> Result<Vec<String>> {
+        let directory = paths.state_dir.join(directory);
         install_terminal_helper(
             &directory,
             "acp-session.mjs",
@@ -866,10 +1102,95 @@ impl LaunchSettings {
                 .to_str()
                 .ok_or("invalid Workbench ACP helper path")?
                 .into(),
-            "agy".into(),
+            launcher,
             String::new(),
             options.to_string(),
         ])
+    }
+
+    pub(crate) fn native_antigravity_continuation(
+        paths: &Paths,
+        workbench_id: &str,
+        native_id: &str,
+        mode: &str,
+    ) -> Result<Vec<String>> {
+        if uuid::Uuid::parse_str(workbench_id).is_err() || uuid::Uuid::parse_str(native_id).is_err()
+        {
+            return Err("Invalid native Antigravity session identity".into());
+        }
+        let mut argv = vec!["agy".into(), "--conversation".into(), native_id.into()];
+        Self::bind_native_antigravity(
+            paths,
+            &mut argv,
+            Some(mode),
+            Some((native_id, workbench_id)),
+        )?;
+        Ok(argv)
+    }
+
+    fn bind_native_antigravity(
+        paths: &Paths,
+        argv: &mut Vec<String>,
+        mode: Option<&str>,
+        resume: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let recorder = install_terminal_helper(
+            &paths.state_dir.join("agy-live"),
+            "status.mjs",
+            include_bytes!("../web/terminal-session-recorder.mjs"),
+        )?;
+        let recorder = recorder
+            .to_str()
+            .ok_or("Invalid Antigravity recorder path")?;
+        let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());
+        let mut command = format!(
+            "exec {} {} antigravity managed",
+            shell_quote(&node),
+            shell_quote(recorder)
+        );
+        if let Some((provider, workbench)) = resume {
+            let mode = mode.ok_or("Missing Antigravity resume permission")?;
+            command.push_str(&format!(
+                " {} {} {}",
+                shell_quote(provider),
+                shell_quote(workbench),
+                shell_quote(mode),
+            ));
+        }
+        let settings = serde_json::json!({
+            "statusLine": { "type": "command", "command": command, "enabled": true, "stack_with_default": true }
+        });
+        let mut settings = settings;
+        if mode == Some("default") {
+            settings["agentMode"] = "default".into();
+        }
+        let mut options = vec!["--settings".into(), settings.to_string()];
+        match mode {
+            Some(mode @ ("auto" | "accept-edits" | "plan")) => {
+                options.extend(["--mode".into(), mode.into()]);
+            }
+            Some("yolo") => options.push("--dangerously-skip-permissions".into()),
+            Some("default") | None => {}
+            _ => return Err("Unknown native Antigravity permission mode".into()),
+        }
+        argv.retain(|argument| argument != "--prompt-interactive=");
+        argv.splice(1..1, options);
+        Ok(())
+    }
+
+    pub(crate) fn native_antigravity_permission(&self) -> Option<&'static str> {
+        if self.tool != Tool::Antigravity || !cfg!(target_os = "linux") {
+            return None;
+        }
+        Some(if self.yolo == Some(true) {
+            "yolo"
+        } else if self.switch_launch || self.permission == Some(LaunchMode::Ask) {
+            "default"
+        } else if self.permission == Some(LaunchMode::Auto) {
+            "auto"
+        } else {
+            agy_startup_mode().unwrap_or("default")
+        })
     }
 
     pub(crate) fn bind_direction_session(
@@ -877,13 +1198,45 @@ impl LaunchSettings {
         paths: &Paths,
         argv: &mut Vec<String>,
     ) -> Result<()> {
+        if self.tool == Tool::Antigravity && cfg!(target_os = "linux") {
+            if let (Some(model), Some(effort)) = (self.model.as_deref(), self.effort.as_deref())
+                && model.starts_with("gemini-")
+                && let (Some(choice), Some(thought)) = (
+                    argv.iter().position(|arg| arg == "--model"),
+                    argv.iter().position(|arg| arg == "--effort"),
+                )
+            {
+                // On 1.5.29 the CLI advertises and selects a native preset ID for these models.
+                let preset = if ["none", "low", "medium", "high", "xhigh", "max"]
+                    .iter()
+                    .any(|level| model.ends_with(&format!("-{level}")))
+                {
+                    model.to_owned()
+                } else {
+                    format!("{model}-{effort}")
+                };
+                argv[choice + 1] = preset;
+                argv.drain(thought..thought + 2);
+            }
+            return Self::bind_native_antigravity(
+                paths,
+                argv,
+                self.native_antigravity_permission(),
+                None,
+            );
+        }
         if !matches!(self.tool, Tool::Dsh | Tool::Antigravity) {
             return Self::bind_terminal_session(self.tool, paths, argv);
         }
-        let (directory, launcher, prompt) = if self.tool == Tool::Dsh {
-            let launcher =
-                crate::dsh::launcher().ok_or("The @deepseek-ai/dsh npm launcher is unavailable")?;
-            let launcher = launcher
+        let (directory, launcher, prompt) = if self.tool == Tool::Antigravity {
+            let prompt = argv
+                .last()
+                .and_then(|arg| arg.strip_prefix("--prompt-interactive="))
+                .unwrap_or("");
+            ("agy-acp", "agy".into(), prompt)
+        } else {
+            let launcher = crate::dsh::launcher()
+                .ok_or("The @deepseek-ai/dsh npm launcher is unavailable")?
                 .into_os_string()
                 .into_string()
                 .map_err(|_| "DeepSeek Harness CLI path is not valid UTF-8")?;
@@ -892,12 +1245,6 @@ impl LaunchSettings {
                 launcher,
                 argv.last().map(String::as_str).unwrap_or(""),
             )
-        } else {
-            let prompt = argv
-                .last()
-                .and_then(|arg| arg.strip_prefix("--prompt-interactive="))
-                .unwrap_or("");
-            ("agy-acp", "agy".into(), prompt)
         };
         let directory = paths.state_dir.join(directory);
         install_terminal_helper(
@@ -913,7 +1260,9 @@ impl LaunchSettings {
         let helper = helper
             .to_str()
             .ok_or("Workbench ACP helper path is not valid UTF-8")?;
-        let options = serde_json::json!({ "core": std::env::current_exe()?, "model": self.model, "effort": self.effort });
+        let options = serde_json::json!({ "core": std::env::current_exe()?, "model": self.model, "effort": self.effort,
+            "yolo": self.tool == Tool::Antigravity && self.yolo == Some(true),
+            "switchDefaultPermission": self.tool == Tool::Antigravity && (self.switch_launch || self.permission == Some(LaunchMode::Ask)) && self.yolo != Some(true) });
         *argv = vec![
             "node".into(),
             helper.into(),
@@ -949,8 +1298,10 @@ impl LaunchSettings {
     }
 
     pub(crate) fn managed_default() -> Self {
+        let mode = default_permission();
         Self {
-            yolo: Some(true),
+            yolo: Some(mode == LaunchMode::Yolo),
+            permission: mode.extra(),
             ..Self::default()
         }
     }
@@ -959,17 +1310,50 @@ impl LaunchSettings {
         let tool = launch_tools()
             .find(|tool| tool.supports_direction() && tool.available())
             .unwrap_or_default();
+        Self::new_direction_cli(tool)
+    }
+
+    pub fn new_direction_cli(tool: Tool) -> Self {
+        let mode = default_permission();
         Self {
             tool,
-            yolo: (tool == Tool::Codex).then_some(true),
+            yolo: tool.supports_yolo().then_some(mode == LaunchMode::Yolo),
+            permission: tool
+                .supports_yolo()
+                .then_some(mode)
+                .and_then(LaunchMode::extra),
             ..Self::default()
         }
     }
 
-    pub(crate) fn for_executor_launch(mut self) -> Self {
-        if self.tool == Tool::Traex {
-            self.yolo.get_or_insert(true);
+    pub(crate) fn tool(&self) -> Tool {
+        self.tool
+    }
+
+    pub(crate) fn inherited_direction_launch(
+        paths: &Paths,
+    ) -> (Self, crate::direction::cli_defaults::Source) {
+        use crate::direction::cli_defaults::Source;
+        for (target, source) in [
+            (LaunchTarget::Direction, Source::RecentDirection),
+            (LaunchTarget::Agent, Source::QuickAgent),
+        ] {
+            if let Ok(Some(mut saved)) = Self::load_for(paths, target) {
+                saved.scene = None;
+                if saved.preset == Preset::Single
+                    && saved.recommendation.is_none()
+                    && saved.direction_available().is_ok()
+                    && saved.direction_argv("", "").is_ok()
+                {
+                    return (saved, source);
+                }
+            }
         }
+        (Self::installed_direction_default(), Source::Installed)
+    }
+
+    pub(crate) fn for_executor_launch(mut self) -> Self {
+        self.resolve_permission();
         self
     }
 
@@ -977,20 +1361,23 @@ impl LaunchSettings {
         profile: &crate::kanban::routing::Profile,
         tier: crate::kanban::DispatchTier,
     ) -> std::result::Result<Self, String> {
+        let mode = default_permission();
         let tool = launch_tools()
             .find(|tool| tool.name() == profile.cli)
-            .ok_or_else(|| format!("Unknown Executor CLI {}. Choose a native CLI.", profile.cli))?;
+            .ok_or_else(|| format!("Unknown Agent CLI {}. Choose a native CLI.", profile.cli))?;
         if tool != Tool::Codex {
             if !profile.speed.is_empty() {
-                return Err(
-                    "The selected Executor CLI does not support Codex speed settings.".into(),
-                );
+                return Err("The selected Agent CLI does not support Codex speed settings.".into());
             }
             return Ok(Self {
                 tool,
                 model: (!profile.model.is_empty()).then(|| profile.model.clone()),
                 effort: (!profile.effort.is_empty()).then(|| profile.effort.clone()),
-                yolo: (tool == Tool::Traex).then_some(false),
+                yolo: tool.supports_yolo().then_some(mode == LaunchMode::Yolo),
+                permission: tool
+                    .supports_yolo()
+                    .then_some(mode)
+                    .and_then(LaunchMode::extra),
                 dispatch_tier: Some(tier),
                 ..Self::default()
             });
@@ -1000,9 +1387,7 @@ impl LaunchSettings {
             "fast" => Some(CodexSpeed::Fast),
             "ultrafast" => Some(CodexSpeed::Ultrafast),
             _ => {
-                return Err(
-                    "the configured speed cannot be set when starting this Executor".into(),
-                );
+                return Err("the configured speed cannot be set when starting this Agent".into());
             }
         };
         Ok(Self {
@@ -1013,7 +1398,8 @@ impl LaunchSettings {
             speed,
             show_model_status: true,
             dispatch_tier: Some(tier),
-            yolo: Some(true),
+            yolo: Some(mode == LaunchMode::Yolo),
+            permission: mode.extra(),
             ..Self::default()
         })
     }
@@ -1043,7 +1429,11 @@ impl LaunchSettings {
     }
 
     pub fn remember_direction_launch(&self, paths: &Paths, executor: bool) {
-        if let Err(error) = self.clone().for_new_launch().save_for(
+        if !executor && !crate::direction::cli_defaults::remember_recent(paths) {
+            return;
+        }
+        let remembered = self.clone().for_new_launch();
+        if let Err(error) = remembered.save_for(
             paths,
             if executor {
                 LaunchTarget::Executor
@@ -1093,7 +1483,7 @@ impl LaunchSettings {
                 if self.yolo == Some(true) {
                     "YOLO"
                 } else {
-                    tr("Auto", "自动")
+                    self.permission.unwrap_or(LaunchMode::Default).label()
                 }
                 .into(),
             );
@@ -1127,25 +1517,6 @@ impl LaunchSettings {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct CodexPermissionPreference {
-    yolo: bool,
-}
-
-impl CodexPermissionPreference {
-    fn load(paths: &Paths) -> Result<bool> {
-        match std::fs::read(paths.state_dir.join("codex-menu-permission.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice::<Self>(&bytes)?.yolo),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn save(paths: &Paths, yolo: bool) -> Result<()> {
-        save_codex_preference(paths, "codex-menu-permission", &Self { yolo })
-    }
-}
-
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct CodexFastPreference {
@@ -1157,7 +1528,7 @@ struct CodexFastPreference {
 
 impl CodexFastPreference {
     fn load(paths: &Paths) -> Result<Self> {
-        match std::fs::read(paths.state_dir.join("codex-menu-fast.json")) {
+        match crate::state_db::read(paths.state_dir.join("codex-menu-fast.json")) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
@@ -1179,6 +1550,9 @@ impl CodexFastPreference {
 fn save_codex_preference<T: Serialize>(paths: &Paths, name: &str, preference: &T) -> Result<()> {
     std::fs::create_dir_all(&paths.state_dir)?;
     let target = paths.state_dir.join(format!("{name}.json"));
+    if crate::state_db::save(&target, &serde_json::to_vec(preference)?)? {
+        return Ok(());
+    }
     let temporary = paths
         .state_dir
         .join(format!(".{name}-{}.json", uuid::Uuid::new_v4()));
@@ -1760,7 +2134,6 @@ fn run_with_context(
                 next.speed = selected_codex_speed(preference.speed, preference.force_off);
                 next.no_fast = next.speed.is_none();
             }
-            next.yolo |= CodexPermissionPreference::load(&paths).unwrap_or(false);
         }
         if !options.json && !options.radar_prepared {
             let preparation = Command::new("agent-team")
@@ -1819,19 +2192,13 @@ fn run_with_context(
             return Err("menu action requires a pane identity guard".into());
         }
         if options.launch_target == LaunchTarget::Agent
-            && matches!(
-                selected.id.as_str(),
-                "speed:fast" | "speed:ultrafast" | "permission:toggle"
-            )
+            && matches!(selected.id.as_str(), "speed:fast" | "speed:ultrafast")
         {
             let save_result = (|| -> Result<()> {
                 let paths = Paths::discover()?;
                 match (&*selected.id, &selected.command) {
                     ("speed:fast" | "speed:ultrafast", ActionCommand::Navigate(_, next)) => {
                         CodexFastPreference::save(&paths, next.speed.expect("speed choice"))
-                    }
-                    ("permission:toggle", ActionCommand::Navigate(_, next)) => {
-                        CodexPermissionPreference::save(&paths, next.yolo)
                     }
                     _ => unreachable!("Codex preference toggle must navigate"),
                 }
@@ -2078,14 +2445,14 @@ fn actions(
             if kind == StatusMenuKind::Menu {
                 actions.push(Action::new(
                     "new-direction",
-                    crate::ui_language::owner_role(),
+                    tr("New session with Agent", "新会话与智能体"),
                     'd',
                     ActionCommand::NewDirection,
                 ));
                 if context.direction.is_some() {
                     actions.push(Action::new(
                         "new-subdirection",
-                        crate::ui_language::executor_role(),
+                        tr("Add Agent", "添加智能体"),
                         'u',
                         ActionCommand::NewSubdirection,
                     ));
@@ -2321,8 +2688,8 @@ fn actions(
             let managed = options.launch_target != LaunchTarget::Agent;
             let launch = match options.launch_target {
                 LaunchTarget::Agent => tr("Launch", "启动"),
-                LaunchTarget::Direction => tr("New Owner", "新建负责人"),
-                LaunchTarget::Executor => tr("Add Executor", "添加执行者"),
+                LaunchTarget::Direction => tr("New session with Agent", "新会话与智能体"),
+                LaunchTarget::Executor => tr("Add Agent", "添加智能体"),
             };
             title = if managed {
                 launch.into()
@@ -2465,14 +2832,33 @@ fn actions(
                 ));
             } else if options.tool == Tool::Traex && !managed {
                 actions.push(Action::note(tr("Scene", "场景")));
+                if !options.preset.is_team() {
+                    actions.push(nav(
+                        "native",
+                        &choice_label(tr("CLI default", "CLI 默认值"), options.scene.is_none()),
+                        '0',
+                        kind,
+                        MenuOptions {
+                            scene: None,
+                            launch_error: None,
+                            ..options.at(View::Configure)
+                        },
+                    ));
+                }
                 for &(scene, key) in Scene::choices(options.tool) {
                     actions.push(nav(
                         scene.name(),
-                        &choice_label(scene.label(), options.scene == scene),
+                        &choice_label(
+                            scene.label(),
+                            options
+                                .scene
+                                .or(options.preset.is_team().then_some(Scene::Daily))
+                                == Some(scene),
+                        ),
                         key,
                         kind,
                         MenuOptions {
-                            scene,
+                            scene: Some(scene),
                             launch_error: None,
                             ..options.at(View::Configure)
                         },
@@ -2559,18 +2945,17 @@ fn actions(
                 actions.push(Action::note(tr("Options", "选项")));
                 actions.push(nav(
                     "permission:toggle",
-                    if options.yolo {
-                        tr("Permission: YOLO · toggle", "权限：YOLO · 切换")
-                    } else {
-                        tr(
-                            "Permission: Auto approval · toggle",
-                            "权限：自动审批 · 切换",
-                        )
-                    },
+                    &format!(
+                        "{}: {} · {}",
+                        tr("Permission", "权限"),
+                        options.mode().label(),
+                        tr("toggle", "切换")
+                    ),
                     'p',
                     kind,
                     MenuOptions {
-                        yolo: !options.yolo,
+                        yolo: options.next_permission() == LaunchMode::Yolo,
+                        permission: options.next_permission().extra(),
                         dispatch_tier: if options.dispatch_auto {
                             None
                         } else {
@@ -2607,18 +2992,20 @@ fn actions(
                         },
                     ));
                 }
-            } else if options.trae_executor_permission() {
+            } else if options.tool.supports_yolo() {
                 actions.push(nav(
                     "permission:toggle",
-                    if options.yolo {
-                        tr("Permission: YOLO · toggle", "权限：YOLO · 切换")
-                    } else {
-                        tr("Permission: CLI default · toggle", "权限：CLI 默认 · 切换")
-                    },
+                    &format!(
+                        "{}: {} · {}",
+                        tr("Permission", "权限"),
+                        options.mode().label(),
+                        tr("toggle", "切换")
+                    ),
                     'p',
                     kind,
                     MenuOptions {
-                        yolo: !options.yolo,
+                        yolo: options.next_permission() == LaunchMode::Yolo,
+                        permission: options.next_permission().extra(),
                         dispatch_tier: if options.dispatch_auto {
                             None
                         } else {
@@ -2742,7 +3129,7 @@ fn actions(
                     if let Some(lead) = context.team.iter().find(|m| m.label.starts_with("lead")) {
                         actions.push(Action::new(
                             "botmux-lead",
-                            tr("Go to team lead (recommended)", "前往团队负责人（推荐）"),
+                            tr("Go to team lead (recommended)", "前往团队主窗口（推荐）"),
                             'l',
                             ActionCommand::Focus(lead.pane.clone()),
                         ));
@@ -3243,21 +3630,13 @@ fn launch_summary(options: &MenuOptions) -> Result<Vec<String>> {
         }
         lines.insert(
             0,
-            format!(
-                "{}: {}",
-                tr("Permission", "权限"),
-                if options.yolo {
-                    "YOLO"
-                } else {
-                    tr("Auto approval", "自动审批")
-                }
-            ),
+            format!("{}: {}", tr("Permission", "权限"), options.mode().label()),
         );
         lines.insert(1, codex_speed_summary(options));
         return Ok(lines);
     }
 
-    let scene_tool = options.tool == Tool::Traex;
+    let scene_tool = options.tool == Tool::Traex && (team || options.scene.is_some());
     if !scene_tool && !team {
         return summary_lines(&serde_json::json!({}), false);
     }
@@ -3289,11 +3668,11 @@ fn launch_summary(options: &MenuOptions) -> Result<Vec<String>> {
             defaults
                 .get(tool)
                 .and_then(|value| value.get("scenes"))
-                .and_then(|value| value.get(options.scene.name())),
+                .and_then(|value| value.get(options.scene.unwrap_or_default().name())),
             personal
                 .get(tool)
                 .and_then(|value| value.get("scenes"))
-                .and_then(|value| value.get(options.scene.name())),
+                .and_then(|value| value.get(options.scene.unwrap_or_default().name())),
         )
     } else {
         (
@@ -3669,7 +4048,11 @@ fn launch_argv_with_agent_team(
         return Ok(args);
     }
     let configured = configured_model_args(options)?;
-    if !options.tool.team() || !agent_team_available() {
+    // A standalone TraeX launch without a selected scene needs no Agent Team
+    // catalog. Some installations expose an empty debug models response.
+    let native_trae =
+        options.tool == Tool::Traex && !options.preset.is_team() && options.scene.is_none();
+    if native_trae || !options.tool.team() || !agent_team_available() {
         if options.preset.is_team() || options.recommendation.is_some() {
             return Err("The selected launch options require agent-team".into());
         }
@@ -3677,9 +4060,23 @@ fn launch_argv_with_agent_team(
         args.extend(configured);
         if options.tool == Tool::Codex {
             args.extend(codex_speed_config(options));
-            if options.yolo {
-                args.push("--yolo".into());
-            }
+        }
+        args.extend(
+            options
+                .mode()
+                .flags(options.tool)
+                .iter()
+                .map(|s| s.to_string()),
+        );
+        if options.yolo && options.tool.supports_yolo() {
+            args.push(
+                match options.tool {
+                    Tool::Antigravity => "--dangerously-skip-permissions",
+                    Tool::Traex => "--dangerously-bypass-approvals-and-sandbox",
+                    _ => "--yolo",
+                }
+                .into(),
+            );
         }
         return Ok(args);
     }
@@ -3703,16 +4100,19 @@ fn launch_argv_with_agent_team(
     } else if options.tool == Tool::Traex {
         if !Scene::choices(options.tool)
             .iter()
-            .any(|(scene, _)| *scene == options.scene)
+            .any(|(scene, _)| *scene == options.scene.unwrap_or_default())
         {
             return Err(format!(
                 "Unknown {} scene: {}",
                 options.tool.name(),
-                options.scene.name()
+                options.scene.unwrap_or_default().name()
             )
             .into());
         }
-        args.extend(["--scene".into(), options.scene.name().into()]);
+        args.extend([
+            "--scene".into(),
+            options.scene.unwrap_or_default().name().into(),
+        ]);
     }
     if options.preset.is_team() {
         args.push("--team".into());
@@ -3720,8 +4120,17 @@ fn launch_argv_with_agent_team(
             args.push("--tmux".into());
         }
     }
-    if options.tool == Tool::Codex && options.yolo {
+    if matches!(options.tool, Tool::Codex | Tool::Traex) && options.yolo {
         args.push("--yolo".into());
+    } else if options.tool.supports_yolo() && options.permission.is_some() {
+        args.push("--no-yolo".into());
+        args.extend(
+            options
+                .mode()
+                .flags(options.tool)
+                .iter()
+                .map(|s| s.to_string()),
+        );
     } else {
         // agent-team otherwise defaults Team to YOLO, which conflicts with
         // Codex's automatic reviewer flag. Select auto explicitly for every
@@ -3750,10 +4159,16 @@ fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
                 .then(|| saved.options(&MenuOptions::default())),
         );
     }
+    let mode = default_permission();
     Ok(launch_tools()
         .find(|tool| tool.available())
         .map(|tool| MenuOptions {
             tool,
+            yolo: tool.supports_yolo() && mode == LaunchMode::Yolo,
+            permission: tool
+                .supports_yolo()
+                .then_some(mode)
+                .and_then(LaunchMode::extra),
             ..MenuOptions::default()
         }))
 }
@@ -3768,11 +4183,12 @@ const TOOL_CHOICES: [(Tool, char); 7] = [
     (Tool::Dsh, 'd'),
 ];
 
-fn launch_tools() -> impl Iterator<Item = Tool> {
+pub(crate) fn launch_tools() -> impl Iterator<Item = Tool> {
     TOOL_CHOICES.into_iter().map(|(tool, _)| tool)
 }
 
 fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, options: &MenuOptions) {
+    let mode = default_permission();
     let managed = options.launch_target != LaunchTarget::Agent;
     let mut found = false;
     for (tool, key) in TOOL_CHOICES {
@@ -3788,18 +4204,16 @@ fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, opti
             } else {
                 MenuOptions {
                     tool,
-                    yolo: if managed {
-                        tool == Tool::Codex
-                            || tool == Tool::Traex
-                                && options.launch_target == LaunchTarget::Executor
-                    } else {
-                        options.yolo
-                    },
+                    yolo: tool.supports_yolo() && mode == LaunchMode::Yolo,
+                    permission: tool
+                        .supports_yolo()
+                        .then_some(mode)
+                        .and_then(LaunchMode::extra),
                     no_fast: !managed && options.no_fast,
                     speed: (!managed).then_some(options.speed).flatten(),
                     preset: Preset::Single,
                     panes: false,
-                    scene: Scene::Daily,
+                    scene: None,
                     recommendation: None,
                     model: None,
                     effort: None,
@@ -3829,6 +4243,7 @@ pub(crate) fn direction_launch_available() -> bool {
 }
 
 pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
+    let mode = default_permission();
     let providers: Vec<_> = launch_tools()
         .filter(|tool| tool.available())
         .map(|tool| {
@@ -3837,18 +4252,22 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
                 "name": tool.label(),
                 "efforts": tool.efforts(),
                 "managed": tool.supports_direction(),
-                "executorVerifiedLaunch": tool == Tool::Codex
-                    || tool == Tool::Antigravity && crate::direction::verified_antigravity_launch(),
+                "agentSwitch": crate::direction::agent_switch::TARGETS.contains(&tool),
+                "executorVerifiedLaunch": crate::direction::verified_executor_startup(tool.name()),
                 "team": Preset::Team.available(tool),
                 "scenes": Scene::choices(tool).iter().map(|(scene, _)| scene).collect::<Vec<_>>(),
             });
+            if tool.supports_yolo() {
+                provider["defaultYolo"] = (mode == LaunchMode::Yolo).into();
+                provider["defaultPermission"] = serde_json::json!(mode);
+            }
             if tool == Tool::Dsh {
                 provider["customModel"] = false.into();
             }
             if tool == Tool::Codex {
                 provider["explicitLaunchSpeed"] = true.into();
             }
-            if tool == Tool::Traex {
+            if matches!(tool, Tool::Traex | Tool::Antigravity) {
                 provider["executorPermission"] = true.into();
             }
             provider
@@ -3858,7 +4277,9 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
         "providers": providers,
         "dispatchRouting": true,
         "executorLaunchProfile": true,
+        "agentSwitch": true,
         "directionExecutorDefaults": true,
+        "machineCliDefaults": crate::direction::cli_defaults::catalog(paths),
         "agentTeamDispatch": crate::direction::executor_defaults::capabilities(),
         "dispatchPolicy": crate::kanban::routing::Policy::load(paths).ok(),
         "recommendations": codex_radar_menu_recommendations().into_iter().filter_map(|entry| {
@@ -4334,13 +4755,14 @@ fn execute_action(
         ActionCommand::NewDirection | ActionCommand::NewSubdirection => {
             let target = if matches!(action.command, ActionCommand::NewSubdirection) {
                 if context.direction.is_none() {
-                    return Err(tr("Choose a Workbench Owner", "请选择一个工作台负责人").into());
+                    return Err(tr("Choose a Workbench Agent", "请选择一个工作台智能体").into());
                 }
                 LaunchTarget::Executor
             } else {
                 LaunchTarget::Direction
             };
             let paths = Paths::discover()?;
+            let mut issue = None;
             let settings = if target == LaunchTarget::Executor {
                 let policy = crate::kanban::routing::Policy::load(&paths)?;
                 LaunchSettings::for_dispatch(
@@ -4348,16 +4770,9 @@ fn execute_action(
                     crate::kanban::DispatchTier::Terra,
                 )?
             } else {
-                LaunchSettings::load_for(&paths, target)?
-                    .filter(|saved| saved.direction_available().is_ok())
-                    .or_else(|| {
-                        let mut saved = LaunchSettings::load(&paths).ok().flatten()?;
-                        saved.scene = None;
-                        (saved.direction_available().is_ok()
-                            && saved.direction_argv("", "").is_ok())
-                        .then_some(saved)
-                    })
-                    .unwrap_or_else(LaunchSettings::installed_direction_default)
+                let selection = crate::direction::cli_defaults::current_owner(&paths, None)?;
+                issue = selection.issue();
+                selection.profile
             };
             let settings = if target == LaunchTarget::Executor {
                 settings.for_executor_launch()
@@ -4370,6 +4785,7 @@ fn execute_action(
                 dispatch_auto: target == LaunchTarget::Executor,
                 ..options.clone()
             });
+            next.launch_error = issue;
             if target == LaunchTarget::Executor {
                 next.dispatch_tier = None;
             }
@@ -4401,7 +4817,7 @@ fn execute_action(
                         context
                             .direction
                             .clone()
-                            .ok_or(tr("Choose a Workbench Owner", "请选择一个工作台负责人"))?,
+                            .ok_or(tr("Choose a Workbench Agent", "请选择一个工作台智能体"))?,
                     ))
                 } else {
                     None
@@ -4471,8 +4887,8 @@ struct DirectionPrompt {
 impl DirectionPrompt {
     fn show(&self) -> Result<()> {
         let label = match (&self.executor, &self.name) {
-            (None, _) => tr("Owner name:", "负责人名称："),
-            (Some(_), None) => tr("Executor name:", "执行者名称："),
+            (None, _) => tr("Session name:", "会话名称："),
+            (Some(_), None) => tr("Agent name:", "智能体名称："),
             (Some(_), Some(_)) => tr("Initial task (optional):", "初始目标（可选）："),
         };
         show_launch_prompt(&self.pane, &self.client, label, "direction-prompt", self)
@@ -4598,7 +5014,16 @@ pub fn submit_direction_prompt(paths: &Paths, buffer: &str, request: &str) -> Re
             None,
             None,
         ),
-        None => crate::direction::create(paths, &server, &input, prompt.profile.as_ref()),
+        None => crate::direction::create(
+            paths,
+            &server,
+            &input,
+            prompt.profile.as_ref(),
+            None,
+            None,
+            None,
+        )
+        .map(|created| created.pane),
     };
     let pane = match created {
         Ok(pane) => pane,
@@ -4915,6 +5340,138 @@ mod tests {
     }
 
     #[test]
+    fn agy_startup_mode_is_distinct_from_tool_approval() {
+        for (mode, expected) in [
+            ("accept-edits", Some("accept-edits")),
+            ("plan", Some("plan")),
+            ("auto", Some("auto")),
+            ("", Some("default")),
+            ("yolo", None),
+            ("unrecognized", None),
+        ] {
+            let settings =
+                serde_json::json!({"agentMode": mode, "toolPermission": "always-proceed"});
+            assert_eq!(
+                agy_configured_mode(settings.to_string().as_bytes()),
+                expected
+            );
+        }
+        assert_eq!(
+            agy_configured_mode(br#"{"toolPermission":"always-proceed"}"#),
+            None
+        );
+        assert_eq!(agy_configured_mode(b"{"), None);
+    }
+
+    #[test]
+    fn explicit_approval_modes_override_machine_bypass() {
+        for tool in [Tool::Codex, Tool::Traex, Tool::Antigravity] {
+            for mode in [LaunchMode::Ask, LaunchMode::Auto, LaunchMode::Default] {
+                let profile = LaunchSettings {
+                    tool,
+                    permission: Some(mode),
+                    yolo: Some(true),
+                    ..Default::default()
+                }
+                .for_new_launch();
+                assert_eq!(profile.yolo, Some(false));
+                let argv =
+                    launch_argv_with_agent_team(&profile.options(&MenuOptions::default()), || {
+                        false
+                    })
+                    .unwrap();
+                assert!(
+                    !argv
+                        .iter()
+                        .any(|a| a == "--yolo" || a.starts_with("--dangerously-"))
+                );
+                for flag in mode.flags(tool) {
+                    assert!(argv.iter().any(|a| a == flag), "{argv:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_and_managed_launches_share_permissions_and_allow_a_one_time_override() {
+        for (tool, flag) in [
+            (Tool::Codex, "--yolo"),
+            (Tool::Traex, "--dangerously-bypass-approvals-and-sandbox"),
+            (Tool::Antigravity, "--dangerously-skip-permissions"),
+        ] {
+            let profile = LaunchSettings::new_direction_cli(tool);
+            assert_eq!(profile.yolo, Some(default_permission() == LaunchMode::Yolo));
+            for allowed in [true, false] {
+                let mut launch = profile.clone();
+                launch.yolo = Some(allowed);
+                launch.permission = None;
+                let options = launch.for_new_launch().options(&MenuOptions::default());
+                let quick = launch_argv_with_agent_team(&options, || false).unwrap();
+                assert_eq!(quick.iter().any(|arg| arg == flag), allowed);
+                let managed = LaunchSettings::from_options(&MenuOptions {
+                    launch_target: LaunchTarget::Executor,
+                    ..options
+                })
+                .for_executor_launch();
+                assert_eq!(managed.yolo, Some(allowed));
+                if tool != Tool::Antigravity {
+                    let argv = managed.direction_argv("", "prompt").unwrap();
+                    assert_eq!(argv.iter().any(|arg| arg == flag), allowed);
+                } else if cfg!(target_os = "linux") {
+                    assert_eq!(
+                        managed.native_antigravity_permission() == Some("yolo"),
+                        allowed
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn agy_defaults_to_yolo_and_other_providers_remain_rejected() {
+        for (input, permission) in [
+            (r#"{"tool":"antigravity"}"#, Some("auto")),
+            (r#"{"tool":"antigravity","yolo":false}"#, None),
+            (r#"{"tool":"antigravity","yolo":true}"#, Some("auto")),
+        ] {
+            let profile: LaunchSettings = serde_json::from_str(input).unwrap();
+            let profile = profile.for_executor_launch();
+            assert_eq!(profile.executor_live_permission(), permission);
+            assert!(profile.direction_argv("", "").is_ok());
+        }
+        let dsh: LaunchSettings = serde_json::from_str(r#"{"tool":"dsh","yolo":true}"#).unwrap();
+        assert!(dsh.direction_argv("", "").is_err());
+
+        let menu = MenuOptions {
+            tool: Tool::Antigravity,
+            launch_target: LaunchTarget::Executor,
+            yolo: true,
+            ..MenuOptions::default()
+        };
+        assert!(menu.route().contains("--yolo"));
+        assert_eq!(LaunchSettings::from_options(&menu).yolo, Some(true));
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: directory.path().join("config"),
+            state_dir: directory.path().join("state"),
+            cache_dir: directory.path().join("cache"),
+            runtime_dir: directory.path().join("runtime"),
+        };
+        LaunchSettings::from_options(&menu).remember_direction_launch(&paths, true);
+        let saved: LaunchSettings = serde_json::from_slice(
+            &std::fs::read(
+                paths
+                    .state_dir
+                    .join(format!("{}.json", LaunchTarget::Executor.state_file())),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.tool, Tool::Antigravity);
+        assert_eq!(saved.yolo, Some(true));
+    }
+
+    #[test]
     fn trae_executors_default_to_native_yolo_unless_explicitly_disabled() {
         let native = "--dangerously-bypass-approvals-and-sandbox";
         for (input, expected) in [
@@ -5002,7 +5559,7 @@ mod tests {
     }
 
     #[test]
-    fn non_codex_launches_keep_their_existing_automatic_approval_flags() {
+    fn other_tools_keep_automatic_approval_and_traex_supports_yolo() {
         for tool in [Tool::Claude, Tool::Traex, Tool::Opencode] {
             for preset in [Preset::Single, Preset::Team] {
                 for panes in [false, true] {
@@ -5016,6 +5573,18 @@ mod tests {
                     })
                     .unwrap();
                     assert_eq!(args.contains(&"--tmux".into()), panes && preset.is_team());
+                    if tool == Tool::Traex {
+                        if preset.is_team() {
+                            assert!(args.contains(&"--yolo".into()));
+                        } else {
+                            assert_eq!(args[0], "traex");
+                            assert!(
+                                args.contains(&"--dangerously-bypass-approvals-and-sandbox".into())
+                            );
+                        }
+                        assert!(!args.contains(&"--permission-mode".into()));
+                        continue;
+                    }
                     assert!(args.contains(&"--no-yolo".into()));
                     assert!(!args.contains(&"--yolo".into()));
                     assert!(!args.contains(&"--no-fast".into()));
@@ -5037,7 +5606,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_preferences_default_safely_and_persist_atomically() {
+    fn codex_speed_preferences_persist_atomically() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let paths = Paths {
@@ -5046,16 +5615,14 @@ mod tests {
             cache_dir: directory.path().join("cache"),
             runtime_dir: directory.path().join("runtime"),
         };
-        assert!(!CodexPermissionPreference::load(&paths).unwrap());
         assert_eq!(CodexFastPreference::load(&paths).unwrap().speed, None);
-        CodexPermissionPreference::save(&paths, true).unwrap();
         CodexFastPreference::save(&paths, CodexSpeed::Ultrafast).unwrap();
-        assert!(CodexPermissionPreference::load(&paths).unwrap());
         assert_eq!(
             CodexFastPreference::load(&paths).unwrap().speed,
             Some(CodexSpeed::Ultrafast)
         );
-        for name in ["codex-menu-permission.json", "codex-menu-fast.json"] {
+        {
+            let name = "codex-menu-fast.json";
             assert_eq!(
                 std::fs::metadata(paths.state_dir.join(name))
                     .unwrap()
@@ -5065,9 +5632,7 @@ mod tests {
                 0o600
             );
         }
-        CodexPermissionPreference::save(&paths, false).unwrap();
         CodexFastPreference::save(&paths, CodexSpeed::Fast).unwrap();
-        assert!(!CodexPermissionPreference::load(&paths).unwrap());
         assert_eq!(
             CodexFastPreference::load(&paths).unwrap().speed,
             Some(CodexSpeed::Fast)
@@ -5097,7 +5662,7 @@ mod tests {
             .find(|action| action.id == "permission:toggle")
             .unwrap();
         assert_eq!(permission.key, 'p');
-        assert!(permission.label.contains("Auto approval"));
+        assert!(permission.label.contains("CLI default"));
         let speed_choices: Vec<_> = choices
             .iter()
             .filter(|action| action.id.starts_with("speed:"))
@@ -5156,7 +5721,7 @@ mod tests {
         ));
         let options = MenuOptions {
             tool: Tool::Codex,
-            scene: Scene::Computer,
+            scene: Some(Scene::Computer),
             preset: Preset::Team,
             panes: true,
             recommendation: Some("daily-development-a1b2c3d4".into()),
@@ -5299,7 +5864,7 @@ mod tests {
                 let args = launch_with_team(&MenuOptions {
                     tool,
                     preset,
-                    scene: Scene::Hard,
+                    scene: Some(Scene::Hard),
                     ..Default::default()
                 })
                 .unwrap();
@@ -5480,7 +6045,13 @@ mod tests {
                 .filter(|action| action.id != "back")
                 .map(|action| action.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Owner", "Agent", "Pane", "Window", "Session"]
+            [
+                "New session with Agent",
+                "Agent",
+                "Pane",
+                "Window",
+                "Session"
+            ]
         );
         let (_, agents) = actions(
             StatusMenuKind::Menu,

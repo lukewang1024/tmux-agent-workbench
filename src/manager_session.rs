@@ -110,7 +110,7 @@ fn state_path(paths: &Paths) -> PathBuf {
 }
 
 fn load(paths: &Paths) -> io::Result<ManagerState> {
-    match fs::read(state_path(paths)) {
+    match crate::state_db::read(state_path(paths)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ManagerState::default()),
         Err(error) => Err(error),
@@ -120,6 +120,9 @@ fn load(paths: &Paths) -> io::Result<ManagerState> {
 fn save(paths: &Paths, state: &ManagerState) -> io::Result<()> {
     let dir = manager_dir(paths);
     private_dir(&dir)?;
+    if crate::state_db::save(&state_path(paths), &serde_json::to_vec(state)?)? {
+        return Ok(());
+    }
     let temp = dir.join(format!(".state-{}.tmp", Uuid::new_v4()));
     let result = (|| {
         let mut file = OpenOptions::new()

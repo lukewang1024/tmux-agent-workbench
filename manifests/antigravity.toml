@@ -49,6 +49,14 @@ visible = "working"
 matcher = { line_regex = { value = '^\s*[\x{2801}-\x{28ff}✶✻].*\b(?:esc|Esc) to (?:interrupt|cancel)\b' } }
 
 [[rules]]
+id = "agy-idle-background"
+priority = 110
+state = "idle"
+region = "bottom_lines"
+visible = "idle"
+matcher = { regex = { value = '(?m)^─{8,}�?[ \t]*\n>[^\n]*(?:\n[^─\n]*){0,4}\n─{8,}�?[ \t]*\n(?: {2}● \[\d{2}:\d{2}:\d{2}\] \S[^\n]* running[ \t]*\n)+─{8,}�?[ \t]*\n\? for shortcuts[ \t]{2,}[^\n]* · \d+ task\(s\) · /tasks[ \t]*(?:\n[ \t]*)*\z' } }
+
+[[rules]]
 id = "agy-idle"
 priority = 100
 state = "idle"

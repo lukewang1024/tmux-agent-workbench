@@ -7,7 +7,8 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { antigravityAuthentication, claudeAuthentication, localDeliver, localReadback, terminalReadback } from '../executor-readback.mjs';
+import { antigravityAuthentication, claudeAuthentication, localDeliver, localReadback, openCodeModelMatches, openCodeSwitchAvailable, terminalReadback,
+  traexLoginStatus } from '../executor-readback.mjs';
 
 const line = '──────────────────────────';
 
@@ -20,6 +21,34 @@ test('terminal startup readback preserves unknown fields and rejects overlays', 
   assert.equal(terminalReadback('claude', { text: 'Accessing workspace:\n❯ No, exit', cursor: 1, x: 1 }).inputReady, false);
   assert.equal(terminalReadback('claude', { ...screen, text: screen.text.replace('❯', '❯ draft'), x: 7 }).inputReady, false);
   assert.equal(terminalReadback('claude', { ...screen, text: screen.text.replace(line, 'Not logged in · run /login\n' + line), cursor: 3 }).authenticated, false);
+});
+
+test('OpenCode switch resolves a native model label only when the model is unambiguous', () => {
+  const row = (providerID, id, name) => providerID + '/' + id + '\n'
+    + JSON.stringify({ providerID, id, name, api: { id } }, null, 2);
+  const stdout = row('local', 'model-v2', 'Fixture model');
+  assert.deepEqual(openCodeModelMatches(stdout, 'Fixture model Provider Name'), ['local/model-v2']);
+  assert.deepEqual(openCodeModelMatches(stdout, 'local/model-v2'), ['local/model-v2']);
+  assert.deepEqual(openCodeModelMatches(stdout, 'Unverified model'), []);
+  assert.deepEqual(openCodeModelMatches(stdout + '\n' + row('second', 'v2', 'Fixture model'), 'Fixture model Provider Name'),
+    ['local/model-v2', 'second/v2']);
+});
+
+test('OpenCode model listings require independent provider credential evidence', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'wb-switch-opencode-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const executable = join(root, 'opencode');
+  await writeFile(executable, `#!/usr/bin/env node
+const [command, action] = process.argv.slice(2);
+if (command === 'models') console.log('local/model');
+if (action === 'paths') console.log('data    ' + process.cwd() + '\\ncache   ' + process.cwd());
+if (action === 'config') console.log(JSON.stringify({ provider: { local: { options: { apiKey: process.env.WB_FIXTURE_CREDENTIAL } } } }));
+`, { mode: 0o700 });
+  const env = { PATH: root + ':' + process.env.PATH };
+  assert.equal(await openCodeSwitchAvailable(root, env), false);
+  assert.equal(await openCodeSwitchAvailable(root, { ...env, WB_FIXTURE_CREDENTIAL: 'fixture-only' }), true);
+  await writeFile(join(root, 'auth.json'), '{"local":{"type":"api","key":"fixture-only"}}', { mode: 0o600 });
+  assert.equal(await openCodeSwitchAvailable(root, env), true);
 });
 
 test('TraeX first screen reads only the verified idle placeholder and footer', () => {
@@ -44,6 +73,14 @@ test('TraeX current footer verifies the model and effort without accepting a dra
     inputReady: true, model: 'DeepSeek-V4.1-Flash-1214', effort: 'medium', permission: 'default', authenticated: null,
   });
   assert.equal(terminalReadback('traex', { text: text.replace('Explain this codebase', 'My draft'), cursor: 4, x: 10 }).inputReady, false);
+});
+
+test('TraeX 0.225 verifies the localized login only on success', () => {
+  assert.equal(traexLoginStatus('已保存 TRAE 登录。', true), true);
+  assert.equal(traexLoginStatus('已保存 TRAE 登录。', false), null);
+  assert.equal(traexLoginStatus('Not logged in.\n已保存 TRAE 登录。', true), false);
+  assert.equal(traexLoginStatus('Warning: 已保存 TRAE 登录。', true), null);
+  assert.equal(traexLoginStatus('Logged in using the configured account', true), true);
 });
 
 test('Claude authentication checks the launched process environment', { skip: process.platform !== 'linux' }, async (t) => {

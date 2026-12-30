@@ -5,11 +5,11 @@ import time
 
 
 @contextmanager
-def running_daemon(core, env):
+def running_daemon(core, env, *, stderr=None):
     # `daemon ensure` detaches the process; `daemon stop` only acknowledges
     # shutdown. Own the process and reap it before removing its workspace.
     daemon = subprocess.Popen([core, 'daemon', 'run'], env=env,
-                              stdout=subprocess.DEVNULL)
+                              stdout=subprocess.DEVNULL, stderr=stderr)
     try:
         deadline = time.monotonic() + 10
         while True:

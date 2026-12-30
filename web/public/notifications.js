@@ -1,5 +1,5 @@
 import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
-import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { button, glyph, make, systemMessageCard } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const completionKey = (node, id, pane) => JSON.stringify([node, id, pane]);
 const toastDuration = 7000;
@@ -56,6 +56,10 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   const bannerTitle = byId('notification-title');
   const announcement = byId('notification-announcement');
   const bannerContext = byId('notification-context');
+  const bannerBody = byId('notification-body');
+  const bannerQuote = byId('notification-quote');
+  const bannerReason = byId('notification-reason');
+  const bannerNodes = byId('notification-nodes');
   const bannerIcon = byId('notification-icon');
   const bannerAction = byId('notification-action');
   const secondary = byId('notification-secondary');
@@ -68,11 +72,15 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   let timeout;
   let issues = [];
   let issueSignature;
-  let minimized = false;
+  let issuesDismissed = false;
   let paused = false;
   let preferredIssue;
+  let nodeStatuses = [];
+  let nodeNotice;
+  let announcedNodeNotice;
+  const dismissedNodes = new Map();
 
-  const canPresent = (item) => Boolean(item && (item.feedback || items.get(item.key) === item));
+  const canPresent = (item) => Boolean(item && (item === nodeNotice || item.feedback || items.get(item.key) === item));
 
   function renderVisibility() { banner.hidden = !current || sheet.isOpen || paused; }
 
@@ -82,14 +90,36 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     control.disabled = Boolean(action?.disabled);
   }
 
+  function paintText(element, value) {
+    element.hidden = !value;
+    if (element.textContent !== (value || '')) element.textContent = value || '';
+  }
+
   function present(item) {
     clearTimeout(timeout);
     const previousFocus = banner.contains(document.activeElement) ? document.activeElement : null;
     current = item;
     renderVisibility();
+    const issue = Boolean(item?.issue);
+    const nodes = item?.nodes;
+    systemMessageCard(banner, issue ? 'warning' : nodes ? 'compact' : null);
+    banner.toggleAttribute('data-issue', issue);
+    banner.toggleAttribute('data-node-status', Boolean(nodes));
+    paintText(bannerContext, issue && item.source);
+    paintText(bannerQuote, issue && item.message);
+    paintText(bannerReason, issue && item.reason);
+    bannerNodes.hidden = !nodes;
+    bannerNodes.replaceChildren(...(nodes || []).map(({ name, status }) => {
+      const line = make('li');
+      line.append(make('strong', '', name), make('span', '', status));
+      return line;
+    }));
+    bannerBody.hidden = !nodes && (!issue || (!item.message && !item.reason));
+    const dismissLabel = t(nodes ? 'dismissNodeStatus' : 'dismissNotification');
+    dismiss.setAttribute('aria-label', dismissLabel);
+    dismiss.dataset.tooltip = dismissLabel;
     if (!item) {
       bannerTitle.textContent = '';
-      bannerContext.textContent = '';
       announcement.textContent = '';
       if (previousFocus) {
         const fallback = trigger.getClientRects().length ? trigger : byId('detail-name');
@@ -97,32 +127,40 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
       }
       return;
     }
-    const compact = item.issue && minimized;
-    banner.toggleAttribute('data-issue', Boolean(item.issue));
-    banner.toggleAttribute('data-compact', Boolean(compact));
-    if (item.issue) bannerTitle.removeAttribute('role');
+    if (issue || nodes) bannerTitle.removeAttribute('role');
     else bannerTitle.setAttribute('role', 'status');
-    const title = compact ? t('chatNeedsAttention') : item.title;
-    if (bannerTitle.textContent !== title) bannerTitle.textContent = title;
-    const spoken = !item.issue ? '' : !compact && item.detail ? item.detail + '. ' + title : title;
+    if (bannerTitle.textContent !== item.title) bannerTitle.textContent = item.title;
+    const spoken = issue ? [item.title, item.source].filter(Boolean).join('. ')
+      : nodes && item !== announcedNodeNotice
+        ? [item.title, ...nodes.map(({ name, status }) => name + ' ' + status)].join('. ') : '';
+    if (nodes) announcedNodeNotice = item;
     if (announcement.textContent !== spoken) announcement.textContent = spoken;
-    bannerContext.hidden = compact || !item.issue || !item.detail;
-    if (bannerContext.textContent !== (item.detail || '')) bannerContext.textContent = item.detail || '';
     bannerIcon.replaceChildren(glyph(item.icon || 'bell'));
-    paintAction(bannerAction, compact ? null : item.issue ? item.actions[0]
+    paintAction(bannerAction, issue ? item.actions[0]
       : item.action && { label: item.actionLabel, disabled: item.busy });
-    paintAction(secondary, !compact && item.issue && item.actions[1]);
-    paintAction(issueList, item.issue && { label: t('chatViewIssues', { count: issues.length }) });
-    dismiss.hidden = compact || Boolean(item.required && !item.issue);
-    dismiss.setAttribute('aria-label', t(item.issue ? 'minimizeChatIssue' : 'dismissNotification'));
-    dismiss.dataset.tooltip = dismiss.getAttribute('aria-label');
+    paintAction(secondary, issue && item.actions[1]);
+    paintAction(issueList, issue && { label: t('chatViewIssues', { count: issues.length }) });
+    dismiss.hidden = Boolean(item.required && !issue);
     if (previousFocus && (previousFocus.hidden || previousFocus.disabled)) {
-      [issueList, bannerAction, secondary, dismiss].find((control) => !control.hidden && !control.disabled)?.focus();
+      [issueList, bannerAction, secondary, dismiss].find((control) => !control.hidden && !control.disabled)?.focus({ preventScroll: true });
     }
-    if (!item.required) timeout = setTimeout(showNext, toastDuration);
+    if (!item.required && !nodes) timeout = setTimeout(showNext, toastDuration);
   }
 
-  function showNext() { present(pending.shift()); }
+  function showNext() {
+    const restore = current?.urgent;
+    present(pending.shift() || nodeNotice);
+    if (restore) render();
+  }
+
+  function updateNodeNotice() {
+    const nodes = nodeStatuses.filter(({ id, status }) => dismissedNodes.get(id) !== status);
+    const previous = nodeNotice?.nodes || [];
+    if (nodes.length === previous.length && nodes.every(({ id, name, status }, index) =>
+      id === previous[index].id && name === previous[index].name && status === previous[index].status)) return;
+    nodeNotice = nodes.length ? { title: t('nodeStatusToast'), nodes } : undefined;
+    if (!current || current.nodes) render();
+  }
 
   function activate(item) {
     if (!item?.action || item.busy || items.get(item.key) !== item) return;
@@ -137,14 +175,26 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     action.run(trigger);
   }
 
+  function revealIssue(key) {
+    const item = items.get(key);
+    if (!item?.issue) return false;
+    sheet.close();
+    preferredIssue = key;
+    issuesDismissed = false;
+    present(item);
+    return true;
+  }
+
   function render() {
     const update = items.get(updateKey);
     const notices = [...items.values()].filter((item) => item !== update).reverse();
-    const required = items.get(preferredIssue) || items.get(issues[0]) || notices.find((item) => item.required);
-    if (required && current !== required) {
-      if (canPresent(current) && !current.required) pending.unshift(current);
+    trigger.toggleAttribute('data-chat-issues', Boolean(issues.length));
+    const required = (!issuesDismissed && (items.get(preferredIssue) || items.get(issues[0])))
+      || notices.find((item) => item.required && !item.issue);
+    if (required && current !== required && !current?.urgent) {
+      if (canPresent(current) && !current.required && !current.nodes) pending.unshift(current);
       present(required);
-    } else if (!canPresent(current)) showNext();
+    } else if (!canPresent(current) || (current?.nodes && pending.length)) showNext();
     else if (required?.issue && current === required) present(current);
     badge.hidden = !notices.length;
     badge.textContent = notices.length <= 99 ? String(notices.length) : '99+';
@@ -157,15 +207,27 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     list.replaceChildren(...notices.map((item, position) => {
       if (item.issue) {
         const row = make('section', 'notification-issue');
-        row.append(make('strong', '', item.detail), make('p', '', item.title));
-        const actions = make('div', 'notification-actions');
         const id = 'notification-issue-' + position;
-        row.firstElementChild.id = id;
+        const heading = make('h3', '', item.title);
+        const source = make('p', 'notification-context', item.source);
+        heading.id = id;
+        source.id = id + '-source';
+        row.setAttribute('aria-labelledby', id);
+        row.append(heading, source);
+        if (item.message) row.append(make('blockquote', 'chat-quote notification-quote', item.message));
+        if (item.reason) row.append(make('p', 'notification-reason', item.reason));
+        const actions = make('div', 'notification-actions');
+        const show = button(t('chatShowIssue'), 'plain', () => {
+          if (revealIssue(item.key)) dismiss.focus({ preventScroll: true });
+        });
+        show.dataset.issueAction = item.key + '/show';
+        show.setAttribute('aria-describedby', id + ' ' + source.id);
+        actions.append(show);
         item.actions.forEach((action, index) => {
           const control = button(action.label, 'plain', (event) => activateIssue(item, index, event.currentTarget));
           control.disabled = Boolean(action.disabled);
           control.dataset.issueAction = item.key + '/' + index;
-          control.setAttribute('aria-describedby', id);
+          control.setAttribute('aria-describedby', source.id);
           actions.append(control);
         });
         row.append(actions);
@@ -181,8 +243,11 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
       if (item.action) row.append(glyph('next'));
       return row;
     }));
-    if (focused) [...list.querySelectorAll('[data-issue-action]')].find((control) =>
-      control.dataset.issueAction === focused && !control.disabled)?.focus({ preventScroll: true });
+    if (focused) {
+      const control = [...list.querySelectorAll('[data-issue-action]')].find((button) =>
+        button.dataset.issueAction === focused && !button.disabled);
+      (control || byId('notification-heading')).focus({ preventScroll: true });
+    }
     if (!notices.length) list.append(make('p', 'empty', t('noNotifications')));
   }
 
@@ -215,9 +280,19 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   });
   updateTrigger.addEventListener('click', () => activate(items.get(updateKey)));
   dismiss.addEventListener('click', () => {
-    if (!current?.issue) return showNext();
-    minimized = true;
-    present(current);
+    if (current?.nodes) {
+      for (const { id, status } of current.nodes) dismissedNodes.set(id, status);
+      updateNodeNotice();
+      return;
+    }
+    if (current?.issue) issuesDismissed = true;
+    showNext();
+  });
+  banner.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !(current?.issue || current?.nodes)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dismiss.click();
   });
   clear.addEventListener('click', () => {
     for (const item of items.values()) if (canClear(item)) drop(item.key);
@@ -226,12 +301,13 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   render();
   return {
     setIssues(next) {
-      const signature = JSON.stringify(next.map(({ key, title, detail, actions }) =>
-        [key, title, detail, actions.map(({ label, disabled }) => [label, disabled])]));
+      // Delivery text belongs to its immutable request ID.
+      const signature = JSON.stringify(next.map(({ key, title, source, reason, target, actions }) =>
+        [key, title, source, reason, target, actions.map(({ label, disabled }) => [label, disabled])]));
       if (signature === issueSignature) return;
       issueSignature = signature;
       if (next.some(({ key }) => !items.has(key))) {
-        minimized = false;
+        issuesDismissed = false;
         preferredIssue = undefined;
       }
       for (const key of issues) drop(key);
@@ -240,12 +316,13 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
       for (const item of next) insert({ ...item, issue: true, required: true, icon: 'bell' });
       render();
     },
-    revealIssue(key) {
-      const item = items.get(key);
-      if (!item?.issue) return;
-      preferredIssue = key;
-      minimized = false;
-      present(item);
+    revealIssue,
+    setNodeStatuses(next) {
+      nodeStatuses = next;
+      for (const [id, status] of dismissedNodes) {
+        if (!next.some((node) => node.id === id && node.status === status)) dismissedNodes.delete(id);
+      }
+      updateNodeNotice();
     },
     pause(value) { paused = value; renderVisibility(); },
     setAppUpdate(version) {
@@ -256,12 +333,17 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
           actionLabel: t('reloadApp'), action: reloadApp });
       }
     },
-    feedback(title) {
+    feedback(title, urgent = false) {
+      if (urgent && title) {
+        if (current && !current.required && !current.nodes && !current.urgent) pending.unshift(current);
+        present({ title, feedback: true, urgent: true });
+        return;
+      }
       if (!title || current?.title === title || pending.some((notice) => notice.title === title)) return;
       const queued = pending.filter((notice) => notice.feedback);
       if (queued.length >= feedbackLimit) pending.splice(pending.indexOf(queued[0]), 1);
       pending.push({ title, feedback: true });
-      if (!current) showNext();
+      if (!current || current.nodes) showNext();
     },
     observeAgents(nodes) {
       const { added, removed } = completions.observe(nodes);
@@ -279,8 +361,11 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
       completions.reset();
       issues = [];
       issueSignature = undefined;
-      minimized = false;
+      issuesDismissed = false;
       preferredIssue = undefined;
+      nodeStatuses = [];
+      nodeNotice = announcedNodeNotice = undefined;
+      dismissedNodes.clear();
       for (const item of items.values()) if (!item.public) drop(item.key);
       pending = pending.filter((notice) => !notice.feedback);
       if (current?.feedback) present();

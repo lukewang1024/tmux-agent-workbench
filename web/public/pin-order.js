@@ -26,18 +26,38 @@ function sameNodeRows(row, rack) {
 
 function pinParts(row) {
   const parts = [row];
+  if (!row.dataset.pinKey) return parts;
   for (let member = row.nextElementSibling; member?.dataset.pinMember === row.dataset.pinKey; member = member.nextElementSibling) {
     parts.push(member);
   }
   return parts;
 }
 
-export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
+export function mountPinOrder(root, { onMove, onCancel, onMenu, onFolder, onPin }) {
   let drag;
   let suppressClick = false;
 
   function pointAt(hit, y) {
-    if (hit?.closest('.pinned-records') !== drag.rack) return null;
+    if (drag.row.dataset.folderSource && !drag.row.dataset.pinKey && onPin) {
+      const rack = hit?.closest('.pinned-records');
+      if (rack && root.contains(rack) && ['agents/all', 'agents/' + drag.row.dataset.pinNode].includes(rack.dataset.pinnedFor)) {
+        const row = hit.closest('[data-pin-key]');
+        if (row && row.dataset.pinNode !== drag.row.dataset.pinNode) return null;
+        return { pin: true, row, line: row || rack, before: row && y < row.getBoundingClientRect().top + row.offsetHeight / 2 };
+      }
+    }
+    const folder = drag.row.dataset.folderSource && hit?.closest('[data-agent-folder]');
+    if (folder && root.contains(folder) && onFolder) {
+      const machine = folder.closest('[data-folder-node]')?.dataset.folderNode;
+      if (machine && machine !== drag.row.dataset.pinNode) return null;
+      const row = hit.closest('[data-folder-source]');
+      if (row) {
+        if (row === drag.row || row.dataset.pinNode !== drag.row.dataset.pinNode) return null;
+        return { folder, row, line: row, before: y < row.getBoundingClientRect().top + row.offsetHeight / 2 };
+      }
+      return folder === drag.rack ? null : { folder, line: folder };
+    }
+    if (!drag.row.dataset.pinKey || hit?.closest('.pinned-records') !== drag.rack) return null;
     const part = hit.closest('[data-pin-key], [data-pin-member]');
     const index = drag.items.findIndex(({ parts }) => parts.includes(part));
     if (index < 0) return null;
@@ -53,7 +73,7 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
     if (drag.point?.line === point?.line && drag.point?.before === point?.before) return;
     if (drag.point) delete drag.point.line.dataset.pinDrop;
     drag.point = point;
-    if (point) point.line.dataset.pinDrop = point.before ? 'before' : 'after';
+    if (point) point.line.dataset.pinDrop = !point.row ? 'folder' : point.before ? 'before' : 'after';
   }
 
   function positionPreview() {
@@ -64,35 +84,52 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
 
   function draw(now) {
     drag.frame = null;
-    const { x, y, rack, list, heading, marker } = drag;
+    const { x, y, rack, scroller, heading, marker } = drag;
     const elapsed = Math.min(32, drag.lastFrame ? now - drag.lastFrame : 16);
     drag.lastFrame = now;
     positionPreview();
-    const bounds = rack.getBoundingClientRect();
-    const listBounds = list?.getBoundingClientRect();
-    const top = Math.max(bounds.top, listBounds?.top ?? 0, heading?.getBoundingClientRect().bottom ?? 0, 0);
-    const bottom = Math.min(bounds.bottom, listBounds?.bottom ?? window.innerHeight, window.innerHeight);
+    const viewport = scroller.getBoundingClientRect();
+    const viewportTop = Math.max(viewport.top, 0);
+    const viewportBottom = Math.min(viewport.bottom, window.innerHeight);
     let hit = document.elementFromPoint(x, y);
-    if (drag.moved && hit?.closest('.pinned-records') === rack) {
+    if (drag.moved && hit?.closest('.pinned-records') && root.contains(hit)) {
+      const title = heading?.getBoundingClientRect();
+      const top = title?.top <= viewportTop + 1 ? Math.max(viewportTop, title.bottom) : viewportTop;
       const fromTop = Math.max(0, y - top);
-      const depth = Math.max(0, edgeSize - (bottom - y)) - Math.max(0, edgeSize - fromTop);
+      const depth = Math.max(0, edgeSize - (viewportBottom - y)) - Math.max(0, edgeSize - fromTop);
       if (depth) {
-        const previous = rack.scrollTop;
-        rack.scrollTop += Math.sign(depth) * Math.max(1, Math.abs(depth) * elapsed / 48);
-        if (rack.scrollTop !== previous) {
+        const previous = scroller.scrollTop;
+        scroller.scrollTop += Math.sign(depth) * Math.max(1, Math.abs(depth) * elapsed / 48);
+        if (scroller.scrollTop !== previous) {
           hit = document.elementFromPoint(x, y);
           scheduleDraw();
         }
       }
     }
+    if (drag.moved && drag.row.dataset.folderSource && root.contains(hit) && !hit.closest('.pinned-list')) {
+      const bounds = root.getBoundingClientRect();
+      const edge = Math.max(bounds.top, viewport.bottom);
+      const depth = Math.max(0, edgeSize - (bounds.bottom - y)) - Math.max(0, edgeSize - (y - edge));
+      const previous = root.scrollTop;
+      if (depth) root.scrollTop += Math.sign(depth) * Math.max(1, Math.abs(depth) * elapsed / 48);
+      if (root.scrollTop !== previous) {
+        hit = document.elementFromPoint(x, y);
+        scheduleDraw();
+      }
+    }
     const point = pointAt(hit, y);
     mark(point);
-    marker.hidden = !point;
-    if (point) {
+    marker.hidden = !point?.row;
+    if (point?.row) {
       const line = point.line.getBoundingClientRect();
-      const left = bounds.left + rack.clientLeft + 4;
+      const region = point.folder || point.line.closest('.pinned-records');
+      const bounds = region.getBoundingClientRect();
+      const top = Math.max(point.folder ? viewport.bottom : viewportTop, bounds.top,
+        region.querySelector(':scope > .subheading')?.getBoundingClientRect().bottom ?? 0);
+      const bottom = Math.min(point.folder ? root.getBoundingClientRect().bottom : viewportBottom, bounds.bottom);
+      const left = bounds.left + region.clientLeft + 4;
       const at = point.before ? line.top : line.bottom - 3;
-      marker.style.width = Math.max(0, rack.clientWidth - 8) + 'px';
+      marker.style.width = Math.max(0, region.clientWidth - 8) + 'px';
       marker.style.transform = `translate3d(${left}px, ${Math.max(top, Math.min(at, bottom - 3))}px, 0)`;
     }
   }
@@ -115,13 +152,15 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
       marker.remove();
     }
     drag = null;
-    if (point) onMove(row, point.row, point.before);
+    if (point?.pin) onPin(row, point.row, point.before);
+    else if (point?.folder) onFolder(row, point.folder.dataset.agentFolder, point.row, point.before);
+    else if (point) onMove(row, point.row, point.before);
     else if (preview && repaint) onCancel();
   }
 
   function begin(grip, { clientX, clientY }) {
-    const row = grip?.closest('[data-pin-key]');
-    const rack = row?.closest('.pinned-records');
+    const row = grip?.closest('[data-pin-key], [data-row-drag]');
+    const rack = row?.closest('.pinned-records, [data-agent-folder]');
     if (drag || !rack) return false;
     grip.dataset.pinPressing = '';
     drag = { grip, row, rack, startX: clientX, startY: clientY, x: clientX, y: clientY };
@@ -150,7 +189,8 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
     const parts = pinParts(row);
     for (const part of parts) part.dataset.pinDragging = '';
     const items = sameNodeRows(row, rack).map((item) => ({ row: item, parts: pinParts(item) }));
-    Object.assign(drag, { preview, marker, parts, items, width, list: rack.closest('.list-content'),
+    Object.assign(drag, { preview, marker, parts, items, width,
+      scroller: rack.closest('.pinned-list') || root.querySelector('.pinned-list') || rack,
       heading: rack.querySelector(':scope > .subheading'),
       offsetX: startX - left - (rowWidth - width) / 2, offsetY: startY - top });
     positionPreview();
@@ -172,10 +212,11 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
 
   root.addEventListener('pointerdown', (event) => {
     if (event.pointerType === 'touch' || event.button !== 0 || !event.isPrimary) return;
-    const grip = event.target.closest('.pin-grip');
+    const grip = event.target.closest('.pin-grip, [data-row-drag]');
     if (!begin(grip, event)) return;
     drag.pointer = event.pointerId;
-    grip.setPointerCapture(event.pointerId);
+    // Keep ordinary clicks on the original button until a drag actually starts.
+    event.target.setPointerCapture(event.pointerId);
   });
   root.addEventListener('pointermove', (event) => {
     if (drag?.pointer !== event.pointerId) return;
@@ -207,7 +248,7 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
   root.addEventListener('touchstart', (event) => {
     if (event.touches.length !== 1) return;
     const contact = event.changedTouches[0];
-    if (!begin(event.target.closest('.pin-grip'), contact)) return;
+    if (!begin(event.target.closest('.pin-grip, [data-row-drag]'), contact)) return;
     drag.touch = contact.identifier;
     drag.hold = setTimeout(lift, holdMs);
   }, { passive: true });
@@ -227,7 +268,7 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
     }, { passive: false });
   }
   root.addEventListener('contextmenu', (event) => {
-    if (!event.target.closest('.pin-grip') || (event.button === 2 && drag?.touch === undefined && event.pointerType !== 'touch')) return;
+    if (!event.target.closest('.pin-grip, [data-row-drag]') || (event.button === 2 && drag?.touch === undefined && event.pointerType !== 'touch')) return;
     event.preventDefault();
     event.stopPropagation();
   }, true);
@@ -251,11 +292,24 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
       event.stopPropagation();
       return;
     }
-    const grip = event.target.closest('.pin-grip');
-    if (grip) onMenu(grip, adjacentMoves(grip));
+    const grip = event.target.closest('.pin-grip, [data-row-drag]');
+    if (grip?.matches('.pin-grip')) onMenu(grip, adjacentMoves(grip));
   }, true);
   root.addEventListener('keydown', (event) => {
-    if (drag || !event.target.matches('.pin-grip') || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+    if (drag || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+    const row = event.target.closest('[data-row-drag]');
+    if (row && event.altKey && event.target.matches('.record-open')) {
+      event.preventDefault();
+      const before = event.key === 'ArrowUp';
+      const folder = row.closest('[data-agent-folder]');
+      if (folder) {
+        const rows = [...folder.querySelectorAll('[data-row-drag]')].filter((peer) => peer.dataset.pinNode === row.dataset.pinNode);
+        const peer = rows[rows.indexOf(row) + (before ? -1 : 1)];
+        if (peer) onFolder(row, folder.dataset.agentFolder, peer, before);
+      } else adjacentMoves(row).find((move) => move.before === before)?.move();
+      return;
+    }
+    if (!event.target.matches('.pin-grip')) return;
     event.preventDefault();
     adjacentMoves(event.target).find(({ before }) => before === (event.key === 'ArrowUp'))?.move();
   });
@@ -272,7 +326,7 @@ export function mountPinOrder(root, { onMove, onCancel, onMenu }) {
   document.addEventListener('visibilitychange', () => { if (document.hidden) stop(false); });
 
   return {
-    get active() { return Boolean(drag?.preview); },
+    get active() { return Boolean(drag); },
     cancel() { stop(false, null, { repaint: false }); },
     bindGrip(grip) { grip.addEventListener('touchmove', touchMove, { passive: false }); },
   };

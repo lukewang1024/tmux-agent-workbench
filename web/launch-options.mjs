@@ -51,3 +51,9 @@ export function normalizeLaunchOptions(options) {
 }
 
 export const providerSupportsLaunch = (provider, target) => target === 'agent' || provider.managed;
+
+export const validOwnerDefaultsRevision = (revision) => Number.isInteger(revision) && revision >= 0 && revision <= 0xffffffff;
+export const validMachineDefaultsUpdate = ({ role, revision, cli, mode }) => validOwnerDefaultsRevision(revision)
+  && (role === 'permission' ? cli === undefined && ['default', 'ask', 'auto', 'yolo'].includes(mode)
+    : ['agent', 'owner', 'executor'].includes(role) && mode === undefined
+      && (cli === null || typeof cli === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(cli)));

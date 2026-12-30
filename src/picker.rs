@@ -292,6 +292,7 @@ fn glyph(state: DisplayState) -> &'static str {
         DisplayState::Blocked => "!",
         DisplayState::Done => "✓",
         DisplayState::Working => "●",
+        DisplayState::Background => "◐",
         DisplayState::Idle => "○",
         DisplayState::Unknown => "?",
     }

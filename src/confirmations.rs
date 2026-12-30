@@ -1,5 +1,4 @@
-//! One durable record is shared by a requester and the supervisors that can
-//! act on it. Resolutions are saved before being sent to any Agent.
+//! User decisions are saved before delivery to the requesting Agent.
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -124,6 +123,49 @@ fn clean_message(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
+// A detached call must also see outstanding answers from other local sockets.
+pub(crate) fn has_pending_task(paths: &Paths, task: u64) -> Result<bool, String> {
+    if let Some(boards) =
+        crate::state_db::confirmation_boards(&paths.state_dir).map_err(|e| e.to_string())?
+    {
+        for body in boards {
+            let board: BTreeMap<Uuid, Confirmation> =
+                serde_json::from_str(&body).map_err(|e| e.to_string())?;
+            if board
+                .values()
+                .any(|item| item.task_id == Some(task) && item.needs_attention())
+            {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let entries = match std::fs::read_dir(paths.state_dir.join("confirmations")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            continue;
+        }
+        let board: BTreeMap<Uuid, Confirmation> =
+            state_file::read(&entry.path().join("board.json"))?;
+        if board
+            .values()
+            .any(|item| item.task_id == Some(task) && item.needs_attention())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Board {
     pub fn new(paths: &Paths, server: &ServerIdentity) -> Self {
         Self {
@@ -198,6 +240,13 @@ impl Board {
         })
     }
 
+    pub(crate) fn has_open_for(&self, thread: Uuid) -> Result<bool, String> {
+        let id = thread.to_string();
+        Ok(self
+            .load()?
+            .values()
+            .any(|item| item.visible_to(&id) && item.needs_attention()))
+    }
     pub(crate) fn has_open_task_confirmation(&self, task: u64) -> Result<bool, String> {
         Ok(self
             .load()?
@@ -236,16 +285,32 @@ impl Board {
     }
 
     pub fn list(&self, thread: &str, resolved: bool, before: Option<Uuid>) -> Result<Page, String> {
+        self.page(Some(thread), resolved, before)
+    }
+    pub fn user_list(
+        &self,
+        thread: Option<Uuid>,
+        resolved: bool,
+        before: Option<Uuid>,
+    ) -> Result<Page, String> {
+        self.page(thread.map(|id| id.to_string()).as_deref(), resolved, before)
+    }
+    fn page(
+        &self,
+        thread: Option<&str>,
+        resolved: bool,
+        before: Option<Uuid>,
+    ) -> Result<Page, String> {
         let board = self.load()?;
         // Cursor time is immutable, even if the previous page changed status.
         let end = before
             .and_then(|id| board.get(&id))
-            .filter(|item| item.visible_to(thread))
+            .filter(|item| thread.is_none_or(|id| item.visible_to(id)))
             .map(|item| (item.created_at, item.id));
         let mut items: Vec<_> = board
             .into_values()
             .filter(|item| {
-                item.visible_to(thread)
+                thread.is_none_or(|id| item.visible_to(id))
                     && item.needs_attention() != resolved
                     && end.is_none_or(|limit| (item.created_at, item.id) < limit)
             })

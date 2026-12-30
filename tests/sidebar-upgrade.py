@@ -134,8 +134,13 @@ with tempfile.TemporaryDirectory(prefix='wb-upgrade-') as directory, ExitStack()
                                '#{pane_id}', 'sleep 120')
                 tmux(server, 'set-option', '-p', '-t', support, '@pane_role', 'sidebar')
             processes.enter_context(running_daemon(str(core), server['env']))
+            sidebar_core = core
+            if number == 2 and sys.platform.startswith('linux'):
+                sidebar_core = root / 'state/tmux-agent-workbench/deploy-backups/previous/old-daemon'
+                sidebar_core.parent.mkdir(parents=True)
+                shutil.copy2(core, sidebar_core)
             server['sidebar'] = tmux(server, 'split-window', '-d', '-b', '-h', '-f', '-l', '36',
-                                     '-t', main, '-P', '-F', '#{pane_id}', str(core), 'sidebar')
+                                     '-t', main, '-P', '-F', '#{pane_id}', str(sidebar_core), 'sidebar')
             tmux(server, 'set-option', '-p', '-t', server['sidebar'], '@pane_role', 'sidebar')
             wait_for(lambda: sidebar_ready(server), 'sidebar did not register its rendered generation')
             if number == 2:

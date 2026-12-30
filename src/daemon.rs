@@ -57,6 +57,8 @@ pub struct Status {
     pub ipc_peak_in_flight: u64,
     pub ipc_accepted: u64,
     pub ipc_slow: u64,
+    pub query_hits: u64,
+    pub query_misses: u64,
     pub detector_recoveries: u64,
 }
 
@@ -90,6 +92,7 @@ struct State {
     shared_surface: Arc<SharedSurfaceCache>,
     next_sidebar_surface: Instant,
     last_sidebar_sample: Option<Instant>,
+    pending_observation: Option<u64>,
 }
 
 struct SidebarRequest {
@@ -98,15 +101,9 @@ struct SidebarRequest {
     sampled_at: Instant,
 }
 
-struct CachedSharedSurface {
-    snapshot: Snapshot,
-    surface: crate::tmux::SurfaceInventory,
-    sampled_at: Instant,
-}
-
 #[derive(Default)]
 struct SharedSurfaceCache {
-    value: RwLock<Option<CachedSharedSurface>>,
+    value: RwLock<crate::query_cache::Slot<(Snapshot, crate::tmux::SurfaceInventory)>>,
     refresh_requested: AtomicBool,
 }
 
@@ -159,13 +156,12 @@ fn start_sidebar_worker(
                     surface.closed_directions.clone(),
                 ));
             }
-            if surface.sidebar.is_some() && request.sampled_at.elapsed() < Duration::from_secs(3) {
-                *output.value.write().expect("sidebar cache poisoned") =
-                    Some(CachedSharedSurface {
-                        snapshot: request.snapshot,
-                        surface,
-                        sampled_at: request.sampled_at,
-                    });
+            if surface.sidebar.is_some() {
+                output
+                    .value
+                    .write()
+                    .expect("sidebar cache poisoned")
+                    .publish(request.sampled_at, (request.snapshot, surface));
             }
         }
     });
@@ -179,9 +175,8 @@ fn cached_sidebar_surface(
         .value
         .read()
         .expect("sidebar cache poisoned")
-        .as_ref()
-        .filter(|cached| cached.sampled_at.elapsed() < Duration::from_secs(3))
-        .map(|cached| (cached.snapshot.clone(), cached.surface.clone()))
+        .snapshot()
+        .cloned()
 }
 
 #[derive(Default)]
@@ -386,6 +381,7 @@ pub fn serve(paths: &Paths, server: &ServerIdentity) -> Result<(), DaemonError> 
         shared_surface,
         next_sidebar_surface: Instant::now(),
         last_sidebar_sample: None,
+        pending_observation: None,
     }));
     if state
         .read()
@@ -477,7 +473,7 @@ fn serve_loop(
                         Duration::from_secs(1)
                     };
             }
-            update_snapshot(
+            if !update_snapshot(
                 &scan_state,
                 &scan_snapshot,
                 &scan_paths,
@@ -485,7 +481,12 @@ fn serve_loop(
                 &scan_sidebar_cache,
                 &scan_interactive_waiters,
                 &scan_metrics,
-            );
+            ) {
+                // Give the interactive writer the lock before resuming. Do
+                // not run title maintenance against an unpublished scan.
+                crate::compat::sleep(Duration::from_millis(50));
+                continue;
+            }
             let snapshot = scan_snapshot.read().expect("snapshot poisoned").clone();
             let (quiet, low_churn, attached, surface) = {
                 let state = scan_state.read().expect("state poisoned");
@@ -559,6 +560,7 @@ fn serve_loop(
                                     "direction.caller"
                                         | "direction.confirmation-participants"
                                         | "kanban.run"
+                                        | "kanban.recover-show"
                                 )
                                 .then(|| crate::ipc::peer_pid(&stream))
                                 .flatten();
@@ -595,7 +597,20 @@ fn serve_loop(
                 Err(error) => break 'serve Err(error.into()),
             }
         }
-        crate::compat::sleep(Duration::from_millis(50));
+        // Wake on IPC traffic immediately. Bound the idle wait for shutdown checks.
+        use std::os::fd::AsRawFd;
+        let mut event = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: event is valid for one pollfd and listener remains open.
+        if unsafe { libc::poll(&mut event, 1, 50) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                break Err(error.into());
+            }
+        }
     };
     shutdown.store(true, Ordering::Relaxed);
     let _ = scanner.join();
@@ -681,28 +696,39 @@ fn update_snapshot(
     sidebar_cache: &SharedSurfaceCache,
     interactive_waiters: &AtomicUsize,
     ipc_metrics: &IpcMetrics,
-) {
+) -> bool {
     let server_key = server.key.as_str();
     let mut state = state.write().expect("state poisoned");
     if interactive_waiters.load(Ordering::SeqCst) != 0 {
-        return;
+        return false;
     }
-    if sidebar_cache
-        .refresh_requested
-        .swap(false, Ordering::Relaxed)
-    {
-        state.detector.request_surface_refresh();
-    }
-    let config = state.config.clone();
-    let manifests = state.manifests.clone();
     let now = now_unix_ms();
-    state.detector.set_sampling_interruptible(true);
-    let sampled = state.detector.tick(&config, &manifests, now);
-    state.detector.set_sampling_interruptible(false);
-    if interactive_waiters.load(Ordering::SeqCst) != 0 {
-        return;
-    }
-    if sampled.is_ok() {
+    let observed_at = if let Some(sampled_at) = state.pending_observation.take() {
+        // Publish before starting more I/O. Use the detector's current state
+        // so a hook or acknowledgement that just ran cannot be overwritten.
+        // A task.title request may also have refreshed the targets meanwhile.
+        Some(sampled_at.max(state.snapshot.observed_at_unix_ms))
+    } else {
+        if sidebar_cache
+            .refresh_requested
+            .swap(false, Ordering::Relaxed)
+        {
+            state.detector.request_surface_refresh();
+        }
+        let config = state.config.clone();
+        let manifests = state.manifests.clone();
+        state.detector.set_sampling_interruptible(true);
+        let sampled = state.detector.tick(&config, &manifests, now);
+        state.detector.set_sampling_interruptible(false);
+        if interactive_waiters.load(Ordering::SeqCst) != 0 {
+            // Yield promptly without losing completed batches or restarting
+            // the entire scan on each request under sustained interaction.
+            state.pending_observation = sampled.is_ok().then_some(now);
+            return false;
+        }
+        sampled.is_ok().then_some(now)
+    };
+    if let Some(observed_at) = observed_at {
         if !state.recovered_runtimes.is_empty() {
             let checkpoints = std::mem::take(&mut state.recovered_runtimes);
             state.recovered_runtimes = state.detector.restore_checkpoints(&checkpoints, now);
@@ -777,7 +803,7 @@ fn update_snapshot(
         }
         // Hooks may have published the new snapshot before the detector tick.
         sync_status_fragments(&mut state, server);
-        state.snapshot.observed_at_unix_ms = now;
+        state.snapshot.observed_at_unix_ms = observed_at;
         let accepted_before = state.notifications.router.accepted_event_count();
         restore_notifications(&mut state, now);
         dispatch_notifications(&mut state, now);
@@ -821,6 +847,7 @@ fn update_snapshot(
         }
     }
     state.relay_sender.tick(now);
+    true
 }
 
 fn restore_notifications(state: &mut State, now_ms: u64) {
@@ -1222,6 +1249,13 @@ fn window_rollup(agents: &[&crate::model::AgentSnapshot]) -> (&'static str, usiz
     if working > 0 {
         return ("working", working);
     }
+    let background = agents
+        .iter()
+        .filter(|a| a.display_state == crate::model::DisplayState::Background)
+        .count();
+    if background > 0 {
+        return ("background", background);
+    }
     let done = agents
         .iter()
         .filter(|agent| {
@@ -1285,7 +1319,9 @@ fn handle(
     let result: Result<Value, String> = match request.method.as_str() {
         "daemon.status" => {
             let generation = snapshot.read().expect("snapshot poisoned").generation;
+            let [query_hits,query_misses]=crate::query_cache::counters();
             serde_json::to_value(Status {
+                query_hits,query_misses,
                 engine_version: crate::ENGINE_VERSION,
                 // This temporary Linux transition mode is explicit: the
                 // legacy field is an ABI compatibility value, while the
@@ -1322,6 +1358,8 @@ fn handle(
             .and_then(|pid| crate::direction::peer_confirmation_participants(paths, server, pid)),
         "kanban.run" => peer.ok_or_else(|| "the local socket could not verify the calling process".to_owned())
             .and_then(|pid| crate::kanban::run_on_host(paths, server, pid, request.params)),
+        "kanban.recover-show" => peer.ok_or_else(|| "the local socket could not verify the calling process".to_owned())
+            .and_then(|pid| crate::kanban::recover_show_on_host(paths, server, pid, request.params)),
         "snapshot.get" => (|| -> Result<Value, String> {
             let cached = if request.params.get("include_surface").and_then(Value::as_bool) == Some(true) {
                 if request.params.get("refresh_surface").and_then(Value::as_bool) == Some(true) {

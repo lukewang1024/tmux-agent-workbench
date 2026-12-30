@@ -8,6 +8,18 @@ const confirmationRequest = /\bconfirmations[\s'",]+request\b/;
 const keyPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const resultId = /\\*"id\\*"\s*:\s*\\*"([0-9a-f-]{36})\\*"/gi;
 
+export function recordedToolInvocation(input) {
+  if (input == null) return {};
+  const value = typeof input === 'string' ? input : JSON.stringify(input, null, 2);
+  return typeof value === 'string' && value.trim()
+    ? { invocation: value.slice(0, maxInvocation), ...(value.length > maxInvocation && { invocationTruncated: true }) } : {};
+}
+
+export function recordedToolOutput(output) {
+  return typeof output === 'string'
+    ? { output: output.slice(0, maxOutput), ...(output.length > maxOutput && { outputTruncated: true }) } : {};
+}
+
 function execKind(item) {
   if (typeof item?.name !== 'string') return null;
   const name = item.name.replace(/^functions\./, '');

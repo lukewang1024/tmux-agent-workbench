@@ -1,40 +1,30 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
 use super::{Event, State, Status, Task, board_path, now};
 use crate::direction::PaneRole;
-use crate::model::{AgentSnapshot, BaseState, DisplayState, Snapshot};
+use crate::model::Snapshot;
 use crate::{paths::Paths, state_file};
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const MISSING_GRACE: Duration = Duration::from_secs(45);
 const RECENT_ACTIVITY_MS: u64 = 15_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pause {
-    Idle,
     Unavailable,
 }
 
 impl Pause {
     fn kind(self) -> &'static str {
         match self {
-            Self::Idle => "execution-idle",
             Self::Unavailable => "executor-unavailable",
         }
     }
 
     fn note(self) -> &'static str {
         match self {
-            Self::Idle => {
-                "The assigned Agent ended its turn. Resume the task or ask the Owner to review the current result."
-            }
             Self::Unavailable => {
                 "The assigned Agent is unavailable. Resume its session or assign a new executor."
             }
@@ -53,8 +43,8 @@ pub(super) fn execution_pause(task: &Task) -> Option<&str> {
     })
 }
 
-enum Execution<'a> {
-    Known(&'a AgentSnapshot),
+enum Execution {
+    Known,
     Missing,
     Unknown,
 }
@@ -64,50 +54,27 @@ fn execution<'a>(
     task: &Task,
     snapshot: &'a Snapshot,
     roles: &[PaneRole],
-) -> Execution<'a> {
-    let Some(owner) = &task.owner else {
+) -> Execution {
+    let Some(assigned) = task.executor.as_ref().filter(|a| a.node.is_none()) else {
         return Execution::Unknown;
     };
-    if owner.node.is_some()
-        || task
-            .executor
-            .as_ref()
-            .is_some_and(|executor| executor.node.is_some())
+    let Some(direction) = assigned
+        .direction
+        .or_else(|| task.owner.as_ref().map(|o| o.direction))
+    else {
+        return Execution::Unknown;
+    };
+    if !roles
+        .iter()
+        .any(|role| !role.dead && Uuid::parse_str(&role.direction).ok() == Some(direction))
     {
         return Execution::Unknown;
     }
-    let mut experts = roles.iter().filter(|role| {
-        role.is_expert() && Uuid::parse_str(&role.direction).ok() == Some(owner.direction)
-    });
-    let Some(expert) = experts.next() else {
-        // This daemon may observe a different tmux server.
-        return Execution::Unknown;
-    };
-    if experts.next().is_some() {
-        return Execution::Unknown;
-    }
     let mut matches = snapshot.agents.iter().filter(|agent| {
-        if agent.target.session_id != expert.session || agent.exited {
-            return false;
-        }
-        if let Some(executor) = &task.executor {
-            agent.target.window_id != expert.window
-                && crate::direction::workflow_thread(paths, agent) == Some(executor.thread)
-                && roles.iter().any(|role| {
-                    !role.dead
-                        && role.session == expert.session
-                        && role.pane == agent.target.pane_id
-                        && role.window == agent.target.window_id
-                })
-        } else {
-            !expert.dead
-                && agent.target.pane_id == expert.pane
-                && agent.target.window_id == expert.window
-                && crate::direction::workflow_thread(paths, agent).is_some()
-        }
+        !agent.exited && crate::direction::workflow_thread(paths, agent) == Some(assigned.thread)
     });
     match (matches.next(), matches.next()) {
-        (Some(agent), None) if !agent.stale && agent.process.is_some() => Execution::Known(agent),
+        (Some(agent), None) if !agent.stale && agent.process.is_some() => Execution::Known,
         (None, _) => Execution::Missing,
         _ => Execution::Unknown,
     }
@@ -137,40 +104,10 @@ pub(crate) struct ExecutionChecks {
     next_check: Option<Instant>,
     last_observation: Option<Instant>,
     missing: HashMap<(u64, u64), Instant>,
-    board_version: Option<(u64, SystemTime, u64)>,
-    working: Vec<Task>,
+    working: crate::query_cache::Slot<Vec<Task>>,
 }
 
 impl ExecutionChecks {
-    fn refresh_working(&mut self, path: &Path) -> Result<(), String> {
-        let metadata = match fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.working.clear();
-                self.board_version = None;
-                return Ok(());
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        // The board is saved by atomic replacement. Reuse the working subset
-        // while this inode and its contents are unchanged.
-        let version = (
-            metadata.ino(),
-            metadata.modified().map_err(|error| error.to_string())?,
-            metadata.len(),
-        );
-        if self.board_version != Some(version) {
-            let board: State = state_file::read(path)?;
-            self.working = board
-                .tasks
-                .into_values()
-                .filter(|task| task.state == Status::InProgress)
-                .collect();
-            self.board_version = Some(version);
-        }
-        Ok(())
-    }
-
     pub(crate) fn update(
         &mut self,
         paths: &Paths,
@@ -182,7 +119,7 @@ impl ExecutionChecks {
         if self.next_check.is_some_and(|next| time < next) {
             return Ok(());
         }
-        self.next_check = Some(time + CHECK_INTERVAL);
+        self.next_check = Some(time + crate::query_cache::SNAPSHOT);
         if let Some(server) = server
             && let Err(error) = super::continuation::advance_local(paths, server)
         {
@@ -199,25 +136,22 @@ impl ExecutionChecks {
             return Ok(());
         }
         let path = board_path(paths);
-        self.refresh_working(&path)?;
+        let working = self.working.read(&path, || {
+            Ok(super::read_board(&path, true)?
+                .tasks
+                .into_values()
+                .filter(|task| task.state == Status::InProgress)
+                .collect())
+        })?;
         let mut paused = Vec::new();
         let mut still_missing = HashSet::new();
 
-        for task in &self.working {
+        for task in working {
             if !quiet(task, observed_at) {
                 continue;
             }
             let key = (task.id, task.revision);
             match execution(paths, task, snapshot, roles) {
-                Execution::Known(agent)
-                    if matches!(agent.display_state, DisplayState::Idle | DisplayState::Done)
-                        && agent.base_state == BaseState::Idle
-                        && agent.state_entered_at_unix_ms > 0
-                        && observed_at.saturating_sub(agent.state_entered_at_unix_ms)
-                            >= RECENT_ACTIVITY_MS =>
-                {
-                    paused.push((key, Pause::Idle));
-                }
                 Execution::Missing => {
                     let since = self.missing.entry(key).or_insert(time);
                     if time.duration_since(*since) >= MISSING_GRACE {
@@ -269,6 +203,7 @@ impl ExecutionChecks {
 mod tests {
     use super::*;
     use crate::kanban::{Delivery, Destination, Executor, Owner};
+    use crate::model::{BaseState, DisplayState};
 
     fn task(id: u64, direction: Uuid, thread: Uuid, state: Status, at: u64) -> Task {
         Task {
@@ -307,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unreviewed_quiet_execution_moves_to_blocked() {
+    fn idle_agents_keep_their_work_and_only_missing_agents_time_out() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             config_dir: dir.path().into(),
@@ -364,6 +299,8 @@ mod tests {
             body: None,
             sender_thread: None,
             envelope: None,
+            track_attempt: false,
+            switched_pane: None,
         });
         let board = State {
             tasks: [
@@ -402,10 +339,9 @@ mod tests {
         checks.update(&paths, None, &snapshot, &roles).unwrap();
         let saved = read();
         let paused = &saved.tasks[&1];
-        assert_eq!(paused.state, Status::Blocked);
-        assert_eq!(paused.revision, 5);
-        assert_eq!(execution_pause(paused), Some("execution-idle"));
-        assert_eq!(paused.latest_update().unwrap().actor, "Executor");
+        assert_eq!(paused.state, Status::InProgress);
+        assert_eq!(paused.revision, 4);
+        assert_eq!(execution_pause(paused), None);
         assert_eq!(saved.tasks[&2].state, Status::Review);
         assert_eq!(saved.tasks[&3].state, Status::Todo);
         assert_eq!(saved.tasks[&4].state, Status::InProgress);
@@ -419,6 +355,6 @@ mod tests {
 
         checks.next_check = None;
         checks.update(&paths, None, &snapshot, &roles).unwrap();
-        assert_eq!(read().tasks[&1].revision, 5);
+        assert_eq!(read().tasks[&1].revision, 4);
     }
 }

@@ -1,0 +1,58 @@
+{
+  "wide-first": {
+    "text": "                                              \u001b[1mReplace goal?\u001b[0m\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m                    \u001b[2mNew objective: 检查表格与状态\u001b[0m\n\n  GPT-6.3-Astra default · xxxxxxxxxxxxxxxxxx\n                                            \u001b[1;7m› 1. Replace current goal  \u001b[0;7mSet the new objective and start it now\u001b[1m       \u001b[0m\n                                              2. Cancel                \u001b[2mKeep the current goal\u001b[0m\n\n                                              \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back                                               \u001b[0m",
+    "cursor": 7,
+    "x": 116,
+    "cols": 160,
+    "cursorVisible": false
+  },
+  "wide-second": {
+    "text": "                                              \u001b[1mReplace goal?\u001b[0m\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m                    \u001b[2mNew objective: 检查表格与状态\u001b[0m\n\n  GPT-6.3-Astra default · xxxxxxxxxxxxxxxxxx\n                                              1. Replace current goal  \u001b[2mSet the new objective and start it now\u001b[0m\n                                            \u001b[1;7m› 2. Cancel                \u001b[0;7mKeep the current goal\u001b[1m                        \u001b[0m\n\n                                              \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back                                               \u001b[0m",
+    "cursor": 7,
+    "x": 116,
+    "cols": 160,
+    "cursorVisible": false
+  },
+  "80": {
+    "text": "      \u001b[1mReplace goal?\u001b[0m\n\u001b[1m›\u001b[0m \u001b[2mAs\u001b[0m  \u001b[2mNew objective: 检查表格与状态\u001b[0m\n\n  GP\n      1. Replace current goal  \u001b[2mSet the new objective and start it now\u001b[0m\n    \u001b[1;7m› 2. Cancel                \u001b[0;7mKeep the current goal\u001b[1m                        \u001b[0m\n\n      \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back                                               \u001b[0m",
+    "cursor": 7,
+    "x": 76,
+    "cols": 80,
+    "cursorVisible": false
+  },
+  "60": {
+    "text": "    \u001b[1mReplace goal?\u001b[0m\n\u001b[1m›\u001b[0m   \u001b[2mNew objective: 检查表格与状态\u001b[0m\n\n\n    1. Replace current goal  \u001b[2mSet the new objective and\u001b[0m\n                             \u001b[2mstart it now\u001b[0m\n  \u001b[1;7m› 2. Cancel                \u001b[0;7mKeep the current goal\u001b[1m        \u001b[0m\n\n    \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back                               \u001b[0m",
+    "cursor": 8,
+    "x": 58,
+    "cols": 60,
+    "cursorVisible": false
+  },
+  "40": {
+    "text": "    \u001b[1mReplace goal?\u001b[0m\n\u001b[1m›\u001b[0m   \u001b[2mNew objective: 检查表格与状态\u001b[0m\n\n\n    1. Replace current goal\n  \u001b[1;7m› 2. Cancel                         \u001b[0m\n\n    \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back           \u001b[0m",
+    "cursor": 7,
+    "x": 38,
+    "cols": 40,
+    "cursorVisible": false
+  },
+  "long-160": {
+    "text": "                                              \u001b[1mReplace goal?\u001b[0m\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m                    \u001b[2mNew objective:\u001b[0m\n                                              \u001b[2m检查表格与状态检查表格与状态检查表格与状态检查表格与状态检查表格与状\u001b[0m\n  GPT-6.3-Astra default · xxxxxxxxxxxxxxxxxx  \u001b[2m态检查表格与状态检查表格与状态检查表格与状态检查表格与状态检查表格与\u001b[0m\n                                              \u001b[2m状态检查表格与状态检查表格与状态检查表格与状态检查表格与状态检查表格\u001b[0m\n                                              \u001b[2m与状态检查表格与状态检查表格与状态检查表格与状态检查表格与状态检查表\u001b[0m\n                                              \u001b[2m格与状态检查表格与状态检查表格与状态检查表格与状态检查表格与状态检查\u001b[0m\n                                              \u001b[2m表格与状态检查表格与状态检查表格与状态检查表格与状态\u001b[0m\n\n\n                                            \u001b[1;7m› 1. Replace current goal  \u001b[0;7mSet the new objective and start it now\u001b[1m       \u001b[0m\n                                              2. Cancel                \u001b[2mKeep the current goal\u001b[0m\n\n                                              \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back                                               \u001b[0m",
+    "cursor": 13,
+    "x": 116,
+    "cols": 160,
+    "cursorVisible": false
+  },
+  "long-60": {
+    "text": "    \u001b[1mReplace goal?\u001b[0m\n\u001b[1m›\u001b[0m   \u001b[2mNew objective:\u001b[0m\n    \u001b[2m检查表格与状态检查表格与状态检查表格与状态检查表格与\u001b[0m\n    \u001b[2m状态检查表格与状态检查表格与状态检查表格与状态检查表\u001b[0m\n    \u001b[2m格与状态检查表格与状态检查表格与状态检查表格与状态检\u001b[0m\n    \u001b[2m查表格与状态检查表格与状态检查表格与状态检查表格与状\u001b[0m\n    \u001b[2m态检查表格与状态检查表格与状态检查表格与状态检查表格\u001b[0m\n    \u001b[2m与状态检查表格与状态检查表格与状态检查表格与状态检查\u001b[0m\n    \u001b[2m表格与状态检查表格与状态检查表格与状态检查表格与状态\u001b[0m\n    \u001b[2m检查表格与状态检查表格与状态\u001b[0m\n\n\n  \u001b[1;7m› 1. Replace current goal  \u001b[0;7mSet the new objective and\u001b[1m    \u001b[0m\n  \u001b[1;7m                           \u001b[0;7mstart it now\u001b[1m                 \u001b[0m\n    2. Cancel                \u001b[2mKeep the current goal\u001b[0m\n\n    \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back                               \u001b[0m",
+    "cursor": 16,
+    "x": 58,
+    "cols": 60,
+    "cursorVisible": false
+  },
+  "long-40": {
+    "text": "    \u001b[1mReplace goal?\u001b[0m\n\u001b[1m›\u001b[0m   \u001b[2mNew objective:\u001b[0m\n    \u001b[2m检查表格与状态检查表格与状态检查\u001b[0m\n    \u001b[2m表格与状态检查表格与状态检查表格\u001b[0m  /\n    \u001b[2m与状态检查表格与状态检查表格与状\u001b[0m  w\n    \u001b[2m态检查表格与状态检查表格与状态检\u001b[0m\n    \u001b[2m查表格与状态检查表格与状态检查表\u001b[0m\n    \u001b[2m格与状态检查表格与状态检查表格与\u001b[0m\n    \u001b[2m状态检查表格与状态检查表格与状态\u001b[0m\n    \u001b[2m检查表格与状态检查表格与状态检查\u001b[0m\n    \u001b[2m表格与状态检查表格与状态检查表格\u001b[0m\n    \u001b[2m与状态检查表格与状态检查表格与状\u001b[0m\n    \u001b[2m态检查表格与状态检查表格与状态检\u001b[0m\n    \u001b[2m查表格与状态检查表格与状态检查表\u001b[0m\n    \u001b[2m格与状态\u001b[0m\n\n\n  \u001b[1;7m› 1. Replace current goal           \u001b[0m\n    2. Cancel\n\n    \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back           \u001b[0m",
+    "cursor": 20,
+    "x": 38,
+    "cols": 40,
+    "cursorVisible": false
+  }
+}

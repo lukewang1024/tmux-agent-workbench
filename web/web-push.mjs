@@ -70,7 +70,6 @@ function validDevice(device) {
 }
 
 export class CompletionPush {
-  #state;
   #timer;
   #checking = false;
   #stop = new AbortController();
@@ -84,12 +83,11 @@ export class CompletionPush {
   }
 
   #read() {
-    return this.#state ??= readJson(this.path, { devices: {}, sent: {} });
+    return readJson(this.path, { devices: {}, sent: {} });
   }
 
   #save(state) {
     writeJson(this.path, state);
-    this.#state = state;
   }
 
   status(owner, device) {
@@ -228,7 +226,8 @@ export class CompletionPush {
     const { owner, subscription } = record;
     const current = () => {
       const active = this.#read().devices[device];
-      if (active?.owner === owner && active.subscription === subscription
+      if (active?.owner === owner && active.enabledAt === record.enabledAt
+          && JSON.stringify(active.subscription) === JSON.stringify(subscription)
           && (!subscription.expirationTime || subscription.expirationTime > Date.now())) return active;
     };
     const deviceAtStart = current();

@@ -630,7 +630,8 @@ test('user messages and rendered cards share the history folding boundary across
       if (card) cards.set(row.id, card);
     }
   };
-  const limits = (turns) => [...historicalMessageLimits(rows, cards, turns)]
+  const limits = (turns, hidden = []) => [...historicalMessageLimits(
+    [...rows.values()].filter(({ id }) => !hidden.includes(id)), cards, turns)]
     .map(([id, { threshold, previewLines }]) => [id, threshold, previewLines])
     .sort(([left], [right]) => left - right);
   append(message(50, 'user'), message(60, 'workbench', { kind: 'report' }),
@@ -641,6 +642,8 @@ test('user messages and rendered cards share the history folding boundary across
   assert.deepEqual(limits(), [[20, 3, 3], [25, 12, 6]]);
   assert.deepEqual(limits(3), [[20, 3, 3], [25, 12, 6], [30, 3, 3], [40, 3, 3]]);
   assert.deepEqual(limits(1), [[20, 3, 3], [25, 12, 6], [30, 3, 3], [40, 3, 3], [50, 3, 3], [60, 1, 1]]);
+  assert.deepEqual(limits(1, [60, 70]), [[20, 3, 3], [25, 12, 6], [30, 3, 3], [40, 3, 3]]);
+  assert.deepEqual(limits(3, [30, 40, 60, 70]), []);
   assert.deepEqual(limits(7), []);
   append(message(95, 'workbench', { kind: 'watch', title: 'Run' }),
     message(96, 'workbench', { kind: 'confirmation' }), message(97, 'workbench', { kind: 'inbox' }));
@@ -1152,16 +1155,24 @@ test('chat queue reads the exact live thread in order and drops consumed entries
     threadStatus = 'active';
     assert.equal(await codexDispatchRelease(path, thread), 'not-idle');
     assert.deepEqual(methods.slice(-2), ['thread/queue/list', 'thread/read']);
+    assert.equal(await codexDispatchRelease(path, thread, { allowUnloaded: true }), 'not-idle');
+    assert.equal(await codexDispatchRelease(path, thread, { allowActive: true }), 'active');
+    threadStatus = 'notLoaded';
+    assert.equal(await codexDispatchRelease(path, thread), 'not-idle');
+    assert.equal(await codexDispatchRelease(path, thread, { allowUnloaded: true }), 'unloaded');
+    data = [{ id: 'pending', input: [{ type: 'text', text: 'Queued result' }] }];
+    assert.equal(await codexDispatchRelease(path, thread, { allowUnloaded: true, allowActive: true }), 'queued');
+    data = [];
     threadStatus = 'idle';
     assert.equal(await codexDispatchRelease(path, thread), 'idle');
     node.readCodexSettings = async () => ({ inputReady: true });
     const settings = () => node.settings({ ...request, summary: true });
     assert.deepEqual(await settings(), { inputReady: true, goal: { status: 'active', objective: goal.objective } });
     goal = { ...goal, threadId: 'foreign-thread' };
-    node.conversationGoals.clear();
+    node.queries.invalidate('goal');
     assert.deepEqual(await settings(), { inputReady: true });
     goal = null;
-    node.conversationGoals.clear();
+    node.queries.invalidate('goal');
     assert.deepEqual(await settings(), { inputReady: true, goal: null });
     node.env.WORKBENCH_WEB_CODEX_SOCKET = path + '.absent';
     await assert.rejects(node.chatQueue(request), { status: 503 });
@@ -1794,9 +1805,9 @@ test('working Codex exposes its slash menu without Escape and accepts commands o
   assert.ok(keys.includes('BSpace'));
   assert.ok(!keys.includes('Escape'));
   const target = { agent: entry.id, pane: entry.pane.key };
-  assert.deepEqual(await node.slashCommand({ ...target, text: '/fast' }), { output: 'Fast mode enabled' });
-  assert.deepEqual(await node.slashCommand({ ...target, text: goal }), { output: 'Goal set' });
-  assert.deepEqual(await node.slashCommand({ ...target, text: '/compact' }), { queued: true });
+  assert.deepEqual(await node.slashCommand({ ...target, text: '/fast' }), { output: 'Fast mode enabled', terminalDialogVersion: 1 });
+  assert.deepEqual(await node.slashCommand({ ...target, text: goal }), { output: 'Goal set', terminalDialogVersion: 1 });
+  assert.deepEqual(await node.slashCommand({ ...target, text: '/compact' }), { queued: true, terminalDialogVersion: 1 });
   assert.equal(draft, '');
   assert.ok(keys.includes('Tab'));
 });
@@ -2110,7 +2121,7 @@ test('Sidebar pins share tmux options and session shells target the selected ses
   }
 });
 
-test('only Inbox stays pinned in Agents while Sessions and Retrospective honor manual pins', async (t) => {
+test('Inbox, Retrospective, and Sessions all honor manual pins without forced pinning', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
   const node = new LocalNode({ socket });
@@ -2147,20 +2158,25 @@ test('only Inbox stays pinned in Agents while Sessions and Retrospective honor m
     } });
     const catalog = await node.catalog();
     assert.deepEqual(catalog.sidebar.pinnedSessions, [sessions[0].session_id, sessions[1].session_id]);
-    assert.deepEqual(catalog.pinnedAgents.map(({ id }) => id), ['Inbox', 'worker', 'Other']);
-    assert.deepEqual(catalog.pinnedAgents[1].worker, worker);
+    assert.deepEqual(catalog.pinnedAgents.map(({ id }) => id), ['worker', 'Other']);
+    assert.deepEqual(catalog.pinnedAgents[0].worker, worker);
     const blocked = catalog.agents.find(({ id }) => id === 'worker');
     assert.deepEqual(blocked.worker, worker);
     assert.equal(blocked.thread, null);
     assert.equal(blocked.chat, true);
     assert.equal(blocked.blockedReason, 'hook_review');
-    assert.equal(catalog.pinnedAgents[1].state, 'blocked');
-    assert.equal(catalog.pinnedAgents[1].blockedReason, 'hook_review');
-    assert.deepEqual((await node.catalog(false, ['idle'])).pinnedAgents[1].worker,
+    assert.equal(catalog.pinnedAgents[0].state, 'blocked');
+    assert.equal(catalog.pinnedAgents[0].blockedReason, 'hook_review');
+    assert.deepEqual((await node.catalog(false, ['idle'])).pinnedAgents[0].worker,
       { direction: true, title: 'Worker window' });
-    const [inbox] = catalog.pinnedAgents;
-    assert.equal(inbox.fixedPin, true);
-    await assert.rejects(node.pin({ scope: 'agent', target: inbox.pane.window, pane: inbox.pane.key, pinned: false }), { status: 409 });
+    const inbox = catalog.agents.find(({ id }) => id === 'Inbox');
+    assert.equal(inbox.fixedPin, undefined);
+    for (const pinned of [true, false]) {
+      await node.pin({ scope: 'agent', target: inbox.pane.window, pane: inbox.pane.key, pinned });
+      assert.equal(tmux('show-option', '-wqv', '-t', inbox.pane.window, '@agent_focus'), pinned ? '1' : '');
+      const current = await node.catalog();
+      assert.equal(current.pinnedAgents.some(({ id }) => id === 'Inbox'), false);
+    }
     for (const pinned of [true, false]) {
       await node.pin({ scope: 'session', target: inbox.pane.session, pane: inbox.pane.key, pinned });
       assert.equal(tmux('show-option', '-qv', '-t', inbox.pane.session, '@workbench_session_focus'), pinned ? '1' : '');
@@ -2313,7 +2329,7 @@ test('locale follows LOCALE, the Workbench override, and system message settings
   ]) assert.equal(resolveLanguage(env), language, JSON.stringify(env));
 });
 
-test('manual Agent pins reorder below Inbox and old automatic Retrospective pins are ignored', async (t) => {
+test('manual Agent pins reorder freely and old automatic Inbox/Retrospective pins are ignored', async (t) => {
   const directory = await scratch(t);
   const store = new Store(directory);
   const origin = 'http://localhost:7080';
@@ -2324,10 +2340,11 @@ test('manual Agent pins reorder below Inbox and old automatic Retrospective pins
     expert: ['Inbox', 'Retrospective'].includes(title), pane: { key: '1.2.3.' + index },
   }));
   const oldAutomatic = { ...pins[1], id: 'old-auto-retrospective', fixedPin: true, pane: { key: '1.2.3.5' } };
-  pins.push(oldAutomatic);
+  const oldAutoInbox = { ...pins[3], id: 'old-auto-inbox', fixedPin: true, pane: { key: '1.2.3.6' } };
+  pins.push(oldAutomatic, oldAutoInbox);
   const local = { cleanup() {}, close() {}, request(method) {
     assert.equal(method, 'catalog');
-    return { agents: [oldAutomatic], pinnedAgents: pins };
+    return { agents: [oldAutomatic, oldAutoInbox], pinnedAgents: pins };
   } };
   const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
   t.after(() => gateway.close());
@@ -2339,14 +2356,12 @@ test('manual Agent pins reorder below Inbox and old automatic Retrospective pins
     body: JSON.stringify({ node: 'local', source, target, before: true }),
   });
   const initial = await read();
-  assert.deepEqual(initial.map(({ id }) => id), ['Inbox', 'Alpha', 'Retrospective', 'Bravo']);
-  assert.equal(initial[0].fixedPin, true);
-  assert.equal(initial[0].pinOrderKey, undefined);
-  assert.equal(initial[2].fixedPin, undefined);
-  assert.equal((await move('pane/1.2.3.3', initial[2].pinOrderKey)).status, 409);
-  assert.equal((await move(initial[3].pinOrderKey, 'pane/1.2.3.3')).status, 409);
-  assert.equal((await move(initial[2].pinOrderKey, initial[1].pinOrderKey)).status, 200);
-  assert.deepEqual(new Store(directory).pinnedOrders('agent'), { local: [initial[2].pinOrderKey, initial[1].pinOrderKey, initial[3].pinOrderKey] });
+  assert.deepEqual(initial.map(({ id }) => id), ['Alpha', 'Retrospective', 'Bravo', 'Inbox']);
+  assert.equal(initial[1].fixedPin, undefined);
+  assert.equal(initial[3].fixedPin, undefined);
+  assert.equal((await move(initial[3].pinOrderKey, initial[0].pinOrderKey)).status, 200);
+  assert.equal((await move(initial[1].pinOrderKey, initial[0].pinOrderKey)).status, 200);
+  assert.deepEqual(new Store(directory).pinnedOrders('agent'), { local: [initial[3].pinOrderKey, initial[1].pinOrderKey, initial[0].pinOrderKey, initial[2].pinOrderKey] });
   pins.unshift({ id: 'Charlie', pane: { key: '1.2.3.4' } });
   assert.deepEqual((await read()).map(({ id }) => id), ['Inbox', 'Retrospective', 'Alpha', 'Bravo', 'Charlie']);
 });
@@ -2368,7 +2383,7 @@ test('the gateway migrates legacy pin keys once and uses the native order on ref
   const local = { cleanup() {}, close() {}, request(method, args) {
     if (method === 'catalog') {
       const pins = native ? native.map((key) => [alpha, bravo].find((pin) => pin.pinOrderKey === key)) : [alpha, bravo];
-      return { sharedPinOrder: Boolean(native), pinnedAgents: [inbox, ...pins] };
+      return { sharedPinOrder: Boolean(native), pinnedAgents: [...pins, inbox] };
     }
     if (method === 'seed-pinned-agent-order') {
       assert.deepEqual(args.order, [bravo.pinOrderKey, alpha.pinOrderKey]);
@@ -2386,16 +2401,53 @@ test('the gateway migrates legacy pin keys once and uses the native order on ref
   const address = 'http://127.0.0.1:' + gateway.address.port;
   const order = async () => (await fetch(address + '/api/workspace', { headers: { Cookie: cookie } })
     .then((response) => response.json())).nodes[0].pinnedAgents.map((pin) => pin.id);
-  assert.deepEqual(await order(), ['Inbox', 'Bravo', 'Alpha']);
+  assert.deepEqual(await order(), ['Bravo', 'Alpha', 'Inbox']);
 
   const response = await fetch(address + '/api/pinned-agent-order', {
     method: 'POST', headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
     body: JSON.stringify({ node: 'local', source: alpha.pinOrderKey, target: bravo.pinOrderKey, before: true }),
   });
   assert.equal(response.status, 200);
-  assert.deepEqual(await order(), ['Inbox', 'Alpha', 'Bravo']);
+  assert.deepEqual(await order(), ['Alpha', 'Bravo', 'Inbox']);
   assert.equal(migrations, 1);
   assert.deepEqual(store.pinnedOrders('agent'), { local: legacy });
+});
+
+test('repinning moves an Agent to the front of shared Core order unless a drop specifies a neighbor', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const cards = [1, 2, 3].map((id) => ({ id: String(id), pane: { key: '1.2.3.' + id, window: '@' + id },
+    pinOrderKey: 'pane/1.2.3.' + id }));
+  const moved = [];
+  let pinned = true;
+  const local = { cleanup() {}, close() {}, request(method, args) {
+    if (method === 'pin') { pinned = args.pinned; return {}; }
+    if (method === 'catalog') return { snapshotAvailable: true, sharedPinOrder: true,
+      pinnedAgents: pinned ? cards : cards.slice(0, 2) };
+    assert.equal(method, 'move-pinned-agent');
+    moved.push(args);
+    return {};
+  } };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const pin = async (pinned, placement) => {
+    const response = await fetch('http://127.0.0.1:' + gateway.address.port + '/api/pins', {
+      method: 'POST', headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ node: 'local', scope: 'agent', target: '@3', pane: cards[2].pane.key, pinned, ...placement }),
+    });
+    assert.equal(response.status, 200);
+  };
+  const active = cards.map((card) => card.pinOrderKey);
+  await pin(false);
+  await pin(true);
+  await pin(false);
+  await pin(true, { relative: active[1], before: false });
+  assert.deepEqual(moved, [
+    { active, source: active[2], target: active[0], before: true },
+    { active, source: active[2], target: active[1], before: false },
+  ]);
 });
 
 test('simultaneous moves of legacy Agent pins compose against the saved order', async (t) => {
@@ -2437,7 +2489,7 @@ test('simultaneous moves of legacy Agent pins compose against the saved order', 
 test('Kanban notifications become task cards while quotations stay as user text', () => {
   const notice = [
     '[Workbench Task · 12 · revision 2]', 'Doc／Sheet AutoFix 质量反馈闭环', '',
-    '原链路评审 %1390，仍待人工复核。', '', 'CCMC·AutoRun', '',
+    '原链路评审 %1390，仍待人工复核。', '', 'Project·AutoRun', '',
     'Read this card with tmux-agent-workbench kanban show 12. Update it with your current revision. If you already acted on this notification, do not repeat the action.',
   ].join('\n');
   const original = { id: 5, role: 'user', text: notice };
@@ -2453,7 +2505,7 @@ test('Kanban notifications become task cards while quotations stay as user text'
     original, { ...original, text: notice.replaceAll('\n', '\r\n') }, quoted, wrongId, update, mismatchedUpdate,
   ]);
   const metadata = { kind: 'task', id: 12, revision: 2, title: 'Doc／Sheet AutoFix 质量反馈闭环' };
-  assert.deepEqual(card, { ...original, role: 'workbench', text: '原链路评审 %1390，仍待人工复核。\n\nCCMC·AutoRun', workbench: metadata });
+  assert.deepEqual(card, { ...original, role: 'workbench', text: '原链路评审 %1390，仍待人工复核。\n\nProject·AutoRun', workbench: metadata });
   assert.deepEqual(workbenchMessage(card, null, [], roleText), metadata);
   assert.deepEqual(crlf.workbench, metadata);
   assert.strictEqual(ordinary, quoted);
@@ -2487,6 +2539,8 @@ test('Kanban assignees resolve by direction and thread with same-name Agents', (
   const worker = { direction: 'original', thread: 'worker', threadAlias: 'recorded', pane: { key: '3' }, title: owner.name };
   const expert = { direction: 'original', expert: true, pane: { key: '1' }, title: owner.name };
   const agents = [{ ...expert, direction: 'other' }, { ...expert, stale: true }, expert, worker];
+  assert.equal(kanbanAssignee(agents, null, { thread: 'worker' }), worker);
+  assert.equal(kanbanAssignee(agents, null, { thread: 'missing' }), null);
   assert.equal(kanbanAssignee(agents, owner), expert);
   assert.equal(kanbanAssignee(agents, owner, { thread: 'recorded' }), worker);
   assert.equal(kanbanAssignee(agents, owner, { thread: 'missing' }), null);
@@ -2494,7 +2548,7 @@ test('Kanban assignees resolve by direction and thread with same-name Agents', (
   assert.equal(kanbanAssignee([...agents, { ...expert, pane: { key: '2' } }], owner), null);
 });
 
-test('only the saved task Executor can open a manually closed history through a task link', async (t) => {
+test('only the saved task assignee can open a manually closed history through a task link', async (t) => {
   const directory = await scratch(t);
   const store = new Store(directory);
   const origin = 'http://localhost:7080';
@@ -2512,7 +2566,7 @@ test('only the saved task Executor can open a manually closed history through a 
     kanbanCall: () => ({ deliveries: [] }),
     request(method, args) {
       if (method === 'kanban') {
-        return { id: Number(args.id), executor: { thread, direction: args.id === '72' ? direction : 'other-direction' } };
+        return { id: Number(args.id), assignee: { thread, direction: args.id === '72' ? direction : 'other-direction' } };
       }
       if (method === 'history') {
         reads.push(args);
@@ -2543,6 +2597,8 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   store.writeKeys([{ id: 'fixture-browser' }]);
   const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
   const local = new LocalNode({});
+  // The mocked Core has no SQLite revisions. Keep the developer's board out of this fixture.
+  local.env.XDG_STATE_HOME = await scratch(t);
   const card = { id: 5, title: 'Validate the board', state: 'blocked' };
   const older = { id: 3, title: 'Old task', state: 'done' };
   const calls = [];
@@ -2550,7 +2606,10 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   let sort = 'number-desc';
   local.coreCommand = async (args, options) => {
     calls.push(args);
-    assert.deepEqual(options, args[1] === '--id' ? { optionalTmux: true } : { useTmux: false });
+    assert.deepEqual(options, {
+      ...(args[1] === '--id' ? { optionalTmux: true } : { useTmux: false }),
+      ...(['web-kanban', 'web-tasks'].includes(args[0]) && { cancelledAware: true }),
+    });
     if (args[0] === 'web-tasks') return JSON.stringify({ sort, tasks: [{ ...card, pinned }, { ...older, pinned: false }] });
     if (args[0] === 'web-task-sort') {
       sort = args[1];
@@ -2569,7 +2628,7 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
   t.after(() => gateway.close());
   const address = 'http://127.0.0.1:' + gateway.address.port;
-  const read = (path) => fetch(address + path, { headers: { Cookie: cookie } });
+  const read = (path) => fetch(address + path, { headers: { Cookie: cookie, 'X-Workbench-Task-States': '2' } });
   assert.equal((await fetch(address + '/api/kanban')).status, 401);
   assert.equal((await fetch(address + '/api/kanban/index')).status, 401);
   assert.equal((await read('/api/kanban?state=invented')).status, 400);
@@ -2667,7 +2726,7 @@ test('Kanban history fallback resolves the assigned workflow ID to the archived 
     kanbanBridgeInfo: () => ({ socket: join(directory, 'tasks.sock'), marker: join(directory, 'tasks-route.json') }),
     kanbanCall: () => ({}),
     request(method, args) {
-      if (method === 'kanban') return { id: 159, owner: { direction }, executor };
+      if (method === 'kanban') return { id: 159, assignee: executor };
       assert.equal(method, 'history');
       assert.equal(args.thread, thread);
       assert.equal(args.archivedKind, 'opencode');
@@ -2723,6 +2782,46 @@ test('live command discovery requires write access while skill hints remain read
   assert.equal((await probe('operator')).status, 200);
   assert.equal((await probe('viewer')).status, 403);
   assert.deepEqual(requests, [['chat-capabilities', 'skills'], ['chat-capabilities', 'commands']]);
+});
+
+test('CLI lifecycle and ACP interactions require the account owner', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'https://workbench.example';
+  store.writeKeys([
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['local'] } },
+    { id: 'operator', grant: { role: 'operator', nodes: ['local'] } },
+    { id: 'owner' },
+  ]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = new Map(['viewer', 'operator', 'owner'].map((id) => [id, auth.issueSession(id).split(';')[0]]));
+  const requests = [];
+  const local = { cleanup() {}, close() {}, request(method, args) {
+    requests.push([method, args.kind]);
+    if (method === 'chat-settings') return { inputReady: false, decision: { title: 'private' }, lastRoute: { provider: 'private' } };
+    return { ok: true };
+  } };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const target = { node: 'local', pane: '1.2.3.4', agent: 'example', thread: 'thread' };
+  const read = (id) => fetch(address + '/api/chat-settings?' + new URLSearchParams(target),
+    { headers: { Cookie: cookies.get(id) } }).then((res) => res.json());
+  const post = (id, path) => fetch(address + '/api/' + path, {
+    method: 'POST',
+    headers: { Cookie: cookies.get(id), Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...target, operation: 'inspect' }),
+  });
+  for (const role of ['operator', 'viewer']) {
+    assert.deepEqual(await read(role), { inputReady: false });
+    for (const path of ['cli-lifecycle', 'acp-decision']) assert.equal((await post(role, path)).status, 403);
+  }
+  assert.deepEqual(requests.map(([method]) => method), ['chat-settings', 'chat-settings']);
+  assert.equal((await read('owner')).decision.title, 'private');
+  assert.equal((await read('owner')).lastRoute.provider, 'private');
+  const inspection = await post('owner', 'cli-lifecycle');
+  assert.equal(inspection.status, 200);
+  assert.match(inspection.headers.get('cache-control'), /no-store/);
+  assert.equal((await post('owner', 'acp-decision')).status, 200);
 });
 
 test('Kanban confirmations validate writes and keep core results readable on the task', async (t) => {
@@ -2997,7 +3096,7 @@ test('history and the conversation queue omit legacy roster notices while keepin
   assert.equal(latest.messages[1].workbench.kind, 'assignment');
   assert.equal(latest.messages[2].text, 'Example roster:\n' + roster);
   const card = { role: 'workbench', text: updateText, workbench: {
-    messageId, kind: 'task', type: 'task.updated', id: 12, revision: 3, title: 'Review',
+    messageId, kind: 'task', type: 'task.updated', id: 12, revision: 3, title: 'Review', senderTitle: 'Build',
   } };
   assert.deepEqual(latest.messages[3], { id: 26, ...card });
   assert.deepEqual(await get('/api/history?before=19'), { before: null, messages: [] });
@@ -3070,6 +3169,9 @@ test('Workbench envelopes preserve their body and only project a valid first lin
   assert.deepEqual(handoff.workbench, { messageId: id, type: 'agent.handoff', kind: 'handoff', title: 'Release' });
   assert.deepEqual(future.workbench, { messageId: id, type: 'future.changed', kind: 'system' });
   assert.equal(workbenchMessage(future, direction, [], roleText).labelKey, 'workbenchSystemMessage');
+  const unknown = { role: 'workbench', text: 'Future event', workbench: { kind: 'future' } };
+  assert.equal(workbenchMessage(unknown, direction, [], roleText).labelKey, 'workbenchSystemMessage');
+  assert.equal(workbenchMessage({ ...unknown, role: 'user' }, direction, [], roleText), null);
   assert.equal(workbenchMessage(manager, direction, [], roleText).labelKey, 'workbenchManagerTicket');
   const ordinary = [row(text({ ...launch, version: 2 })), row(text({ ...launch, id: 'invalid' })),
     row(text({ ...launch, recipient: { direction, thread: id } })), row(text({ ...launch, sender: { ...sender, role: 'false' } })),
@@ -3403,9 +3505,14 @@ test('paired history returns complete records within the wire budget and keeps t
   const config = { ...store.enroll(store.issue('node', 'peer')), gateway: address };
   const text = '中文\\\"\n'.repeat(80_000);
   const messages = [10, 20, 30].map((id) => ({ id, role: 'assistant', text, ...(id === 20 && { images: 1 }) }));
+  const thoughts = [
+    { id: 1, role: 'assistant', text: '', thought: 'Preview of large output…', thoughtText: text.repeat(3) },
+    { id: 2, role: 'assistant', text: '', thought: 'Preview of long output…', thoughtText: text },
+  ];
   const stopped = [15, 25];
   const turnTimings = stopped.map((id) => ({ id, durationMs: 1000 }));
   const connection = runConnector(config, { ...local, request(method, args) {
+    if (method === 'history' && args.agent === 'agy') return { messages: thoughts, before: null };
     if (method === 'history') return {
       messages: args.before ? messages.filter(({ id }) => id < args.before) : messages,
       before: null,
@@ -3449,5 +3556,92 @@ test('paired history returns complete records within the wire budget and keeps t
   assert.deepEqual(await older.json(), { messages: messages.slice(0, 1), before: null,
     stopped: [15], turnTimings: [turnTimings[0]] });
   assert.equal(tooLarge.status, 413);
+  const publicThoughts = await get('/api/history', { ...target, agent: 'agy' });
+  assert.equal(publicThoughts.status, 200);
+  assert.deepEqual((await publicThoughts.json()).messages,
+    [{ id: 1, role: 'assistant', text: '', thought: thoughts[0].thought }, thoughts[1]]);
   assert.equal(await peerOnline(), true);
+});
+
+test('coding Agent switching binds the owner confirmation to the selected machine and serializes clicks', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'owner' }, { id: 'viewer', grant: { role: 'viewer', nodes: ['target'] } },
+    { id: 'operator', grant: { role: 'operator', nodes: ['target'] } }]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = Object.fromEntries(['owner', 'viewer', 'operator'].map((id) => [id, auth.issueSession(id).split(';')[0]]));
+  const local = { cleanup() {}, close() {}, request(method) {
+    assert.equal(method, 'catalog');
+    return { snapshotAvailable: true, agents: [] };
+  } };
+  const gateway = await startServer({ local, localName: 'local', store, origin, listen: '127.0.0.1:0' });
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const controller = new AbortController();
+  const calls = [];
+  const input = { node: 'target', agent: 'original', pane: '1.2.3.4', provider: 'claude',
+    review: 'a'.repeat(64), requestId: '8db77081-4368-4edc-a0a9-e7bc9050eb39' };
+  let finish;
+  const completion = new Promise((resolve) => { finish = resolve; });
+  function connect(name) {
+    const config = { ...store.enroll(store.issue('node', name)), gateway: address };
+    return runConnector(config, { ...local, request(method, args) {
+      if (method === 'catalog') return local.request(method);
+      calls.push({ name, method, args });
+      if (name === 'legacy') throw unsupportedNodeOperation();
+      if (method === 'agent-switch-options') return { review: input.review, targets: [{ id: input.provider, available: true }] };
+      if (method === 'switch-agent-handoff') return completion;
+      assert.fail('Unexpected node method ' + method);
+    } }, controller.signal);
+  }
+  const connections = [connect('target'), connect('legacy')];
+  t.after(async () => {
+    finish({ paneId: '%12', paneKey: '1.2.12.7' });
+    controller.abort();
+    try { await Promise.all(connections); }
+    finally { await gateway.close(); }
+  });
+  const get = (node, principal) => fetch(address + '/api/agent-switch?' + new URLSearchParams({
+    node, agent: input.agent, pane: input.pane,
+  }), { headers: { cookie: cookies[principal] } });
+  const post = (payload, principal = 'owner') => fetch(address + '/api/agent-switch', {
+    method: 'POST', body: JSON.stringify(payload),
+    headers: { origin, cookie: cookies[principal], 'content-type': 'application/json' },
+  });
+  async function waitFor(fn) {
+    for (let retry = 0; retry < 60; retry++) {
+      const response = await fn();
+      if (response) return response;
+      await delay(50);
+    }
+    assert.fail('Expected the node operation to become available.');
+  }
+  assert.equal((await get('target', 'viewer')).status, 403);
+  assert.equal((await post(input, 'operator')).status, 403);
+  assert.equal((await post({ ...input, provider: 'unsupported' })).status, 400);
+  assert.equal(calls.length, 0);
+  const preview = await waitFor(async () => {
+    const result = await get('target', 'owner');
+    return result.ok ? result.json() : null;
+  });
+  assert.equal(preview.review, input.review);
+  await waitFor(async () => {
+    const result = await get('legacy', 'owner');
+    return result.status === 409 && (await result.json()).code === 'agent_switch_unsupported';
+  });
+  const legacySwitch = await post({ ...input, node: 'legacy' });
+  assert.equal(legacySwitch.status, 409);
+  assert.equal((await legacySwitch.json()).code, 'agent_switch_unsupported');
+  const targetSwitches = () => calls.filter(({ name, method }) => name === 'target' && method === 'switch-agent-handoff');
+  assert.equal(targetSwitches().length, 0);
+
+  const first = post(input);
+  await waitFor(() => targetSwitches()[0]);
+  assert.equal((await post(input)).status, 409);
+  assert.deepEqual(targetSwitches(), [{
+    name: 'target', method: 'switch-agent-handoff', args: {
+      agent: input.agent, pane: input.pane, provider: input.provider, review: input.review, requestId: input.requestId,
+    },
+  }]);
+  finish({ paneId: '%12', paneKey: '1.2.12.7' });
+  assert.equal((await first).status, 200);
 });

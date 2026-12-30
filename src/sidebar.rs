@@ -1,3 +1,4 @@
+pub(crate) mod expansion;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write, stdout};
@@ -114,13 +115,15 @@ impl SidebarView {
     }
 }
 
-const TASK_STATES: [Status; 6] = [
+const TASK_STATES: [Status; 8] = [
     Status::Backlog,
     Status::Todo,
     Status::InProgress,
     Status::Blocked,
     Status::Review,
     Status::Done,
+    Status::Cancelled,
+    Status::Archived,
 ];
 
 const TASK_SORTS: [TaskSort; 3] = [
@@ -294,21 +297,26 @@ impl TaskList {
     }
 }
 
-const FILTERED_AGENT_STATES: [DisplayState; 4] = [
+const FILTERED_AGENT_STATES: [DisplayState; 5] = [
     DisplayState::Blocked,
     DisplayState::Done,
     DisplayState::Working,
+    DisplayState::Background,
     DisplayState::Idle,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AgentStateFilter {
-    visible: [bool; 4],
+    visible: [bool; 5],
+    closed: bool,
 }
 
 impl Default for AgentStateFilter {
     fn default() -> Self {
-        Self { visible: [true; 4] }
+        Self {
+            visible: [true; 5],
+            closed: true,
+        }
     }
 }
 
@@ -330,16 +338,35 @@ impl AgentStateFilter {
         }
     }
 
-    fn enabled(self, state: DisplayState) -> bool {
-        FILTERED_AGENT_STATES
-            .iter()
-            .position(|candidate| *candidate == state)
-            .is_some_and(|index| self.visible[index])
+    fn matches(self, agent: &AgentSnapshot) -> bool {
+        if agent.exited {
+            self.closed
+        } else if agent.display_state == DisplayState::Unknown {
+            self == Self::default()
+        } else {
+            self.is_visible(agent.display_state)
+        }
+    }
+
+    // Web selection is inclusive. No selection means all states.
+    fn select(&mut self, index: usize) {
+        if *self == Self::default() {
+            self.visible.fill(false);
+            self.closed = false;
+        }
+        if index == self.visible.len() {
+            self.closed = !self.closed;
+        } else {
+            self.toggle(FILTERED_AGENT_STATES[index]);
+        }
+        if !self.closed && !self.visible.contains(&true) {
+            *self = Self::default();
+        }
     }
 }
 
-fn agent_state_counts(snapshot: Option<&Snapshot>) -> [usize; 4] {
-    let mut counts = [0; 4];
+fn agent_state_counts(snapshot: Option<&Snapshot>) -> [usize; 5] {
+    let mut counts = [0; 5];
     if let Some(snapshot) = snapshot {
         for agent in &snapshot.agents {
             if let Some(index) = FILTERED_AGENT_STATES
@@ -717,7 +744,7 @@ fn task_title(text: &str) -> Option<String> {
 fn worker_display(agent: &AgentSnapshot, member: &TeamMember) -> WorkerDisplay {
     if member.key.starts_with("direction:") {
         return WorkerDisplay {
-            name: crate::ui_language::executor_role().into(),
+            name: tr("Agent", "智能体").into(),
             title: agent_topic(agent).into(),
             direction: true,
         };
@@ -738,49 +765,6 @@ fn worker_display(agent: &AgentSnapshot, member: &TeamMember) -> WorkerDisplay {
         name: member.name.clone(),
         title,
         direction: false,
-    }
-}
-
-fn group_directions(
-    snapshot: &Snapshot,
-    roles: &[crate::direction::PaneRole],
-    teams: &mut TeamIndex,
-) {
-    let experts: HashMap<_, _> = roles
-        .iter()
-        .filter(|pane| pane.is_expert() && !pane.dead)
-        .map(|pane| (pane.session.as_str(), pane.pane.as_str()))
-        .collect();
-    for agent in &snapshot.agents {
-        if agent.exited
-            || agent.stale
-            || teams
-                .get(&agent.target.pane_id)
-                .is_some_and(|member| member.team_closed || member.pane_missing)
-        {
-            continue;
-        }
-        let session = agent.target.session_id.as_str();
-        let Some(expert) = experts.get(session) else {
-            continue;
-        };
-        teams.insert(
-            agent.target.pane_id.clone(),
-            TeamMember {
-                key: format!("direction:{session}"),
-                window: agent.target.window_id.clone(),
-                name: if *expert == agent.target.pane_id {
-                    "lead"
-                } else {
-                    "subagent"
-                }
-                .into(),
-                brief: None,
-                assignment: None,
-                pane_missing: false,
-                team_closed: false,
-            },
-        );
     }
 }
 
@@ -864,6 +848,7 @@ fn read_inventory(
                     "working" => DisplayState::Working,
                     "blocked" => DisplayState::Blocked,
                     "done" => DisplayState::Done,
+                    "background" => DisplayState::Background,
                     "idle" => DisplayState::Idle,
                     _ => DisplayState::Unknown,
                 };
@@ -1019,7 +1004,7 @@ pub(crate) fn shared_sidebar_data(
     cache: &mut Option<CachedSidebarInventory>,
     surface: &crate::tmux::SurfaceInventory,
 ) -> Option<SharedSidebarData> {
-    let (mut teams, focused, sessions, live_panes) =
+    let (teams, focused, sessions, live_panes) =
         read_inventory(paths, server, snapshot, cache, Some(surface))?;
     let session_paths: HashSet<_> = snapshot
         .sessions
@@ -1049,7 +1034,7 @@ pub(crate) fn shared_sidebar_data(
             Some((pane.to_owned(), surface.last_panes.get(window)?.clone()))
         })
         .collect();
-    group_directions(snapshot, &surface.directions, &mut teams);
+
     Some(SharedSidebarData {
         teams,
         focused,
@@ -1108,13 +1093,15 @@ impl SidebarViewport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Action {
+    Tool(char),
+    ClearNotifications,
     View,
     Kanban,
     Pinned,
     Menu,
     Close,
     Sort,
-    Filter(DisplayState),
+
     TaskFilters,
     FilterTask(usize),
     PinTask(u64),
@@ -1285,7 +1272,7 @@ fn reveal_foreground_team(
     pane: Option<&str>,
     last_worker: &mut Option<(String, String)>,
     expanded: &mut HashSet<String>,
-    expanded_pins: &mut HashSet<String>,
+    overrides: &HashMap<String, bool>,
 ) {
     let worker = pane.and_then(|pane| {
         let member = teams.get(pane)?;
@@ -1301,14 +1288,103 @@ fn reveal_foreground_team(
     });
     if worker != last_worker.as_ref().map(|(agent, team)| (agent, team)) {
         *last_worker = worker.map(|(agent, team)| {
-            expanded.insert(team.clone());
-            expanded_pins.insert(team.clone());
+            if overrides.get(team) != Some(&false) {
+                expanded.insert(team.clone());
+            }
             (agent.clone(), team.clone())
         });
     }
 }
 
+#[derive(Default, Clone)]
+struct AgentFacets {
+    query: String,
+    selected: HashSet<String>,
+    folded: HashSet<String>,
+}
+
+impl AgentFacets {
+    fn filtering(&self) -> bool {
+        !self.selected.is_empty() || !self.query.trim().is_empty()
+    }
+
+    fn matches(&self, agent: &AgentSnapshot) -> bool {
+        if !self.query.trim().is_empty() {
+            let fields = [
+                agent.label.as_str(),
+                agent.thread_name.as_deref().unwrap_or_default(),
+                agent.direction_manual_title.as_deref().unwrap_or_default(),
+                agent.sidebar_subtitle.as_deref().unwrap_or_default(),
+                agent_kind_name(agent.kind),
+                &agent.target.session_name,
+                &agent.target.window_name,
+                &agent.target.pane_id,
+            ]
+            .into_iter()
+            .chain(agent.sidebar_tags.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+            if !self
+                .query
+                .to_lowercase()
+                .split_whitespace()
+                .all(|word| fields.contains(word))
+            {
+                return false;
+            }
+        }
+        self.selected.is_empty()
+            || agent
+                .sidebar_tags
+                .iter()
+                .any(|tag| self.selected.contains(tag))
+    }
+
+    fn options(&self, snapshot: &Snapshot, groups: bool) -> Vec<String> {
+        let mut options = if groups {
+            self.folded.clone()
+        } else {
+            self.selected.clone()
+        };
+        for agent in &snapshot.agents {
+            options.extend(
+                agent
+                    .sidebar_tags
+                    .iter()
+                    .take(if groups { 1 } else { usize::MAX })
+                    .cloned(),
+            );
+        }
+        let mut options: Vec<_> = options.into_iter().collect();
+        options.sort();
+        options
+    }
+
+    fn toggle(&mut self, groups: bool, options: &[String], index: usize) {
+        let set = if groups {
+            &mut self.folded
+        } else {
+            &mut self.selected
+        };
+        if index == 0 {
+            set.clear();
+        } else if index == 1 {
+            *set = options
+                .iter()
+                .filter(|name| groups || !set.contains(*name))
+                .cloned()
+                .collect();
+        } else if let Some(name) = options.get(index - 2)
+            && !set.remove(name)
+        {
+            set.insert(name.clone());
+        }
+    }
+}
+
 fn switch_sidebar_view(
+    facets: &AgentFacets,
     paths: &Paths,
     view: &mut SidebarView,
     requested: SidebarView,
@@ -1334,6 +1410,7 @@ fn switch_sidebar_view(
     *rows = snapshot
         .map(|value| {
             sidebar_rows(
+                facets,
                 value,
                 detailed,
                 sort,
@@ -1351,6 +1428,8 @@ fn switch_sidebar_view(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DropdownKind {
+    Facets(usize, char),
+    Pins(usize),
     Views,
     TaskFilters,
     TaskSort,
@@ -1358,12 +1437,16 @@ enum DropdownKind {
 
 struct HeaderDropdown {
     kind: DropdownKind,
-    menu: NavigationList<()>,
+    menu: NavigationList<Action>,
+    pins: Vec<PinnedCard>,
+    options: Vec<String>,
+    choices: Vec<AgentChoice>,
 }
 
 impl DropdownKind {
     fn rows(self) -> usize {
         match self {
+            Self::Pins(count) | Self::Facets(count, _) => count,
             Self::Views => SidebarView::ALL.len(),
             Self::TaskFilters => TASK_STATES.len(),
             Self::TaskSort => TASK_SORTS.len(),
@@ -1372,7 +1455,10 @@ impl DropdownKind {
 
     fn action(self) -> Action {
         match self {
+            Self::Pins(_) => Action::Pinned,
             Self::Views => Action::View,
+            Self::Facets(_, 'g') => Action::Sort,
+            Self::Facets(_, key) => Action::Tool(key),
             Self::TaskFilters => Action::TaskFilters,
             Self::TaskSort => Action::Sort,
         }
@@ -1380,6 +1466,7 @@ impl DropdownKind {
 
     fn area(self, width: u16, content_height: usize) -> Rect {
         let (left, menu_width) = match self {
+            Self::Pins(_) | Self::Facets(..) => (0, width),
             Self::Views => (0, width.min(16)),
             Self::TaskFilters | Self::TaskSort => (width.saturating_sub(22), width.min(22)),
         };
@@ -1399,11 +1486,206 @@ impl DropdownKind {
                 .collect(),
         );
         menu.select(selected);
-        HeaderDropdown { kind: self, menu }
+        HeaderDropdown {
+            kind: self,
+            menu,
+            pins: Vec::new(),
+            options: Vec::new(),
+            choices: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum AgentChoice {
+    Heading(&'static str),
+    ShowStates,
+    State(usize, usize),
+    ResetTags,
+    Invert,
+    Tag(usize, usize),
+    Sort(AgentSort),
+    FoldAll(bool),
+    Group(usize),
+    Clear,
+    Notice(String, String),
+    Empty,
+}
+
+// The title is inert. The right-aligned action and close button each own
+// their displayed columns, including when CJK text occupies two cells.
+fn notification_header(
+    width: u16,
+    palette: SidebarPalette,
+    selected: bool,
+    empty: bool,
+) -> HeaderLayout {
+    let close = " × ";
+    let action = if width < 23 {
+        tr(" Clear ", " 清除 ")
+    } else {
+        tr(" Clear all ", " 全部清除 ")
+    };
+    let free = usize::from(width).saturating_sub(Span::raw(action).width() + 3);
+    let title = tr(" Notifications", " 通知");
+    let label = if Span::raw(title).width() <= free {
+        title
+    } else {
+        tr(" Alerts", " 通知")
+    };
+    let mut name = fit_text(label, free);
+    name.push_str(&" ".repeat(free - Span::raw(&name).width()));
+    let mut title_part = header_spacer(0, palette.raised);
+    title_part.text = name;
+    title_part.style = title_part
+        .style
+        .fg(palette.header_foreground)
+        .add_modifier(Modifier::BOLD);
+    let clear = header_button(
+        action,
+        Action::ClearNotifications,
+        if empty { palette.muted } else { palette.accent },
+        if selected && !empty {
+            palette.selection
+        } else {
+            palette.raised
+        },
+    );
+    HeaderLayout {
+        parts: vec![
+            title_part,
+            clear,
+            header_button(close, Action::Close, palette.foreground, palette.raised),
+        ],
     }
 }
 
 impl HeaderDropdown {
+    fn agents(key: char, snapshot: &Snapshot, facets: &AgentFacets) -> Self {
+        use AgentChoice::*;
+        let options = if key == 'b' {
+            Vec::new()
+        } else {
+            facets.options(snapshot, key == 'g')
+        };
+        let mut choices = Vec::new();
+        match key {
+            'f' => {
+                choices.push(ShowStates);
+                for (i, state) in FILTERED_AGENT_STATES.iter().enumerate() {
+                    choices.push(State(
+                        i,
+                        snapshot
+                            .agents
+                            .iter()
+                            .filter(|a| !a.exited && a.display_state == *state)
+                            .count(),
+                    ));
+                }
+                choices.push(State(
+                    FILTERED_AGENT_STATES.len(),
+                    snapshot.agents.iter().filter(|a| a.exited).count(),
+                ));
+                choices.extend([ResetTags, Invert]);
+                for (i, tag) in options.iter().enumerate() {
+                    choices.push(Tag(
+                        i,
+                        snapshot
+                            .agents
+                            .iter()
+                            .filter(|a| a.sidebar_tags.contains(tag))
+                            .count(),
+                    ));
+                }
+            }
+            'g' => {
+                choices.extend([
+                    Heading(tr("Sort", "排序")),
+                    Sort(AgentSort::Grouped),
+                    Sort(AgentSort::Prioritized),
+                    Heading(tr("Groups", "分组")),
+                    FoldAll(!options.iter().any(|x| facets.folded.contains(x))),
+                ]);
+                choices.extend((0..options.len()).map(Group));
+            }
+            _ => {
+                choices.push(Clear);
+                let mut events: Vec<_> = snapshot
+                    .agents
+                    .iter()
+                    .filter_map(|agent| {
+                        agent
+                            .attention
+                            .as_ref()
+                            .filter(|event| !event.seen)
+                            .map(|event| (event, agent))
+                    })
+                    .collect();
+                events.sort_by_key(|(event, _)| std::cmp::Reverse(event.since_unix_ms));
+                for (event, a) in events {
+                    choices.push(Notice(
+                        event.id.clone(),
+                        format!("{} · {}", agent_topic(a), state_name(a.display_state)),
+                    ));
+                }
+                if choices.len() == 1 {
+                    choices.push(Empty);
+                }
+            }
+        }
+        let mut d = DropdownKind::Facets(choices.len(), key).open(0);
+        d.menu.replace_rows(
+            choices
+                .iter()
+                .enumerate()
+                .map(|(i, choice)| (!matches!(choice, Heading(_) | Empty)).then(|| i.to_string()))
+                .collect(),
+        );
+        d.menu.select(1);
+        d.options = options;
+        d.choices = choices;
+        d
+    }
+
+    fn refresh_notifications(&mut self, snapshot: &Snapshot, facets: &AgentFacets) {
+        if !matches!(self.kind, DropdownKind::Facets(_, 'b')) {
+            return;
+        }
+        let mut refreshed = Self::agents('b', snapshot, facets);
+        if self.choices == refreshed.choices {
+            return;
+        }
+        // Never transfer a pressed row or keyboard selection to a new event.
+        if let Some(AgentChoice::Notice(id, _)) = self.choices.get(self.menu.selected)
+            && let Some(index) = refreshed
+                .choices
+                .iter()
+                .position(|item| matches!(item,AgentChoice::Notice(other,_) if id==other))
+        {
+            refreshed.menu.select(index);
+        }
+        *self = refreshed;
+    }
+
+    fn notification_controls(&self, area: Rect, palette: SidebarPalette) -> Vec<(Rect, Action)> {
+        if !matches!(self.kind, DropdownKind::Facets(_, 'b')) || self.menu.scroll != 0 {
+            return Vec::new();
+        }
+        notification_header(
+            area.width,
+            palette,
+            false,
+            self.choices.len() == 2 && matches!(self.choices[1], AgentChoice::Empty),
+        )
+        .regions(area)
+    }
+
+    fn pins(cards: &[PinnedCard]) -> Self {
+        let mut dropdown = DropdownKind::Pins(cards.len()).open(0);
+        dropdown.pins = cards.to_vec();
+        dropdown
+    }
+
     fn views(view: SidebarView) -> Self {
         DropdownKind::Views.open(
             SidebarView::ALL
@@ -1426,6 +1708,9 @@ impl HeaderDropdown {
         &self,
         frame: &mut ratatui::Frame,
         area: Rect,
+        facets: &AgentFacets,
+        states: AgentStateFilter,
+        sort: AgentSort,
         tasks: &TaskList,
         palette: SidebarPalette,
     ) {
@@ -1433,6 +1718,109 @@ impl HeaderDropdown {
         let style = Style::default().bg(palette.raised);
         self.menu.render(frame, |index, selected| {
             let (icon, label, color) = match self.kind {
+                DropdownKind::Facets(..) => {
+                    use AgentChoice::*;
+                    let check = |on| if on { "✓" } else { " " };
+                    let normal = palette.header_foreground;
+                    let accent = palette.accent;
+                    match &self.choices[index] {
+                        Heading(label) => (" ", label.to_string(), palette.muted),
+                        ShowStates => (
+                            "↺",
+                            if area.width < 19 {
+                                tr("States Show all", "状态 显示全部")
+                            } else {
+                                tr("Agent states  Show all", "智能体状态  显示全部")
+                            }
+                            .into(),
+                            accent,
+                        ),
+                        State(i, count) => {
+                            let (label, on, color) =
+                                if let Some(state) = FILTERED_AGENT_STATES.get(*i) {
+                                    (
+                                        state_name(*state),
+                                        states.visible[*i],
+                                        state_color_with_palette(*state, palette),
+                                    )
+                                } else {
+                                    (tr("Closed", "已关闭"), states.closed, palette.muted)
+                                };
+                            (
+                                if on && states != AgentStateFilter::default() {
+                                    "✓"
+                                } else {
+                                    "●"
+                                },
+                                format!("{label}  {count}"),
+                                color,
+                            )
+                        }
+                        ResetTags => ("↺", tr("Tags     Reset", "标签     重置").into(), accent),
+                        Invert => ("↔", tr("Invert tags", "反选标签").into(), normal),
+                        Tag(i, count) => (
+                            check(facets.selected.contains(&self.options[*i])),
+                            format!("{}  {count}", self.options[*i]),
+                            normal,
+                        ),
+                        Sort(value) => (
+                            check(*value == sort),
+                            if *value == AgentSort::Grouped {
+                                tr("By Tag", "按标签")
+                            } else {
+                                tr("By Priority", "按优先级")
+                            }
+                            .into(),
+                            normal,
+                        ),
+                        FoldAll(fold) => (
+                            if *fold { "▸" } else { "▾" },
+                            if *fold {
+                                tr("Collapse all", "全部收起")
+                            } else {
+                                tr("Expand all", "全部展开")
+                            }
+                            .into(),
+                            accent,
+                        ),
+                        Group(i) => (
+                            if facets.folded.contains(&self.options[*i]) {
+                                "▸"
+                            } else {
+                                "▾"
+                            },
+                            self.options[*i].clone(),
+                            normal,
+                        ),
+                        Clear => {
+                            return notification_header(
+                                area.width,
+                                palette,
+                                selected,
+                                matches!(self.choices.get(1), Some(Empty)),
+                            )
+                            .line();
+                        }
+                        Notice(_, label) => ("●", label.clone(), normal),
+                        Empty => (
+                            " ",
+                            tr("No notifications", "暂无通知").into(),
+                            palette.muted,
+                        ),
+                    }
+                }
+                DropdownKind::Pins(_) => {
+                    let label = match &self.pins[index] {
+                        PinnedCard::Session(session) => session.session_name.as_str(),
+                        PinnedCard::Agent(card) => pin_title(card),
+                        PinnedCard::Worker(agent, _) => agent_topic(agent),
+                    };
+                    (
+                        "",
+                        format!("{}  {}", index + 1, label),
+                        palette.header_foreground,
+                    )
+                }
                 DropdownKind::Views => {
                     let view = SidebarView::ALL[index];
                     (
@@ -1499,6 +1887,16 @@ fn apply_shared_preference<T: Copy + Eq>(
         return true;
     }
     false
+}
+
+fn orphan_folder_sidebar(server: &ServerIdentity) -> bool {
+    let Ok(pane) = std::env::var("TMUX_PANE") else {
+        return false;
+    };
+    crate::tmux::Tmux::new(server.clone()).output_with_timeout(
+        &["display-message","-p","-t",&pane,"#{pane_pid}|#{window_panes}|#{window_linked}|#{@pane_role}|#{?@workbench_agent_folder,1,0}"],
+        Duration::from_millis(250)
+    ).is_ok_and(|row|row.trim()==format!("{}|1|0|sidebar|1",std::process::id()))
 }
 
 fn event_loop(
@@ -1596,9 +1994,22 @@ fn event_loop(
     let mut selection_targets = initial_data.selection_targets;
     let mut pending_view = None;
     let mut pending_sort = None;
+    let store = expansion::Store::new(paths, server);
+    let wake = if is_popup {
+        None
+    } else {
+        crate::layout::sidebar_window(server)
+            .and_then(|window| expansion::Wake::listen(paths, server, &window).ok())
+    };
+    let mut disclosure = store.read().unwrap_or_default();
+    let mut pending_disclosure = None;
     let mut expanded = HashSet::new();
-    let mut expanded_pins = HashSet::new();
+    for (key, open) in &disclosure.teams {
+        set_membership(&mut expanded, key, *open);
+    }
+
     let mut pinned_scroll = 0;
+
     let mut pinned_entries = Vec::new();
     let mut last_worker = None;
     if let Some(snapshot) = &snapshot {
@@ -1608,14 +2019,22 @@ fn event_loop(
             foreground_pane.as_deref(),
             &mut last_worker,
             &mut expanded,
-            &mut expanded_pins,
+            &disclosure.teams,
         );
     }
+    let mut facets = AgentFacets {
+        folded: disclosure.folded.clone(),
+        ..Default::default()
+    };
+    let mut searching = false;
+    let mut tool_key = None;
+    let mut toolbar = HeaderLayout::default();
     let mut state_filter = AgentStateFilter::default();
     let mut rows = snapshot
         .as_ref()
         .map(|snapshot| {
             sidebar_rows(
+                &facets,
                 snapshot,
                 detailed,
                 agent_sort,
@@ -1636,6 +2055,7 @@ fn event_loop(
         tasks.update_rows(&mut rows, &mut navigation);
     }
     let mut dropdown: Option<HeaderDropdown> = None;
+    let mut acknowledged = HashSet::<String>::new();
     let mut startup_selection = None;
     if let Some(snapshot) = &snapshot
         && let Some(index) = initial_row(&rows, snapshot, &selection_targets, is_popup)
@@ -1666,6 +2086,7 @@ fn event_loop(
                 }
             }
             if now_visible && !visible {
+                pending_disclosure = store.read().ok();
                 last_worker = None;
             }
             visible = now_visible;
@@ -1675,11 +2096,30 @@ fn event_loop(
             next_refresh = Instant::now() + refresh_interval(visible || low_process_churn);
             match result {
                 Ok(SidebarFrame {
-                    snapshot: fetched,
+                    snapshot: mut fetched,
                     data,
                     pin_order: refreshed_order,
                     foreground_pane: current_pane,
                 }) => {
+                    // A frame already in flight when Clear all was clicked can
+                    // contain events the daemon has since acknowledged.
+                    if !acknowledged.is_empty() {
+                        let mut stale = HashSet::new();
+                        for event in fetched
+                            .agents
+                            .iter_mut()
+                            .filter_map(|a| a.attention.as_mut())
+                        {
+                            if !event.seen && acknowledged.contains(&event.id) {
+                                event.seen = true;
+                                stale.insert(event.id.clone());
+                            }
+                        }
+                        acknowledged = stale;
+                    }
+                    if let Some(menu) = &mut dropdown {
+                        menu.refresh_notifications(&fetched, &facets);
+                    }
                     foreground_pane = current_pane;
                     pin_order = refreshed_order;
                     let view_changed =
@@ -1696,7 +2136,7 @@ fn event_loop(
                         foreground_pane.as_deref(),
                         &mut last_worker,
                         &mut expanded,
-                        &mut expanded_pins,
+                        &disclosure.teams,
                     );
                     if view_changed {
                         dropdown = None;
@@ -1710,6 +2150,7 @@ fn event_loop(
                         }
                     } else {
                         rows = sidebar_rows(
+                            &facets,
                             &fetched,
                             detailed,
                             agent_sort,
@@ -1763,6 +2204,43 @@ fn event_loop(
             }
             dirty = true;
         }
+        if let Some(latest) = pending_disclosure.take()
+            && latest != disclosure
+        {
+            disclosure = latest;
+            facets.folded.clone_from(&disclosure.folded);
+            for (key, open) in &disclosure.teams {
+                set_membership(&mut expanded, key, *open);
+            }
+            pinned_scroll = 0;
+            navigation.cancel_press();
+            if let Some(snapshot) = &snapshot {
+                if let Some(menu) = &mut dropdown
+                    && matches!(menu.kind, DropdownKind::Facets(_, 'g'))
+                {
+                    for choice in &mut menu.choices {
+                        if let AgentChoice::FoldAll(fold) = choice {
+                            *fold = !menu.options.iter().any(|x| facets.folded.contains(x));
+                        }
+                    }
+                }
+                if view == SidebarView::Agents {
+                    rows = sidebar_rows(
+                        &facets,
+                        snapshot,
+                        detailed,
+                        agent_sort,
+                        &teams,
+                        &expanded,
+                        view,
+                        state_filter,
+                        &focused,
+                    );
+                    navigation.replace_rows(rows.iter().map(selection_key).collect());
+                }
+            }
+            dirty = true;
+        }
         if Instant::now() >= next_refresh {
             let _ = refresh_tx.try_send(false);
             next_refresh = Instant::now() + refresh_interval(visible || low_process_churn);
@@ -1777,6 +2255,7 @@ fn event_loop(
         let body_height = usize::from(size.height).max(1);
         let footer_height = 2 * usize::from(popup_mode());
         let content_height = body_height.saturating_sub(footer_height);
+        let tools = usize::from(view == SidebarView::Agents && searching && content_height >= 4);
         if last_size != Some(size) {
             last_size = Some(size);
             dirty = true;
@@ -1793,26 +2272,55 @@ fn event_loop(
                 detailed,
                 agent_sort,
                 &teams,
-                &expanded_pins,
+                &expanded,
                 &focused,
                 &focused_sessions,
                 snapshot.as_ref(),
             );
+            if view == SidebarView::Agents
+                && (facets.filtering() || state_filter != AgentStateFilter::default())
+            {
+                focus_cards.retain(|card| {
+                    card.agent()
+                        .is_some_and(|a| state_filter.matches(a) && facets.matches(a))
+                });
+            }
             pin_order.sort(&mut focus_cards);
         }
-        let shown_focus = visible_focus_cards(content_height, notice, focus_cards.len());
+        let capacity = if disclosure.pins_collapsed {
+            0
+        } else {
+            pin_capacity(content_height - tools, notice)
+        };
+        let shown_focus = capacity.min(focus_cards.len());
         if dirty {
-            pinned_entries = pinned_sidebar_entries(&focus_cards, shown_focus, state_filter);
+            pinned_entries = if capacity == 0 {
+                Vec::new()
+            } else {
+                pinned_sidebar_entries(&focus_cards, state_filter)
+            };
+            // A refresh must not retarget a pending click or Enter to a different pin.
+            if dropdown.as_ref().is_some_and(|d| {
+                matches!(d.kind, DropdownKind::Pins(_))
+                    && !d
+                        .pins
+                        .iter()
+                        .map(PinnedCard::action)
+                        .eq(focus_cards.iter().map(PinnedCard::action))
+            }) {
+                dropdown = None;
+            }
             let leading: Vec<_> = pinned_entries
                 .iter()
                 .map(|card| (Rect::new(0, 0, 1, 1), card.action()))
                 .collect();
             navigation.set_leading_actions(&leading);
         }
-        let shown_entries = visible_focus_cards(content_height, notice, pinned_entries.len());
+        let shown_entries = capacity.min(pinned_entries.len());
         pinned_scroll = pinned_scroll.min(pinned_entries.len().saturating_sub(shown_entries));
         let shown_pins = &pinned_entries[pinned_scroll..pinned_scroll + shown_entries];
-        let viewport = SidebarViewport::new(content_height, notice, shown_entries);
+        let mut viewport = SidebarViewport::new(content_height - tools, notice, shown_entries);
+        viewport.first_row += tools;
         let menu_area = dropdown
             .as_ref()
             .map(|menu| menu.kind.area(size.width, content_height))
@@ -1839,17 +2347,41 @@ fn event_loop(
                 focus_cards.len(),
                 shown_focus,
                 HeaderState {
-                    agent_counts: agent_state_counts(snapshot.as_ref()),
-                    agents: state_filter,
                     tasks: tasks.filters,
                     task_sort: tasks.sort,
                 },
                 active_dropdown.as_ref().or(hovered_action),
                 palette,
             );
+            if view == SidebarView::Agents {
+                for part in &mut header_layout.parts {
+                    let active = match part.action {
+                        Some(Action::Tool('/')) => searching || !facets.query.is_empty(),
+                        Some(Action::Tool('f')) => {
+                            !facets.selected.is_empty()
+                                || state_filter != AgentStateFilter::default()
+                        }
+                        Some(Action::Tool('b')) => snapshot.as_ref().is_some_and(|s| {
+                            s.agents
+                                .iter()
+                                .any(|a| a.attention.as_ref().is_some_and(|e| !e.seen))
+                        }),
+                        _ => false,
+                    };
+                    if active {
+                        part.style = part.style.fg(palette.accent).add_modifier(Modifier::BOLD);
+                    }
+                }
+            }
+            if tools > 0 {
+                toolbar = HeaderLayout::search(size.width, &facets, palette);
+            }
             terminal.draw(|frame| {
                 let area = frame.area();
                 let mut header = vec![header_layout.line()];
+                if tools > 0 {
+                    header.push(toolbar.line());
+                }
                 for card in shown_pins {
                     let action = card.action();
                     let selected = navigation.focused_action() == Some(&action);
@@ -1933,9 +2465,18 @@ fn event_loop(
                     };
                     style_hover(line, !selected && navigation.is_hovered(index), palette)
                 });
-                if rows.is_empty() && notice != Some("disconnected") {
+                if rows.is_empty()
+                    && notice != Some("disconnected")
+                    && (view != SidebarView::Agents || focus_cards.is_empty())
+                {
                     frame.render_widget(
                         Paragraph::new(match view {
+                            SidebarView::Agents
+                                if facets.filtering()
+                                    || state_filter != AgentStateFilter::default() =>
+                            {
+                                tr("No matching agents", "没有匹配的智能体")
+                            }
                             SidebarView::Agents => {
                                 crate::ui_language::text("no agents", "暂无智能体")
                             }
@@ -1974,7 +2515,15 @@ fn event_loop(
                     );
                 }
                 if let Some(menu) = &dropdown {
-                    menu.render(frame, menu_area, &tasks, palette);
+                    menu.render(
+                        frame,
+                        menu_area,
+                        &facets,
+                        state_filter,
+                        agent_sort,
+                        &tasks,
+                        palette,
+                    );
                 }
             })?;
             if !runtime_registered && snapshot.is_some() {
@@ -1984,18 +2533,34 @@ fn event_loop(
             dirty = false;
         }
 
-        let input = if let Some(input) = terminal.backend_mut().take_pending_input() {
+        let input = if let Some(key) = tool_key.take() {
+            Event::Key(event::KeyEvent::new(key, event::KeyModifiers::NONE))
+        } else if let Some(input) = terminal.backend_mut().take_pending_input() {
             input
         } else {
-            if !event::poll(if visible {
-                Duration::from_millis(50)
-            } else {
-                Duration::from_millis(250)
-            })? {
+            let timeout = Duration::from_millis(if visible { 50 } else { 250 });
+            if let Some(wake) = &wake {
+                if !event::poll(Duration::ZERO)? {
+                    if wake.wait(timeout)? {
+                        pending_disclosure = store.read().ok();
+                        let _ = refresh_tx.try_send(false);
+                        next_refresh = Instant::now() + refresh_interval(true);
+                        continue;
+                    }
+                    if !event::poll(Duration::ZERO)? {
+                        continue;
+                    }
+                }
+            } else if !event::poll(timeout)? {
                 continue;
             }
             event::read()?
         };
+        // tmux expands the sidebar when its last sibling exits. Only retire
+        // ourselves in a managed, unlinked folder window. Never close a shell.
+        if !is_popup && matches!(input, Event::Resize(..)) && orphan_folder_sidebar(server) {
+            return Ok(());
+        }
         let Some(input) = terminal.backend_mut().input(input)? else {
             continue;
         };
@@ -2005,11 +2570,33 @@ fn event_loop(
             startup_selection = None;
         }
         if matches!(input, Event::FocusGained) || (!visible && !matches!(input, Event::FocusLost)) {
+            pending_disclosure = store.read().ok();
             let _ = refresh_tx.try_send(true);
             visible = true;
             next_refresh = Instant::now() + refresh_interval(true);
         }
         dirty = true;
+        // A header click can switch panels in one gesture. Consume the press
+        // when the active trigger was clicked again, so it just closes.
+        if let Event::Mouse(mouse) = &input
+            && mouse.row == 0
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        {
+            let hit = header_layout
+                .regions(Rect::new(0, 0, size.width, 1))
+                .into_iter()
+                .find(|(r, _)| r.contains((mouse.column, 0).into()))
+                .map(|(_, a)| a);
+            let same = dropdown
+                .take()
+                .is_some_and(|d| Some(d.kind.action()) == hit)
+                || (searching && hit == Some(Action::Tool('/')));
+            searching = false;
+            if same {
+                navigation.cancel_press();
+                continue;
+            }
+        }
         if let Some(menu) = &mut dropdown {
             let kind = menu.kind;
             let (selected, close) = match input {
@@ -2022,10 +2609,30 @@ fn event_loop(
                 }
                 Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                     KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => (None, true),
+                    KeyCode::Char(number @ '1'..='9') if matches!(kind, DropdownKind::Pins(_)) => {
+                        let index = number as usize - '1' as usize;
+                        (
+                            (index < menu.pins.len()).then_some(index),
+                            index < menu.pins.len(),
+                        )
+                    }
+                    KeyCode::Char(c @ ('f' | 'g' | 'b' | '/'))
+                        if matches!(kind, DropdownKind::Facets(..)) =>
+                    {
+                        if !matches!(kind,DropdownKind::Facets(_,k) if c==k) {
+                            tool_key = Some(KeyCode::Char(c));
+                        }
+                        (None, true)
+                    }
                     KeyCode::Char('f') if kind == DropdownKind::TaskFilters => (None, true),
                     KeyCode::Char('o') if kind == DropdownKind::TaskSort => (None, true),
-                    KeyCode::Enter => (Some(menu.menu.selected), kind != DropdownKind::TaskFilters),
-                    KeyCode::Char(' ') if kind == DropdownKind::TaskFilters => {
+                    KeyCode::Enter => (
+                        Some(menu.menu.selected),
+                        !matches!(kind, DropdownKind::TaskFilters | DropdownKind::Facets(..)),
+                    ),
+                    KeyCode::Char(' ')
+                        if matches!(kind, DropdownKind::TaskFilters | DropdownKind::Facets(..)) =>
+                    {
                         (Some(menu.menu.selected), false)
                     }
                     KeyCode::Char('1'..='6') if kind == DropdownKind::TaskFilters => {
@@ -2045,10 +2652,25 @@ fn event_loop(
                     ) && !menu_area.contains((mouse.column, mouse.row).into())
                     {
                         (None, true)
-                    } else if menu.menu.mouse(mouse, &[]).is_some() {
-                        (Some(menu.menu.selected), kind != DropdownKind::TaskFilters)
                     } else {
-                        (None, false)
+                        let controls = menu.notification_controls(menu_area, palette);
+                        match menu.menu.mouse(mouse, &controls) {
+                            Some(Hit::Action(Action::Close)) => (None, true),
+                            Some(Hit::Action(Action::ClearNotifications)) => (Some(0), false),
+                            Some(Hit::Item(_))
+                                if !controls.is_empty() && menu.menu.selected == 0 =>
+                            {
+                                (None, false)
+                            }
+                            Some(Hit::Item(_)) => (
+                                Some(menu.menu.selected),
+                                !matches!(
+                                    kind,
+                                    DropdownKind::TaskFilters | DropdownKind::Facets(..)
+                                ),
+                            ),
+                            _ => (None, false),
+                        }
                     }
                 }
                 Event::FocusLost => {
@@ -2062,6 +2684,107 @@ fn event_loop(
             }
             if let Some(index) = selected {
                 match kind {
+                    DropdownKind::Facets(_, _) => {
+                        use AgentChoice::*;
+                        if let (Some(menu), Some(snapshot)) = (&mut dropdown, &mut snapshot) {
+                            let mut close = false;
+                            let mut new_sort = None;
+                            match menu.choices[index].clone() {
+                                ShowStates => state_filter = AgentStateFilter::default(),
+                                State(i, _) => state_filter.select(i),
+                                ResetTags => facets.selected.clear(),
+                                Invert => facets.toggle(false, &menu.options, 1),
+                                Tag(i, _) => facets.toggle(false, &menu.options, i + 2),
+                                Sort(sort) => {
+                                    new_sort = Some(sort);
+                                    close = true;
+                                }
+                                Group(i) => {
+                                    new_sort = Some(AgentSort::Grouped);
+                                    let group = &menu.options[i];
+                                    let fold = !facets.folded.contains(group);
+                                    pending_disclosure = Some(store.change(|state| {
+                                        set_membership(&mut state.folded, group, fold);
+                                    })?);
+                                }
+                                FoldAll(fold) => {
+                                    new_sort = Some(AgentSort::Grouped);
+                                    pending_disclosure = Some(store.change(|state| {
+                                        state.folded.clear();
+                                        if fold {
+                                            state.folded.extend(menu.options.iter().cloned());
+                                        }
+                                    })?);
+                                    close = true;
+                                }
+                                Clear => {
+                                    for choice in &menu.choices {
+                                        if let Notice(id, _) = choice {
+                                            acknowledge_attention(
+                                                &paths.socket_for_server(&server.key),
+                                                id,
+                                            )?;
+                                            acknowledged.insert(id.clone());
+                                        }
+                                    }
+                                    for event in snapshot
+                                        .agents
+                                        .iter_mut()
+                                        .filter_map(|a| a.attention.as_mut())
+                                    {
+                                        if acknowledged.contains(&event.id) {
+                                            event.seen = true;
+                                        }
+                                    }
+                                    let _ = refresh_tx.try_send(true);
+                                    close = true;
+                                }
+                                Notice(id, _) => {
+                                    if let Some(a) = snapshot.agents.iter().find(|a| {
+                                        a.attention.as_ref().is_some_and(|e| e.id == id && !e.seen)
+                                    }) && activate(&[Row::Agent(a.clone())], 0)?
+                                        && popup_mode()
+                                    {
+                                        return Ok(());
+                                    }
+                                    close = true;
+                                }
+                                Empty | Heading(_) => continue,
+                            }
+                            if let Some(sort) = new_sort
+                                && sort != agent_sort
+                            {
+                                agent_sort = sort;
+                                persist_agent_sort(paths, sort)?;
+                                pending_sort = Some((sort, Instant::now()));
+                                let _ = refresh_tx.try_send(true);
+                            }
+                            if close {
+                                dropdown = None;
+                            }
+                            pinned_scroll = 0;
+                            rows = sidebar_rows(
+                                &facets,
+                                snapshot,
+                                detailed,
+                                agent_sort,
+                                &teams,
+                                &expanded,
+                                view,
+                                state_filter,
+                                &focused,
+                            );
+                            navigation = sidebar_navigation(&rows);
+                        }
+                    }
+                    DropdownKind::Pins(_) => {
+                        if let Some(card) = focus_cards.get(index)
+                            && activate_pinned(card)?
+                            && popup_mode()
+                        {
+                            return Ok(());
+                        }
+                    }
                     DropdownKind::TaskFilters => {
                         tasks.toggle_filter(index, &mut rows, &mut navigation);
                     }
@@ -2072,6 +2795,7 @@ fn event_loop(
                         let requested = SidebarView::ALL[index];
                         if requested != view {
                             switch_sidebar_view(
+                                &facets,
                                 paths,
                                 &mut view,
                                 requested,
@@ -2093,6 +2817,88 @@ fn event_loop(
                 }
             }
             continue;
+        }
+        if view == SidebarView::Agents {
+            let mut refilter = false;
+            match &input {
+                Event::Key(key) if key.kind == KeyEventKind::Press && searching => {
+                    match key.code {
+                        KeyCode::Esc => {
+                            facets.query.clear();
+                            searching = false;
+                        }
+                        KeyCode::Enter => {
+                            searching = false;
+                            continue;
+                        }
+                        KeyCode::Backspace => {
+                            facets.query.pop();
+                        }
+                        KeyCode::Char('u')
+                            if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
+                        {
+                            facets.query.clear()
+                        }
+                        KeyCode::Char(ch)
+                            if !key.modifiers.intersects(
+                                event::KeyModifiers::CONTROL | event::KeyModifiers::ALT,
+                            ) =>
+                        {
+                            facets.query.push(ch)
+                        }
+                        _ => continue,
+                    }
+                    refilter = true;
+                }
+                Event::Paste(text) if searching => {
+                    facets
+                        .query
+                        .extend(text.chars().filter(|c| !c.is_control()));
+                    refilter = true;
+                }
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('/') =>
+                {
+                    searching = true;
+                    continue;
+                }
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && (key.code == KeyCode::Char('!')
+                            || key.code == KeyCode::Esc && !facets.query.is_empty()) =>
+                {
+                    if key.code == KeyCode::Char('!') {
+                        facets.selected.clear();
+                        state_filter = AgentStateFilter::default();
+                    }
+                    facets.query.clear();
+                    refilter = true;
+                }
+                Event::Mouse(mouse)
+                    if mouse.row > 1 && matches!(mouse.kind, MouseEventKind::Up(_)) =>
+                {
+                    searching = false
+                }
+                _ => {}
+            }
+            if refilter {
+                pinned_scroll = 0;
+                if let Some(snapshot) = &snapshot {
+                    rows = sidebar_rows(
+                        &facets,
+                        snapshot,
+                        detailed,
+                        agent_sort,
+                        &teams,
+                        &expanded,
+                        view,
+                        state_filter,
+                        &focused,
+                    );
+                    navigation = sidebar_navigation(&rows);
+                }
+                continue;
+            }
         }
         match input {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -2116,12 +2922,22 @@ fn event_loop(
                     }
                     KeyCode::Char(number @ '1'..='9') => {
                         let index = number as usize - '1' as usize;
-                        if let Some(card) = focus_cards.iter().take(shown_focus).nth(index)
+                        if let Some(card) = focus_cards.get(index)
                             && activate_pinned(card)?
                             && popup_mode()
                         {
                             return Ok(());
                         }
+                    }
+                    KeyCode::Char('0') if !focus_cards.is_empty() => {
+                        dropdown = Some(HeaderDropdown::pins(&focus_cards));
+                    }
+                    KeyCode::Char('P') if !task_view => {
+                        pending_disclosure =
+                            Some(store.change(|state| {
+                                state.pins_collapsed = !disclosure.pins_collapsed
+                            })?);
+                        pinned_scroll = 0;
                     }
                     KeyCode::Char('p') if task_view => {
                         if navigation.selection_visible
@@ -2171,6 +2987,30 @@ fn event_loop(
                     KeyCode::Tab | KeyCode::BackTab => {
                         dropdown = Some(HeaderDropdown::views(view));
                     }
+                    KeyCode::Char(key @ ('f' | 'g' | 'b')) if view == SidebarView::Agents => {
+                        if let Some(snapshot) = &snapshot {
+                            dropdown = Some(HeaderDropdown::agents(key, snapshot, &facets));
+                        }
+                    }
+                    KeyCode::Char('+') if view == SidebarView::Agents => {
+                        let pane = source_pane().ok_or("sidebar source pane unavailable")?;
+                        let client = current_client()?;
+                        if run_workbench(
+                            &[
+                                "status-menu",
+                                "menu",
+                                "--pane",
+                                &pane,
+                                "--client",
+                                &client,
+                                "--view",
+                                "create",
+                            ],
+                            true,
+                        )? {
+                            return Ok(());
+                        }
+                    }
                     KeyCode::Char('f') if task_view => {
                         dropdown = Some(DropdownKind::TaskFilters.open(0));
                     }
@@ -2206,7 +3046,9 @@ fn event_loop(
                             .filter(|team| team.workers > 0);
                         if let Some(team) = pin_team {
                             if let Some(open) = key_event_direction(key.code, team.expanded) {
-                                set_team_expanded(&mut expanded_pins, &team.key, open);
+                                pending_disclosure = Some(store.change(|state| {
+                                    state.teams.insert(team.key.clone(), open);
+                                })?);
                             }
                         } else if navigation.selection_visible
                             && let Some(Row::Team(_, summary) | Row::TeamSub(_, _, summary)) =
@@ -2218,20 +3060,9 @@ fn event_loop(
                                     Some(open) => open,
                                     None => expanded.contains(&team_key),
                                 };
-                            set_team_expanded(&mut expanded, &team_key, open);
-                            if let Some(snapshot) = &snapshot {
-                                rows = sidebar_rows(
-                                    snapshot,
-                                    detailed,
-                                    agent_sort,
-                                    &teams,
-                                    &expanded,
-                                    view,
-                                    state_filter,
-                                    &focused,
-                                );
-                                navigation.replace_rows(rows.iter().map(selection_key).collect());
-                            }
+                            pending_disclosure = Some(store.change(|state| {
+                                state.teams.insert(team_key.clone(), open);
+                            })?);
                         }
                     }
                     KeyCode::Enter => {
@@ -2319,6 +3150,7 @@ fn event_loop(
                         detailed = !detailed;
                         if let Some(snapshot) = &snapshot {
                             rows = sidebar_rows(
+                                &facets,
                                 snapshot,
                                 detailed,
                                 agent_sort,
@@ -2379,8 +3211,8 @@ fn event_loop(
                 }
             }
             Event::Mouse(mouse) => {
-                if mouse.row > 0
-                    && usize::from(mouse.row) <= shown_entries * 2
+                if usize::from(mouse.row) > tools
+                    && usize::from(mouse.row) <= tools + shown_entries * 2
                     && pinned_entries.len() > shown_entries
                 {
                     match mouse.kind {
@@ -2400,7 +3232,11 @@ fn event_loop(
                     &header_layout,
                     popup_mode(),
                     shown_pins,
+                    tools as u16,
                 );
+                if tools > 0 {
+                    actions.extend(toolbar.regions(Rect::new(0, 1, size.width, 1)));
+                }
                 if view == SidebarView::Sessions && size.width >= 8 {
                     for index in navigation.visible_rows() {
                         if let Some(Row::Session(session)) = rows.get(index) {
@@ -2447,6 +3283,12 @@ fn event_loop(
                     continue;
                 };
                 match hit {
+                    Hit::Action(Action::Tool('/')) if searching => {}
+                    Hit::Action(Action::Tool('x')) if searching => {
+                        tool_key = Some(KeyCode::Esc);
+                    }
+                    Hit::Action(Action::Tool(key)) => tool_key = Some(KeyCode::Char(key)),
+                    Hit::Action(Action::ClearNotifications) => continue,
                     Hit::Action(Action::Close) => return Ok(()),
                     Hit::Action(Action::View) => {
                         dropdown = Some(HeaderDropdown::views(view));
@@ -2466,7 +3308,15 @@ fn event_loop(
                         tasks.toggle_pin(paths, id, &mut rows, &mut navigation);
                     }
                     Hit::Action(Action::Pinned) => {
-                        if show_pinned_menu(&focus_cards, view, Some((mouse.column, mouse.row)))? {
+                        if focus_cards.len() > 9
+                            || (!focus_cards.is_empty() && focus_cards.len() + 4 > content_height)
+                        {
+                            dropdown = Some(HeaderDropdown::pins(&focus_cards));
+                        } else if show_pinned_menu(
+                            &focus_cards,
+                            view,
+                            Some((mouse.column, mouse.row)),
+                        )? {
                             return Ok(());
                         }
                     }
@@ -2482,32 +3332,8 @@ fn event_loop(
                             return Ok(());
                         }
                     }
-                    Hit::Action(Action::Filter(state)) => {
-                        let selected = if navigation.is_selected(navigation.selected) {
-                            rows.get(navigation.selected).and_then(selection_key)
-                        } else {
-                            None
-                        };
-                        state_filter.toggle(state);
-                        if let Some(snapshot) = &snapshot {
-                            rows = sidebar_rows(
-                                snapshot,
-                                detailed,
-                                agent_sort,
-                                &teams,
-                                &expanded,
-                                view,
-                                state_filter,
-                                &focused,
-                            );
-                            navigation = sidebar_navigation(&rows);
-                            if let Some(index) = selected.as_ref().and_then(|selected| {
-                                rows.iter()
-                                    .position(|row| selection_key(row).as_ref() == Some(selected))
-                            }) {
-                                navigation.select(index);
-                            }
-                        }
+                    Hit::Action(Action::Sort) if view == SidebarView::Agents => {
+                        tool_key = Some(KeyCode::Char('g'))
                     }
                     Hit::Action(Action::Sort) if task_view => {
                         dropdown = Some(HeaderDropdown::task_sort(tasks.sort));
@@ -2522,6 +3348,7 @@ fn event_loop(
                         let _ = refresh_tx.try_send(true);
                         if let Some(snapshot) = &snapshot {
                             rows = sidebar_rows(
+                                &facets,
                                 snapshot,
                                 detailed,
                                 agent_sort,
@@ -2545,11 +3372,13 @@ fn event_loop(
                             .find(|(_, card)| card.matches(&action))
                         {
                             if mouse.kind == MouseEventKind::Up(MouseButton::Left)
-                                && usize::from(mouse.row) == 1 + 2 * index
+                                && usize::from(mouse.row) == 1 + tools + 2 * index
                                 && let Some((agent, team)) = card.team()
                                 && team_arrow_hit(agent, team, mouse.column, size.width)
                             {
-                                set_team_expanded(&mut expanded_pins, &team.key, !team.expanded);
+                                pending_disclosure = Some(store.change(|state| {
+                                    state.teams.insert(team.key.clone(), !team.expanded);
+                                })?);
                                 continue;
                             }
                             let navigated = if right_click {
@@ -2574,20 +3403,9 @@ fn event_loop(
                             && let Some(Row::Team(agent, summary)) = rows.get(clicked_row)
                             && team_arrow_hit(agent, summary, mouse.column, size.width)
                         {
-                            set_team_expanded(&mut expanded, &summary.key, !summary.expanded);
-                            if let Some(snapshot) = &snapshot {
-                                rows = sidebar_rows(
-                                    snapshot,
-                                    detailed,
-                                    agent_sort,
-                                    &teams,
-                                    &expanded,
-                                    view,
-                                    state_filter,
-                                    &focused,
-                                );
-                                navigation.replace_rows(rows.iter().map(selection_key).collect());
-                            }
+                            pending_disclosure = Some(store.change(|state| {
+                                state.teams.insert(summary.key.clone(), !summary.expanded);
+                            })?);
                             continue;
                         }
                         let navigated = if right_click {
@@ -2680,6 +3498,48 @@ fn fetch_sidebar_frame(
 
 // A snapshot and its team identities form one display frame. A temporary
 // tmux inventory failure must not promote retained workers to ordinary agents.
+#[derive(serde::Deserialize)]
+struct SidebarTopic {
+    #[serde(default)]
+    subtitle: Option<String>,
+    title: String,
+    group: String,
+    tags: Vec<String>,
+    history: bool,
+}
+
+fn apply_topics(paths: &Paths, snapshot: &mut Snapshot) {
+    let path = paths.state_dir.join("kanban/sidebar-topics.json");
+    let topics = crate::state_db::read(path)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<HashMap<String, SidebarTopic>>(&data).ok())
+        .unwrap_or_default();
+    for agent in &mut snapshot.agents {
+        let topic = topics.get(&agent.instance_id);
+        let group = match topic {
+            _ if agent.target.session_name.starts_with("Previous Agent ")
+                || topic.is_some_and(|t| t.history) =>
+            {
+                tr("History", "历史会话")
+            }
+            Some(t) if !t.group.trim().is_empty() => &t.group,
+            _ => tr("Other Agents", "其他任务"),
+        };
+        agent.sidebar_subtitle = topic
+            .and_then(|t| t.subtitle.clone())
+            .filter(|text| !text.is_empty());
+        agent.sidebar_tags = vec![group.to_owned()];
+        if let Some(t) = topic {
+            agent
+                .sidebar_tags
+                .extend(t.tags.iter().filter(|tag| *tag != group).cloned());
+            if !t.title.trim().is_empty() {
+                agent.direction_manual_title = Some(t.title.clone());
+            }
+        }
+    }
+}
+
 fn sidebar_state(
     paths: &Paths,
     server: &ServerIdentity,
@@ -2691,7 +3551,11 @@ fn sidebar_state(
         .ok_or_else(|| "shared sidebar inventory unavailable".to_owned())?;
     prune_closed_pane_tombstones(&mut snapshot, &data.live_panes);
     let mut data = data.clone();
-    add_fixed_direction_pins(&snapshot, &surface.directions, &mut data);
+    // Older daemons may still supply legacy session families. Real Agent
+    // Team memberships are independent of those session markers.
+    data.teams
+        .retain(|_, member| !member.key.starts_with("direction:"));
+    apply_topics(paths, &mut snapshot);
     Ok(SidebarFrame {
         snapshot,
         data,
@@ -2702,56 +3566,6 @@ fn sidebar_state(
         foreground_pane: source_pane()
             .and_then(|source| foreground_pane(surface, &source).map(str::to_owned)),
     })
-}
-
-fn add_fixed_direction_pins(
-    snapshot: &Snapshot,
-    roles: &[crate::direction::PaneRole],
-    data: &mut SharedSidebarData,
-) {
-    for session in snapshot
-        .sessions
-        .iter()
-        .filter(|session| session.session_name == "Inbox")
-    {
-        let roles = roles.iter().filter(|role| {
-            role.session == session.session_id && uuid::Uuid::parse_str(&role.direction).is_ok()
-        });
-        let mut experts = roles.filter(|role| role.is_expert() && !role.dead);
-        let Some(expert) = experts.next() else {
-            continue;
-        };
-        if experts.next().is_some() {
-            continue;
-        }
-        let Some(agent) = snapshot.agents.iter().find(|agent| {
-            !agent.exited
-                && !agent.stale
-                && agent.target.session_id == session.session_id
-                && agent.target.window_id == expert.window
-                && agent.target.pane_id == expert.pane
-        }) else {
-            continue;
-        };
-        let assistant = data
-            .focused
-            .get(&expert.window)
-            .is_some_and(|window| window.assistant);
-        data.focused.insert(
-            expert.window.clone(),
-            FocusWindow {
-                id: expert.window.clone(),
-                session_id: session.session_id.clone(),
-                session_name: session.session_name.clone(),
-                name: session.session_name.clone(),
-                index: agent.target.window_index,
-                pane: expert.pane.clone(),
-                state: agent.display_state,
-                assistant,
-                fixed_rank: Some(0),
-            },
-        );
-    }
 }
 
 /// Export the native Sidebar presentation without returning the tmux surface.
@@ -3046,7 +3860,7 @@ fn build_team_rows_filtered(
 ) -> Vec<Row> {
     let mut agents = snapshot.agents.clone();
     agents.retain(|agent| {
-        state_filter.is_visible(agent.display_state)
+        state_filter.matches(agent)
             || teams
                 .get(&agent.target.pane_id)
                 .is_some_and(|member| member.name == "lead" && member.key.starts_with("direction:"))
@@ -3135,13 +3949,19 @@ fn build_team_rows_filtered(
         });
     }
     let mut rows = vec![];
+    if agent_sort == AgentSort::Grouped {
+        entries.sort_by(|(a, _), (b, _)| a.sidebar_tags.first().cmp(&b.sidebar_tags.first()));
+    }
     let mut previous_session = None;
     for (agent, team) in entries {
         if agent_sort == AgentSort::Grouped {
-            let session = (
-                agent.target.session_name.clone(),
-                agent.target.session_id.clone(),
-            );
+            let session = match agent.sidebar_tags.first() {
+                Some(group) => (group.clone(), String::new()),
+                None => (
+                    agent.target.session_name.clone(),
+                    agent.target.session_id.clone(),
+                ),
+            };
             if previous_session.as_ref() != Some(&session) {
                 rows.push(Row::AgentGroup(session.0.clone()));
                 previous_session = Some(session);
@@ -3228,6 +4048,7 @@ fn view_rows(
 }
 
 fn sidebar_rows(
+    facets: &AgentFacets,
     snapshot: &Snapshot,
     detailed: bool,
     sort: AgentSort,
@@ -3246,7 +4067,9 @@ fn sidebar_rows(
         view,
         state_filter,
     );
-    if view != SidebarView::Agents || focused.is_empty() {
+    if view != SidebarView::Agents
+        || (focused.is_empty() && !facets.filtering() && facets.folded.is_empty())
+    {
         return rows;
     }
     let pins = build_pinned_cards(
@@ -3266,20 +4089,26 @@ fn sidebar_rows(
         .collect();
     let mut result = Vec::new();
     let mut heading = None;
+    let mut folded = false;
     let mut hide_team_workers = false;
     let mut hidden = false;
     for row in rows {
         match &row {
-            Row::AgentGroup(_) => {
-                heading = Some(row);
+            Row::AgentGroup(group) => {
+                folded = facets.query.trim().is_empty() && facets.folded.contains(group);
+                heading = Some(if folded {
+                    Row::AgentGroup(format!("▸ {group}"))
+                } else {
+                    row
+                });
                 continue;
             }
             Row::Team(agent, _) => {
-                hidden = pinned.contains(&agent.instance_id);
+                hidden = pinned.contains(&agent.instance_id) || !facets.matches(agent);
                 hide_team_workers = hidden;
             }
             Row::Agent(agent) => {
-                hidden = pinned.contains(&agent.instance_id);
+                hidden = pinned.contains(&agent.instance_id) || !facets.matches(agent);
                 hide_team_workers = false;
             }
             Row::TeamWorker(agent, _) => {
@@ -3289,7 +4118,9 @@ fn sidebar_rows(
         }
         if !hidden {
             result.extend(heading.take());
-            result.push(row);
+            if !folded {
+                result.push(row);
+            }
         }
     }
     result
@@ -3414,22 +4245,18 @@ fn build_focus_cards(rows: &[Row], focused: &FocusWindows) -> Vec<FocusCard> {
     cards
 }
 
-fn pinned_sidebar_entries(
-    cards: &[PinnedCard],
-    shown: usize,
-    filter: AgentStateFilter,
-) -> Vec<PinnedCard> {
+fn pinned_sidebar_entries(cards: &[PinnedCard], filter: AgentStateFilter) -> Vec<PinnedCard> {
     let pinned: HashSet<_> = cards
         .iter()
         .filter_map(PinnedCard::agent)
         .map(|agent| &agent.instance_id)
         .collect();
     let mut entries = Vec::new();
-    for card in cards.iter().take(shown) {
+    for card in cards {
         entries.push(card.clone());
         if let PinnedCard::Agent(card) = card {
             entries.extend(card.workers.iter().filter_map(|(agent, worker)| {
-                (filter.is_visible(agent.display_state) && !pinned.contains(&agent.instance_id))
+                (filter.matches(agent) && !pinned.contains(&agent.instance_id))
                     .then(|| PinnedCard::Worker(agent.clone(), worker.clone()))
             }));
         }
@@ -3437,12 +4264,11 @@ fn pinned_sidebar_entries(
     entries
 }
 
-fn visible_focus_cards(content_height: usize, notice: Option<&str>, count: usize) -> usize {
-    // Keep the regular list reachable on small terminals. The complete list is
-    // still available through the existing focus picker when it overflows.
-    count
-        .min(9)
-        .min(content_height.saturating_sub(3 + usize::from(notice.is_some())) / 2)
+// Two lines per card. Keep at least two thirds of the usable area for the body
+// on normal screens. On a short terminal show one card only if a full row fits below it.
+fn pin_capacity(content_height: usize, notice: Option<&str>) -> usize {
+    let usable = content_height.saturating_sub(2 + usize::from(notice.is_some()));
+    if usable < 4 { 0 } else { (usable / 6).max(1) }
 }
 
 #[cfg(test)]
@@ -3598,9 +4424,10 @@ fn agent_attention_priority(agent: &AgentSnapshot) -> u8 {
 
 fn agent_attention_priority_state(state: DisplayState) -> u8 {
     match state {
-        DisplayState::Blocked => 4,
-        DisplayState::Done => 3,
-        DisplayState::Working => 2,
+        DisplayState::Blocked => 5,
+        DisplayState::Done => 4,
+        DisplayState::Working => 3,
+        DisplayState::Background => 2,
         DisplayState::Idle => 1,
         DisplayState::Unknown => 0,
     }
@@ -3608,7 +4435,7 @@ fn agent_attention_priority_state(state: DisplayState) -> u8 {
 
 fn persist_sidebar_view(paths: &Paths, view: SidebarView) -> io::Result<()> {
     std::fs::create_dir_all(&paths.state_dir)?;
-    std::fs::write(
+    crate::state_db::write(
         paths.state_dir.join("sidebar-view"),
         match view {
             SidebarView::Agents => "agents\n",
@@ -3619,7 +4446,8 @@ fn persist_sidebar_view(paths: &Paths, view: SidebarView) -> io::Result<()> {
 }
 
 fn persisted_sidebar_view(paths: &Paths) -> Option<SidebarView> {
-    match std::fs::read_to_string(paths.state_dir.join("sidebar-view"))
+    match crate::state_db::read(paths.state_dir.join("sidebar-view"))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
         .ok()?
         .trim()
     {
@@ -3632,7 +4460,7 @@ fn persisted_sidebar_view(paths: &Paths) -> Option<SidebarView> {
 
 pub fn persist_agent_sort(paths: &Paths, sort: AgentSort) -> io::Result<()> {
     std::fs::create_dir_all(&paths.state_dir)?;
-    std::fs::write(
+    crate::state_db::write(
         paths.state_dir.join("sidebar-agent-sort"),
         match sort {
             AgentSort::Grouped => "grouped\n",
@@ -3642,7 +4470,9 @@ pub fn persist_agent_sort(paths: &Paths, sort: AgentSort) -> io::Result<()> {
 }
 
 fn persisted_agent_sort(paths: &Paths) -> Option<AgentSort> {
-    let saved = std::fs::read_to_string(paths.state_dir.join("sidebar-agent-sort")).ok()?;
+    let saved = crate::state_db::read(paths.state_dir.join("sidebar-agent-sort"))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .ok()?;
     match saved.trim() {
         "grouped" => Some(AgentSort::Grouped),
         "prioritized" => Some(AgentSort::Prioritized),
@@ -3782,15 +4612,36 @@ fn render_row_with_branches(
             selected,
             palette,
         ),
+        Row::TeamSub(agent, ..) | Row::TeamWorkerSub(agent, ..) | Row::AgentSub(agent, ..)
+            if agent.sidebar_subtitle.is_some() =>
+        {
+            let mut left = agent.sidebar_subtitle.clone().unwrap_or_default();
+            if let Some(progress) = agent.task_progress {
+                left.push_str(&format!(" · {}/{}", progress.completed, progress.total));
+            }
+            let status = agent_status(agent);
+            let full = format!("{} · {}", status, agent_kind_name(agent.kind));
+            let available = usize::from(width);
+            let right = if available >= 18 + Span::raw(&full).width() {
+                full
+            } else if available >= 13 + Span::raw(&status).width() {
+                status
+            } else {
+                String::new()
+            };
+            aligned_line_with_palette(
+                format!("   {left}"),
+                right,
+                width,
+                muted_style_with_palette(palette),
+                Style::default().fg(state_color_with_palette(agent.display_state, palette)),
+                selected,
+                palette,
+            )
+        }
         Row::TeamSub(agent, sort, summary) => {
             let mut text = if summary.direction() {
-                match (crate::ui_language::name(), summary.workers) {
-                    ("zh", 0) => "   负责人".into(),
-                    ("zh", count) => format!("   负责人（{count} 个执行者）"),
-                    (_, 0) => "   Owner".into(),
-                    (_, 1) => "   Owner (1 Executor)".into(),
-                    (_, count) => format!("   Owner ({count} Executors)"),
-                }
+                format!("   {} {}", summary.workers, tr("Agents", "个智能体"))
             } else if crate::ui_language::name() == "zh" {
                 format!("   {} 个工作代理", summary.workers)
             } else {
@@ -3852,7 +4703,7 @@ fn render_row_with_branches(
             format!(
                 "       {}",
                 if display.direction {
-                    crate::ui_language::executor_role()
+                    agent_kind_name(agent.kind)
                 } else {
                     &display.name
                 }
@@ -3891,7 +4742,12 @@ fn render_row_with_branches(
                 if !context.is_empty() {
                     context.push_str(" · ");
                 }
-                context.push_str(&agent.target.session_name);
+                context.push_str(
+                    agent
+                        .sidebar_tags
+                        .first()
+                        .unwrap_or(&agent.target.session_name),
+                );
             }
             aligned_line_with_palette(
                 format!("   {context}"),
@@ -4108,8 +4964,6 @@ const FILTER_ICON: &str = "";
 
 #[derive(Default)]
 struct HeaderState {
-    agent_counts: [usize; 4],
-    agents: AgentStateFilter,
     tasks: TaskFilters,
     task_sort: TaskSort,
 }
@@ -4121,6 +4975,38 @@ struct HeaderLayout {
 }
 
 impl HeaderLayout {
+    fn search(width: u16, facets: &AgentFacets, palette: SidebarPalette) -> Self {
+        let mut parts = vec![header_button(
+            " × ",
+            Action::Tool('x'),
+            palette.foreground,
+            palette.raised,
+        )];
+        let space = usize::from(width).saturating_sub(header_parts_width(&parts));
+        let text = if facets.query.is_empty() {
+            tr("Search", "搜索")
+        } else {
+            &facets.query
+        };
+        let cursor = "▏";
+        let budget = space.saturating_sub(4);
+        let mut value = String::new();
+        for ch in text.chars().rev() {
+            value.insert(0, ch);
+            if Span::raw(&value).width() > budget {
+                value.remove(0);
+                break;
+            }
+        }
+        let mut label = fit_text(&format!(" / {value}{cursor}"), space);
+        label.push_str(&" ".repeat(space.saturating_sub(Span::raw(&label).width())));
+        parts.insert(
+            0,
+            header_button(&label, Action::Tool('/'), palette.accent, palette.raised),
+        );
+        Self { parts }
+    }
+
     fn new(
         width: u16,
         view: SidebarView,
@@ -4156,7 +5042,7 @@ impl HeaderLayout {
         } else {
             &[
                 format!(" {count}"),
-                format!("{shown}"),
+                format!("{total}"),
                 "".into(),
                 String::new(),
             ]
@@ -4196,22 +5082,6 @@ impl HeaderLayout {
         };
 
         let inline = match view {
-            SidebarView::Agents => Some(
-                FILTERED_AGENT_STATES
-                    .iter()
-                    .enumerate()
-                    .map(|(index, &state)| {
-                        header_status_count(
-                            Action::Filter(state),
-                            filters.agent_counts[index],
-                            state_color_with_palette(state, palette),
-                            filters.agents.enabled(state),
-                            hovered,
-                            palette,
-                        )
-                    })
-                    .collect(),
-            ),
             SidebarView::Tasks if width >= 36 => Some(
                 TASK_STATES
                     .iter()
@@ -4495,6 +5365,29 @@ fn header_right_parts(
         };
         header_button(glyph, action, foreground, background)
     };
+    if view == SidebarView::Agents {
+        let buttons = [
+            (FILTER_ICON, Action::Tool('f')),
+            (sort_icon, Action::Sort),
+            ("", Action::Tool('/')),
+            ("", Action::Tool('b')),
+            (KANBAN_ICON, Action::Kanban),
+            ("+", Action::Tool('+')),
+            ("", Action::Menu),
+        ];
+        let mut parts = Vec::new();
+        for (i, (icon, action)) in buttons.into_iter().enumerate() {
+            if i > 0 && width >= 25 {
+                parts.push(header_spacer(1, palette.background));
+            }
+            let mut part = control(icon, action);
+            if width >= 40 {
+                part.text = format!(" {icon} ");
+            }
+            parts.push(part);
+        }
+        return parts;
+    }
     let mut sections = Vec::new();
     if let Some(items) = status_items {
         sections.push(HeaderSection {
@@ -4549,12 +5442,14 @@ fn task_state_label(state: Status) -> &'static str {
         Status::Blocked => tr("Blocked", "已阻塞"),
         Status::Review => tr("In Review", "待验收"),
         Status::Done => tr("Done", "已完成"),
+        Status::Cancelled => tr("Cancelled", "已取消"),
+        Status::Archived => tr("Archived", "已归档"),
     }
 }
 
 fn task_state_color(state: Status, palette: SidebarPalette) -> Color {
     match state {
-        Status::Backlog => palette.muted,
+        Status::Backlog | Status::Cancelled | Status::Archived => palette.muted,
         Status::Todo => palette.info,
         Status::InProgress => palette.warning,
         Status::Blocked => palette.alert,
@@ -4578,7 +5473,7 @@ fn render_header(
         sort,
         total,
         shown,
-        [0; 4],
+        [0; 5],
         AgentStateFilter::default(),
         hovered,
         SidebarPalette::default(),
@@ -4592,8 +5487,8 @@ fn render_header_with_palette(
     sort: AgentSort,
     total: usize,
     shown: usize,
-    counts: [usize; 4],
-    state_filter: AgentStateFilter,
+    _counts: [usize; 5],
+    _state_filter: AgentStateFilter,
     hovered: Option<&Action>,
     palette: SidebarPalette,
 ) -> Line<'static> {
@@ -4604,8 +5499,6 @@ fn render_header_with_palette(
         total,
         shown,
         HeaderState {
-            agent_counts: counts,
-            agents: state_filter,
             ..HeaderState::default()
         },
         hovered,
@@ -4674,11 +5567,11 @@ fn team_arrow_hit(agent: &AgentSnapshot, team: &TeamSummary, column: u16, width:
     }
 }
 
-fn set_team_expanded(expanded: &mut HashSet<String>, key: &str, open: bool) {
-    if open {
-        expanded.insert(key.to_owned());
+fn set_membership(set: &mut HashSet<String>, key: &str, present: bool) {
+    if present {
+        set.insert(key.to_owned());
     } else {
-        expanded.remove(key);
+        set.remove(key);
     }
 }
 
@@ -4687,6 +5580,7 @@ fn sidebar_action_regions(
     header: &HeaderLayout,
     is_popup: bool,
     focus_cards: &[PinnedCard],
+    toolbar_height: u16,
 ) -> Vec<(Rect, Action)> {
     let mut actions = vec![];
     if area.height > 0 {
@@ -4707,7 +5601,7 @@ fn sidebar_action_regions(
         }
     }
     actions.extend(header.regions(area));
-    actions.extend(pinned_action_regions(area, focus_cards));
+    actions.extend(pinned_action_regions(area, focus_cards, toolbar_height));
     actions
 }
 
@@ -4717,7 +5611,7 @@ fn action_regions(
     view: SidebarView,
     agent_sort: AgentSort,
     is_popup: bool,
-    counts: [usize; 4],
+    _counts: [usize; 5],
     focus_cards: &[PinnedCard],
     (shown_focus, total_focus): (usize, usize),
 ) -> Vec<(Rect, Action)> {
@@ -4728,21 +5622,24 @@ fn action_regions(
         total_focus,
         shown_focus,
         HeaderState {
-            agent_counts: counts,
             ..HeaderState::default()
         },
         None,
         SidebarPalette::default(),
     );
-    sidebar_action_regions(area, &header, is_popup, focus_cards)
+    sidebar_action_regions(area, &header, is_popup, focus_cards, 0)
 }
 
-fn pinned_action_regions(area: Rect, cards: &[PinnedCard]) -> Vec<(Rect, Action)> {
+fn pinned_action_regions(
+    area: Rect,
+    cards: &[PinnedCard],
+    toolbar_height: u16,
+) -> Vec<(Rect, Action)> {
     cards
         .iter()
         .enumerate()
         .filter_map(|(index, card)| {
-            let y = 1 + 2 * index as u16;
+            let y = 1 + toolbar_height + 2 * index as u16;
             (y < area.height).then(|| {
                 (
                     Rect::new(0, y, area.width, 2.min(area.height - y)),
@@ -4763,7 +5660,11 @@ fn show_help(view: SidebarView) -> Result<bool, Box<dyn std::error::Error>> {
                 "-1–6 · 切换任务状态筛选",
             ),
         ],
-        _ => &[tr("-1–9 · open a pinned item", "-1–9 · 打开置顶项")],
+        _ => &[
+            tr("-1–9 · open a pinned item", "-1–9 · 打开置顶项"),
+            tr("-0 · browse all pins", "-0 · 浏览全部置顶项"),
+            tr("-P · hide or show pins", "-P · 收起或展开置顶区"),
+        ],
     };
     let items = [
         crate::ui_language::text("-j/k ↑/↓ · move", "-j/k ↑/↓ · 移动"),
@@ -4783,11 +5684,16 @@ fn show_help(view: SidebarView) -> Result<bool, Box<dyn std::error::Error>> {
         ),
         tr("-Shift+K · open Kanban", "-Shift+K · 打开看板"),
         crate::ui_language::text("-Tab · choose a Sidebar view", "-Tab · 选择侧栏视图"),
-        crate::ui_language::text("-p · pin / unpin selection", "-p · 置顶 / 取消置顶选中项"),
-        crate::ui_language::text(
-            "-click blocked/done/working/idle counts · filter Agents",
-            "-点击阻塞/完成/进行中/空闲数字 · 筛选智能体",
+        tr(
+            "-/ · search · Esc clears · ! resets filters",
+            "-/ · 搜索 · Esc 清空 · ! 重置筛选",
         ),
+        tr(
+            "-f · filters / g · sort and groups",
+            "-f · 筛选 / g · 排序和分组",
+        ),
+        crate::ui_language::text("-p · pin / unpin selection", "-p · 置顶 / 取消置顶选中项"),
+        tr("-b · notifications / + · create", "-b · 通知 / + · 新建"),
         crate::ui_language::text("-m · item menu", "-m · 项目菜单"),
         crate::ui_language::text(
             "-Shift+D · close an idle or done agent",
@@ -4904,6 +5810,9 @@ pub(crate) fn agent_status(agent: &AgentSnapshot) -> String {
         state_name(agent.display_state)
     }
     .to_owned();
+    if agent.background_tasks > 0 {
+        status.push_str(&format!(" · {}", agent.background_tasks));
+    }
     match agent.hook_health {
         crate::model::HookHealth::Missing => status.push_str(" ~"),
         crate::model::HookHealth::Stale | crate::model::HookHealth::Conflict => {
@@ -5180,6 +6089,7 @@ fn state_color_with_palette(state: DisplayState, palette: SidebarPalette) -> Col
         DisplayState::Blocked => palette.alert,
         DisplayState::Working => palette.warning,
         DisplayState::Done => palette.info,
+        DisplayState::Background => Color::Magenta,
         DisplayState::Idle => palette.accent,
         DisplayState::Unknown => palette.muted,
     }
@@ -5190,6 +6100,7 @@ fn state_name(state: DisplayState) -> &'static str {
         DisplayState::Blocked => crate::ui_language::text("blocked", "等待中"),
         DisplayState::Done => crate::ui_language::text("done", "已完成"),
         DisplayState::Working => crate::ui_language::text("working", "进行中"),
+        DisplayState::Background => crate::ui_language::text("background", "后台运行"),
         DisplayState::Idle => crate::ui_language::text("idle", "空闲"),
         DisplayState::Unknown => crate::ui_language::text("checking", "检测中"),
     }
@@ -5212,6 +6123,7 @@ pub(crate) fn glyph(state: DisplayState) -> &'static str {
         DisplayState::Blocked => "●",
         DisplayState::Done => "●",
         DisplayState::Working => "●",
+        DisplayState::Background => "◐",
         DisplayState::Idle => "○",
         DisplayState::Unknown => "·",
     }
@@ -5369,6 +6281,28 @@ fn activate_pinned(card: &PinnedCard) -> Result<bool, Box<dyn std::error::Error>
     }
 }
 
+fn pin_title(card: &FocusCard) -> &str {
+    if let Some(manual) = card
+        .agent
+        .as_ref()
+        .and_then(|agent| agent.direction_manual_title.as_deref())
+    {
+        manual
+    } else if card.window.fixed_rank.is_some() {
+        &card.window.session_name
+    } else if card.window.assistant {
+        crate::ui_language::text("Personal assistant", "个人助理")
+    } else if let Some(agent) = &card.agent {
+        agent_topic(agent)
+    } else if meaningful_topic(&card.window.name) {
+        &card.window.name
+    } else if !card.window.session_name.trim().is_empty() {
+        card.window.session_name.trim()
+    } else {
+        crate::ui_language::text("Blank session", "空白会话")
+    }
+}
+
 fn show_pinned_menu(
     cards: &[PinnedCard],
     view: SidebarView,
@@ -5430,27 +6364,9 @@ fn show_pinned_menu(
         {
             continue;
         }
-        let title = if let Some(manual) = card
-            .agent
-            .as_ref()
-            .and_then(|agent| agent.direction_manual_title.as_deref())
-        {
-            manual
-        } else if card.window.fixed_rank.is_some() {
-            &card.window.session_name
-        } else if card.window.assistant {
-            crate::ui_language::text("Personal assistant", "个人助理")
-        } else if let Some(agent) = &card.agent {
-            agent_topic(agent)
-        } else if meaningful_topic(&card.window.name) {
-            &card.window.name
-        } else if !card.window.session_name.trim().is_empty() {
-            card.window.session_name.trim()
-        } else {
-            crate::ui_language::text("Blank session", "空白会话")
-        };
         // tmux expands # formats in menu labels; do not interpret task titles
         // as formats, and keep arbitrary control characters out of the menu.
+        let title = pin_title(card);
         let title: String = title.chars().filter(|ch| !ch.is_control()).collect();
         let session: String = card
             .window
@@ -6332,6 +7248,100 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_keeps_task_and_folder_in_both_sort_modes() {
+        let (snapshot, _) = team_fixture();
+        let mut agent = snapshot.agents[0].clone();
+        agent.sidebar_subtitle = Some("#23 · 📁 工作台 · [Web]".into());
+        for sort in [AgentSort::Prioritized, AgentSort::Grouped] {
+            let row = Row::AgentSub(agent.clone(), sort);
+            assert!(
+                render_row(&row, false, 64)
+                    .to_string()
+                    .contains("#23 · 📁 工作台 · [Web]")
+            );
+            assert!(render_row(&row, false, 22).to_string().contains("#23"));
+        }
+    }
+
+    #[test]
+    fn agent_tools_share_search_and_hit_regions() {
+        let (mut snapshot, _) = team_fixture();
+        let a = &mut snapshot.agents[0];
+        a.thread_name = Some("Project 任务群绑定".into());
+        a.sidebar_tags = vec!["工作流".into(), "自动化".into()];
+        let mut facets = AgentFacets {
+            query: "prOJECT 任务 自动".into(),
+            ..Default::default()
+        };
+        assert!(facets.matches(a));
+        facets.selected.insert("其他".into());
+        assert!(!facets.matches(a));
+        for width in [18, 26, 38, 48, 64] {
+            let bar = HeaderLayout::search(width, &facets, SidebarPalette::default());
+            assert_eq!(bar.line().width(), width as usize);
+            let hits = bar.regions(Rect::new(0, 1, width, 1));
+            assert_eq!(
+                hits.iter()
+                    .map(|(_, action)| action.clone())
+                    .collect::<Vec<_>>(),
+                vec![Action::Tool('/'), Action::Tool('x')]
+            );
+            assert_eq!(hits.last().unwrap().0.right(), width);
+        }
+    }
+
+    #[test]
+    fn topic_filters_match_secondary_tags_without_duplicating_peer_rows() {
+        let (mut snapshot, _) = team_fixture();
+        for (agent, tags) in
+            snapshot
+                .agents
+                .iter_mut()
+                .zip([vec!["A", "C"], vec!["B"], vec!["A"], vec!["B", "C"]])
+        {
+            agent.sidebar_tags = tags.into_iter().map(String::from).collect();
+        }
+        let rows = |filter: &AgentFacets| {
+            sidebar_rows(
+                filter,
+                &snapshot,
+                false,
+                AgentSort::Grouped,
+                &TeamIndex::new(),
+                &HashSet::new(),
+                SidebarView::Agents,
+                AgentStateFilter::default(),
+                &FocusWindows::default(),
+            )
+        };
+        let counts = |filter: &AgentFacets| {
+            let r = rows(filter);
+            (
+                r.iter().filter(|r| matches!(r, Row::AgentGroup(_))).count(),
+                r.iter().filter(|r| matches!(r, Row::Agent(_))).count(),
+            )
+        };
+        let mut filter = AgentFacets::default();
+        let groups = filter.options(&snapshot, true);
+        let tags = filter.options(&snapshot, false);
+        assert_eq!(counts(&filter), (2, 4));
+        filter.toggle(true, &groups, 1);
+        assert_eq!(counts(&filter), (2, 0));
+        filter.toggle(true, &groups, 0);
+        filter.toggle(false, &tags, 4);
+        assert_eq!(counts(&filter), (2, 2));
+        filter.toggle(false, &tags, 2);
+        assert_eq!(counts(&filter), (2, 3));
+        filter.toggle(false, &tags, 1);
+        assert_eq!(counts(&filter), (1, 2));
+        filter.toggle(false, &tags, 0);
+        filter.toggle(true, &groups, 1);
+        assert_eq!(counts(&filter), (2, 0));
+        filter.toggle(true, &groups, 0);
+        assert_eq!(counts(&filter), (2, 4));
+    }
+
+    #[test]
     fn direction_expert_status_marker_matches_a_regular_agent() {
         let (snapshot, _) = team_fixture();
         let mut expert = snapshot.agents[1].clone();
@@ -6428,14 +7438,13 @@ mod tests {
     }
 
     #[test]
-    fn only_managed_inbox_is_forced_into_agent_pins() {
+    fn inbox_and_retrospective_are_not_forced_into_agent_pins() {
         let mut snapshot: Snapshot =
             serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
         let session = snapshot.sessions[0].clone();
         let agent = snapshot.agents[0].clone();
         snapshot.sessions.clear();
         snapshot.agents.clear();
-        let mut roles = Vec::new();
         for (i, name) in [(0, "Ordinary"), (1, "Retrospective"), (2, "Inbox")] {
             let mut session = session.clone();
             session.session_id = format!("${i}");
@@ -6449,20 +7458,6 @@ mod tests {
             agent.target.pane_id = format!("%{i}");
             agent.exited = false;
             agent.stale = false;
-            if i > 0 {
-                let direction = uuid::Uuid::new_v4().to_string();
-                roles.push(crate::direction::PaneRole {
-                    session: session.session_id,
-                    window: agent.target.window_id.clone(),
-                    pane: agent.target.pane_id.clone(),
-                    index: 0,
-                    expert: direction.clone(),
-                    direction,
-                    thread: String::new(),
-                    dead: false,
-                    team: Default::default(),
-                });
-            }
             snapshot.agents.push(agent);
         }
         let mut data: SharedSidebarData = serde_json::from_value(serde_json::json!({
@@ -6471,8 +7466,6 @@ mod tests {
             "sessions": ["$0", "$1"], "live_panes": [], "branches": {}, "selection_targets": {},
         }))
         .unwrap();
-        group_directions(&snapshot, &roles, &mut data.teams);
-        add_fixed_direction_pins(&snapshot, &roles, &mut data);
         let cards = |data: &SharedSidebarData, view| {
             build_pinned_cards(
                 view,
@@ -6490,28 +7483,34 @@ mod tests {
         };
         assert_eq!(
             cards(&data, SidebarView::Agents),
-            ["@2", "@0"].map(|id| Action::Focus(id.into()))
+            ["@0"].map(|id| Action::Focus(id.into()))
         );
         assert_eq!(
             cards(&data, SidebarView::Sessions),
             ["$0", "$1"].map(|id| Action::FocusSession(id.into()))
         );
         assert_eq!(data.sessions.len(), 2);
-        assert!(data.focused["@2"].fixed_rank.is_some());
-        assert!(data.focused["@0"].fixed_rank.is_none());
+        assert!(!data.focused.contains_key("@2"));
         assert!(!data.focused.contains_key("@1"));
-        data.focused.insert(
-            "@1".into(),
-            FocusWindow {
-                id: "@1".into(),
-                session_id: "$1".into(),
-                session_name: "Retrospective".into(),
-                name: "Retrospective".into(),
-                pane: "%1".into(),
-                ..data.focused["@0"].clone()
-            },
-        );
-        add_fixed_direction_pins(&snapshot, &roles, &mut data);
+        assert!(data.focused["@0"].fixed_rank.is_none());
+        // Manual user pins for Inbox and Retrospective remain supported.
+        for (window, session_id, name, pane) in [
+            ("@2", "$2", "Inbox", "%2"),
+            ("@1", "$1", "Retrospective", "%1"),
+        ] {
+            data.focused.insert(
+                window.into(),
+                FocusWindow {
+                    id: window.into(),
+                    session_id: session_id.into(),
+                    session_name: name.into(),
+                    name: name.into(),
+                    pane: pane.into(),
+                    ..data.focused["@0"].clone()
+                },
+            );
+        }
+        assert!(data.focused["@2"].fixed_rank.is_none());
         assert!(data.focused["@1"].fixed_rank.is_none());
         assert_eq!(
             cards(&data, SidebarView::Agents),
@@ -6601,7 +7600,7 @@ mod tests {
             SidebarView::Agents,
             AgentSort::Grouped,
             false,
-            [0; 4],
+            [0; 5],
             &cards,
             (cards.len(), cards.len()),
         );
@@ -6624,8 +7623,13 @@ mod tests {
         assert_eq!(list.hit(1, 0, &actions), Some(Hit::Action(Action::View)));
         assert_eq!(list.hit(35, 0, &actions), Some(Hit::Action(Action::Menu)));
         assert_eq!(selected_window(&[Row::Agent(agent)], 0), Some("@9"));
-        assert_eq!(visible_focus_cards(12, None, 3), 3);
-        assert!(visible_focus_cards(6, None, 3) < 3);
+        for height in 8..160 {
+            assert!(2 * pin_capacity(height, None) <= (height - 2) / 3);
+        }
+        assert_eq!(pin_capacity(5, None), 0);
+        assert_eq!(pin_capacity(6, Some("notice")), 0);
+        assert_eq!(pin_capacity(12, None), 1);
+        assert_eq!(pin_capacity(6, None), 1);
     }
 
     #[test]
@@ -6643,33 +7647,16 @@ mod tests {
                 heading.contains(agents) && heading.contains(" 2"),
                 "{heading}"
             );
-            assert!(heading.contains('') && heading.contains(''), "{heading}");
+            assert!(heading.contains('') && heading.contains(''), "{heading}");
             assert!(heading.contains("") && !heading.contains("menu"));
             assert!(!heading.contains("prioritized") && !heading.contains("按优先级"));
             for width in [18, 26, 32, 36, 48] {
-                let layout = HeaderLayout::new(
-                    width,
-                    SidebarView::Agents,
-                    AgentSort::Prioritized,
-                    2,
-                    2,
-                    HeaderState {
-                        agent_counts: [1, 2, 3, 4],
-                        ..HeaderState::default()
-                    },
-                    None,
-                    SidebarPalette::default(),
-                );
-                let show_states = layout
-                    .parts
-                    .iter()
-                    .any(|part| matches!(part.action.as_ref(), Some(Action::Filter(_))));
                 let actions = action_regions(
                     Rect::new(0, 0, width, 10),
                     SidebarView::Agents,
                     AgentSort::Prioritized,
                     false,
-                    [1, 2, 3, 4],
+                    [1, 2, 3, 4, 5],
                     &[],
                     (0, 2),
                 );
@@ -6680,19 +7667,15 @@ mod tests {
                     Action::Sort,
                     Action::Kanban,
                     Action::Menu,
-                    Action::Filter(DisplayState::Blocked),
-                    Action::Filter(DisplayState::Done),
-                    Action::Filter(DisplayState::Working),
-                    Action::Filter(DisplayState::Idle),
+                    Action::Tool('f'),
+                    Action::Tool('/'),
+                    Action::Tool('b'),
+                    Action::Tool('+'),
                 ] {
                     let area = actions
                         .iter()
                         .find(|(_, action)| *action == expected)
                         .map(|(area, _)| area);
-                    if matches!(expected, Action::Filter(_)) && !show_states {
-                        assert!(area.is_none());
-                        continue;
-                    }
                     let area = area.unwrap();
                     assert_eq!(
                         list.hit(area.x + area.width / 2, 0, &actions),
@@ -6712,8 +7695,8 @@ mod tests {
     fn task_header_fits_the_filter_menu_and_the_inline_counts() {
         let palette = SidebarPalette::default();
         let filters = TaskFilters {
-            counts: [1, 2, 3, 4, 5, 6],
-            visible: [true, true, true, false, true, true],
+            counts: [1, 2, 3, 4, 5, 6, 7, 0],
+            visible: [true, true, true, false, true, true, true, false],
         };
         for width in [26, 54] {
             let header = HeaderLayout::new(
@@ -6774,11 +7757,11 @@ mod tests {
     }
 
     #[test]
-    fn status_counts_filter_agent_rows_and_dim_disabled_states() {
+    fn agent_state_menu_matches_inclusive_web_selection() {
         let snapshot: Snapshot =
             serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
         let counts = agent_state_counts(Some(&snapshot));
-        assert_eq!(counts, [1, 0, 0, 0]);
+        assert_eq!(counts, [1, 0, 0, 0, 0]);
 
         let all_rows = view_rows(
             &snapshot,
@@ -6820,45 +7803,20 @@ mod tests {
         assert!(restored_rows.iter().any(|row| {
             row_agent(row).is_some_and(|agent| agent.display_state == DisplayState::Blocked)
         }));
-        filter.toggle(DisplayState::Blocked);
-
-        let heading = render_header_with_palette(
-            48,
-            SidebarView::Agents,
-            AgentSort::Grouped,
-            1,
-            1,
-            counts,
-            AgentStateFilter::default(),
-            None,
-            SidebarPalette::default(),
-        );
-        assert!(heading.to_string().contains("1  0  0  0"));
-        let blocked = heading
-            .spans
-            .iter()
-            .find(|span| span.content == "1")
-            .unwrap();
-        assert_eq!(blocked.style.fg, Some(SidebarPalette::default().alert));
-
-        let dimmed = render_header_with_palette(
-            48,
-            SidebarView::Agents,
-            AgentSort::Grouped,
-            1,
-            1,
-            counts,
-            filter,
-            None,
-            SidebarPalette::default(),
-        );
-        let blocked = dimmed
-            .spans
-            .iter()
-            .find(|span| span.content == "1")
-            .unwrap();
-        assert_eq!(blocked.style.fg, Some(SidebarPalette::default().alert));
-        assert!(blocked.style.add_modifier.contains(Modifier::DIM));
+        filter.select(0);
+        assert!(filter.matches(&snapshot.agents[0]));
+        assert!(!filter.is_visible(DisplayState::Idle));
+        filter.select(4);
+        assert!(filter.is_visible(DisplayState::Idle));
+        filter.select(0);
+        assert!(!filter.matches(&snapshot.agents[0]));
+        filter.select(4);
+        assert_eq!(filter, AgentStateFilter::default());
+        filter.select(5);
+        assert!(!filter.matches(&snapshot.agents[0]));
+        let mut closed = snapshot.agents[0].clone();
+        closed.exited = true;
+        assert!(filter.matches(&closed));
     }
 
     #[test]
@@ -6938,40 +7896,72 @@ mod tests {
     }
 
     #[test]
-    fn sort_and_menu_icons_use_a_full_height_powerline_separator() {
-        let palette = SidebarPalette::default();
-        let header = render_header_with_palette(
-            48,
-            SidebarView::Agents,
-            AgentSort::Grouped,
-            1,
-            1,
-            [1, 0, 0, 0],
-            AgentStateFilter::default(),
-            None,
-            palette,
-        );
-        let menu = header
-            .spans
-            .iter()
-            .position(|span| span.content == "")
-            .unwrap();
-        let separator = &header.spans[menu - 2];
-        assert_eq!(header.spans[menu - 1].content, " ");
-        assert_eq!(header.spans[menu - 3].content, " ");
-        assert_eq!(separator.content, "");
-        assert_eq!(separator.style.fg, Some(palette.muted));
-        assert_eq!(separator.style.bg, Some(palette.raised));
-        assert_eq!(header.spans[menu].style.bg, Some(palette.raised));
-        assert_eq!(header.spans.last().unwrap().content, " ");
-        assert_eq!(header.spans.last().unwrap().style.bg, Some(palette.raised));
-        assert!(header.to_string().contains("1  0  0  0"));
-        assert!(header.to_string().contains("0  "));
-        assert!(
-            header
-                .to_string()
-                .contains(&format!("  {KANBAN_ICON}  "))
-        );
+    fn agent_controls_share_web_order_without_inline_counts() {
+        for width in [18, 26, 36, 48, 64] {
+            let layout = HeaderLayout::new(
+                width,
+                SidebarView::Agents,
+                AgentSort::Grouped,
+                1,
+                1,
+                HeaderState::default(),
+                None,
+                SidebarPalette::default(),
+            );
+            let line = layout.line().to_string();
+            let mut remaining = line.as_str();
+            for icon in [FILTER_ICON, "", "", "", KANBAN_ICON, "+", ""] {
+                remaining = remaining
+                    .split_once(icon)
+                    .unwrap_or_else(|| panic!("{width}: {line}"))
+                    .1;
+            }
+            assert_eq!(layout.line().width(), width as usize);
+        }
+    }
+
+    #[test]
+    fn open_notifications_follow_new_frames_and_preserve_the_event() {
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
+        let facets = AgentFacets::default();
+        let a = &mut snapshot.agents[0];
+        a.attention = Some(crate::model::AttentionEvent {
+            id: "one".into(),
+            kind: crate::model::AttentionKind::Blocked,
+            seen: false,
+            since_unix_ms: 1,
+            attention_seq: None,
+            seen_seq: None,
+        });
+        let mut second = a.clone();
+        let event = second.attention.as_mut().unwrap();
+        event.id = "two".into();
+        event.since_unix_ms = 2;
+        let mut menu = HeaderDropdown::agents('b', &snapshot, &facets);
+        snapshot.agents.push(second);
+        menu.refresh_notifications(&snapshot, &facets);
+        assert!(matches!(&menu.choices[menu.menu.selected],AgentChoice::Notice(id,_) if id=="one"));
+        for a in &mut snapshot.agents {
+            a.attention.as_mut().unwrap().seen = true;
+        }
+        menu.refresh_notifications(&snapshot, &facets);
+        assert!(matches!(menu.choices[1], AgentChoice::Empty));
+    }
+
+    #[test]
+    fn notifications_keep_close_and_clear_distinct() {
+        for width in [18, 26, 48, 64] {
+            let header = notification_header(width, SidebarPalette::default(), false, false);
+            let hits = header.regions(Rect::new(0, 1, width, 1));
+            assert_eq!(header.line().width(), width as usize);
+            assert_eq!(hits.len(), 2);
+            assert!(hits[0].0.x > 0);
+            assert_eq!(hits[0].1, Action::ClearNotifications);
+            assert_eq!(hits[0].0.right(), hits[1].0.x);
+            assert_eq!(hits[1].1, Action::Close);
+            assert_eq!(hits[1].0.right(), width);
+        }
     }
 
     #[test]
@@ -6982,7 +7972,7 @@ mod tests {
                 SidebarView::Agents,
                 AgentSort::Grouped,
                 false,
-                [1, 2, 3, 4],
+                [1, 2, 3, 4, 5],
                 &[],
                 (0, 0),
             );
@@ -7382,7 +8372,7 @@ mod tests {
             SidebarView::Agents,
             AgentSort::Grouped,
             true,
-            [0; 4],
+            [0; 5],
             &[],
             (0, 0),
         );
@@ -7512,6 +8502,7 @@ mod tests {
         };
         snapshot.agents = vec![
             agent("idle", DisplayState::Idle),
+            agent("background", DisplayState::Background),
             agent("working", DisplayState::Working),
             agent("done", DisplayState::Done),
             agent("blocked", DisplayState::Blocked),
@@ -7526,7 +8517,17 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(agents, ["blocked", "done", "working", "idle", "unknown"]);
+        assert_eq!(
+            agents,
+            [
+                "blocked",
+                "done",
+                "working",
+                "background",
+                "idle",
+                "unknown"
+            ]
+        );
     }
 
     #[test]

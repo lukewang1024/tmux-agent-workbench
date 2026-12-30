@@ -156,12 +156,13 @@ def check(height, target, section='agent'):
                 drain(.1)
                 assert 'Agents' in screen()[0] and '' in screen()[0]
                 print('PASS: scrolled sidebar opens its pinned top menu')
-                # All six fixture Agents are idle. Clicking the green count
-                # hides them; clicking it again restores the visible rows.
-                state_counts = '0  0  0  6'
-                header = screen()[0]
-                assert state_counts in header, header
-                idle_x = header.index(state_counts) + len(state_counts)
+                # All six fixture Agents are idle. Select only blocked agents.
+                def click_header_filter():
+                    x = screen()[0].index('') + 1
+                    os.write(master, f'\x1b[<0;{x};1M\x1b[<0;{x};1m'.encode())
+                    wait_for(lambda: 'Agent states' in screen()[1], 'open state menu')
+                    assert any('idle  6' in line for line in screen()), screen()
+
                 fixture_agents = ('a-target', 'b-agent', 'c-agent', 'd-agent', 'e-agent', 'z-source')
 
                 def fixture_cards_visible():
@@ -171,13 +172,19 @@ def check(height, target, section='agent'):
                         for name in fixture_agents
                     )
 
-                os.write(master, f'\x1b[<0;{idle_x};1M\x1b[<0;{idle_x};1m'.encode())
-                wait_for(lambda: not fixture_cards_visible(), 'idle count did not filter Agent rows')
-                os.write(master, f'\x1b[<0;{idle_x};1M\x1b[<0;{idle_x};1m'.encode())
-                wait_for(lambda: fixture_cards_visible(), 'idle count did not restore Agent rows')
+                click_header_filter()
+                os.write(master, b'\x1b[<0;5;3M\x1b[<0;5;3m')
+                wait_for(lambda: '✓' in screen()[2], 'blocked selected')
+                tmux('send-keys', '-t', sidebar, 'Escape')
+                wait_for(lambda: 'Agent states' not in screen()[1] and not fixture_cards_visible(), 'filter did not hide idle rows')
+                click_header_filter()
+                os.write(master, b'\x1b[<0;5;2M\x1b[<0;5;2m')
+                wait_for(lambda: '✓' not in screen()[2], 'show all states')
+                tmux('send-keys', '-t', sidebar, 'Escape')
+                wait_for(lambda: fixture_cards_visible(), 'reset did not restore Agent rows')
                 rows = screen()
                 row = next(i for i, line in enumerate(rows) if target_row(line))
-                print('PASS: idle count toggles Agent visibility and restores the rows')
+                print('PASS: state filter selects and restores visible Agents')
             # Give up the keyboard selection without resetting the viewport.
             # tmux emits FocusGained before forwarding the next MouseDown.
             tmux('select-pane', '-t', sidebar)

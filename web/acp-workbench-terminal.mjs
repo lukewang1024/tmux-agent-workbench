@@ -13,8 +13,11 @@ const provider = basename(directory) === 'agy-acp' ? 'antigravity' : 'dsh';
 const name = provider === 'antigravity' ? 'Antigravity' : 'DeepSeek Harness';
 const promptLabel = (provider === 'dsh' ? 'DeepSeek' : name) + ' > ';
 const options = optionsJson ? JSON.parse(optionsJson) : {};
+if (options.yolo && (provider !== 'antigravity' || options.yolo !== true)) {
+  throw new Error('Unsupported ACP YOLO launch option.');
+}
 const resume = options.resume;
-if (resume && (provider !== 'antigravity' || initial
+if (resume && (initial
     || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(resume.workbenchId)
     || !/^[a-z0-9_-]{1,128}$/i.test(resume.nativeId))) {
   throw new Error('Invalid Workbench ACP continuation.');
@@ -25,7 +28,8 @@ const metadata = join(directory, process.pid + '.json');
 const socket = join(directory, process.pid + '.sock');
 const cwd = process.cwd();
 const startedAt = Math.round(Date.now() - process.uptime() * 1000);
-const child = spawn(launcher, provider === 'antigravity' ? ['acp'] : ['--profile', 'acp'],
+const child = spawn(launcher, provider === 'antigravity'
+  ? (options.yolo === true ? ['--dangerously-skip-permissions', 'acp'] : ['acp']) : ['--profile', 'acp'],
   { cwd, stdio: ['pipe', 'pipe', 'inherit'] });
 const sanitize = (text) => text.replace(/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]/g, '');
 const maxRequest = 4 * 1024 * 1024 + 256 * 1024;
@@ -71,6 +75,11 @@ function append(role, text, images = []) {
   const record = { id: message, role, text: text.slice(0, 32_000), time: new Date().toISOString(),
     ...(images.length && { attachments: images.map(({ mime }) => mime) }) };
   appendFileSync(filename, JSON.stringify(record) + '\n', { mode: 0o600 });
+  return message;
+}
+
+function appendUpdate(message, update) {
+  appendFileSync(filename, JSON.stringify({ id: ++next, target: message, update }) + '\n', { mode: 0o600 });
 }
 
 function canSend() {
@@ -81,12 +90,20 @@ function choice(selector, selected = selector?.current) {
   return selector?.options.find(({ value }) => value === selected);
 }
 
+function permissionCard() {
+  return !input?.line && !stopping && connection.open && !activeTurn?.interrupt ? permission?.card : undefined;
+}
+
 function status() {
-  const { model, effort, permission } = connection.settings();
+  const { model, effort, permission: permissionMode } = connection.settings();
   const selected = choice(model);
-  const mode = choice(permission);
+  const mode = choice(permissionMode);
   return { inputReady: canSend(), model: model?.current, label: selected?.label, effort: effort?.current,
     modelWritable: connection.features.model, permissionWritable: connection.features.permissions,
+    ...(permissionCard() && { decision: permissionCard() }),
+    ...(connection.canSteer && !permission && !input?.line && activeTurn && !activeTurn.interrupt
+      && { steerReady: true, steerTurnId: activeTurn.id }),
+    ...(provider === 'antigravity' && { switchYolo: options.yolo === true && mode?.value === 'auto' }),
     ...(provider === 'antigravity' && {
       interruptTurnId: connection.open && !stopping && activeTurn && !activeTurn.interrupt ? activeTurn.id : null,
       interruptResult: lastInterrupt,
@@ -114,11 +131,72 @@ function endPermission(selected) {
   wait.resolve(selected);
 }
 
-function askPermission(choices, tool, signal) {
+function formFields(schema) {
+  if (!schema?.properties || typeof schema.properties !== 'object' || Array.isArray(schema.properties)) return;
+  const fields = [];
+  const required = schema.required ?? [];
+  if (!Array.isArray(required) || required.some((key) => !Object.hasOwn(schema.properties, key))) return;
+  for (const [key, property] of Object.entries(schema.properties)) {
+    const label = [property?.title || key, property?.description].filter(Boolean).join('\n');
+    if (fields.length === 12 || !key || key.length > 128 || label.length > 2000
+        || /password|secret|token|api.?key|credential|密码|密钥|验证码/i.test(key + label)
+        || property?.format === 'password' || property?.writeOnly) return;
+    const type = property?.type;
+    if (!['string', 'boolean', 'integer', 'number', 'array'].includes(type)) return;
+    const item = type === 'array' ? property.items : property;
+    const alternatives = item?.oneOf ?? item?.anyOf;
+    if (alternatives && !Array.isArray(alternatives)) return;
+    const options = type === 'boolean' ? [true, false] : item?.enum ?? alternatives?.map((value) => value.const);
+    if (type === 'array' && !options) return;
+    if (options && (!Array.isArray(options) || !options.length || options.length > 32 ||
+        options.some((value) => !['string', 'boolean', 'number'].includes(typeof value) || String(value).length > 500))) return;
+    fields.push({ key, label: sanitize(label), type, required: required.includes(key), options,
+      labels: options?.map((value, index) => sanitize(String(alternatives?.[index]?.title ?? item.enumNames?.[index] ?? value)).slice(0, 500)) });
+  }
+  return fields.length ? fields : null;
+}
+
+function formResponse(fields, answers) {
+  if (!Array.isArray(answers) || answers.length !== fields.length) return;
+  const content = Object.create(null);
+  for (const [index, field] of fields.entries()) {
+    const value = answers[index];
+    const { key, options, type } = field;
+    if (value == null || value === '' || (Array.isArray(value) && !value.length)) {
+      if (field.required) return;
+      continue;
+    }
+    if (options) {
+      const ids = type === 'array' ? value : [value];
+      if (!Array.isArray(ids) || new Set(ids).size !== ids.length
+          || !ids.every((id) => Number.isInteger(id) && id >= 0 && id < options.length)) return;
+      content[key] = type === 'array' ? ids.map((id) => options[id]) : options[ids[0]];
+    } else {
+      if (typeof value !== 'string' || value.length > 4000 || !value.trim()) return;
+      if (type === 'integer' && !Number.isSafeInteger(Number(value))) return;
+      if (type === 'number' && !Number.isFinite(Number(value))) return;
+      content[key] = type === 'string' ? value : Number(value);
+    }
+  }
+  return { action: 'accept', content };
+}
+
+function askForm(params, signal) {
+  const fields = formFields(params.requestedSchema);
+  if (!fields || typeof params.message !== 'string' || params.message.length > 2000) return;
+  return askPermission([], { title: params.message }, signal, fields);
+}
+
+function askPermission(choices, tool, signal, fields) {
   if (stopping || !input || permission || signal.aborted) return;
   return new Promise((resolve) => {
     const abort = () => endPermission();
-    permission = { choices, resolve: (selected) => {
+    const detail = tool?.rawInput == null ? '' : JSON.stringify(tool.rawInput, null, 2);
+    const title = String(tool?.title || 'Tool permission');
+    const kind = fields ? 'form' : tool?.toolCallId?.startsWith?.('interaction_') ? 'question' : 'permission';
+    const card = { kind, key: randomUUID(), title: sanitize(title), detail: sanitize(detail),
+      turn: activeTurn?.id, options: choices.map(({ name }) => sanitize(name)), fields };
+    permission = { choices, fields, card: JSON.stringify(card).length <= 60000 ? card : undefined, resolve: (selected) => {
       signal.removeEventListener('abort', abort);
       resolve(selected);
     } };
@@ -127,6 +205,7 @@ function askPermission(choices, tool, signal) {
     process.stdout.write('\n' + sanitize(String(tool?.title || 'Tool permission')).slice(0, 200) + '\n');
     if (tool?.rawInput != null) process.stdout.write(sanitize(JSON.stringify(tool.rawInput, null, 2)).slice(0, 4000) + '\n');
     choices.forEach(({ name }, index) => process.stdout.write((index + 1) + '. ' + sanitize(name).slice(0, 200) + '\n'));
+    if (fields) process.stdout.write('Answer in Workbench Chat.\n');
     process.stdout.write('0. Cancel\n');
     input.setPrompt('Permission > ');
     input.prompt();
@@ -171,14 +250,40 @@ async function send(text, images = []) {
   activeTurn = turn;
   let blocker;
   let stopReason;
+  let message;
   publish('Working', 'working');
   try {
     append('user', text, images);
     process.stdout.write('\n> ' + sanitize(text) + (images.length ? ' [' + images.length + ' image(s)]' : '') + '\n\n');
-    const reply = await connection.prompt(text, { images, onText: (chunk) => process.stdout.write(sanitize(chunk)) });
+    message = append('assistant', '');
+    let written = 0;
+    turn.appendSteer = (text) => {
+      appendUpdate(message, { type: 'finish' });
+      append('user', text);
+      message = append('assistant', '');
+      written = 0;
+      process.stdout.write('\n> ' + sanitize(text) + '\n');
+    };
+    const reply = await connection.prompt(text, { images, onText: (chunk) => {
+      process.stdout.write(sanitize(chunk));
+      const part = chunk.slice(0, Math.max(0, 32_000 - written));
+      if (part) { written += part.length; appendUpdate(message, { type: 'text', text: part }); }
+    }, onTool: (event) => {
+      if (typeof event.toolCallId !== 'string' || event.toolCallId.length > 256) return;
+      const stringify = (value) => {
+        if (value == null) return undefined;
+        try { return typeof value === 'string' ? value : JSON.stringify(value); } catch { return undefined; }
+      };
+      const input = stringify(event.rawInput);
+      const output = stringify(event.content);
+      appendUpdate(message, { type: 'tool', toolCallId: event.toolCallId,
+        ...(typeof event.title === 'string' && { title: event.title.slice(0, 200) }),
+        ...(typeof event.status === 'string' && { status: event.status }),
+        ...(input != null && { input: input.slice(0, 4000), inputTruncated: input.length > 4000 }),
+        ...(output != null && { output: output.slice(0, 4000), outputTruncated: output.length > 4000 }) });
+    } });
     stopReason = reply.stopReason;
     blocker = providerReplyBlocker(reply.text);
-    if (reply.text) append('assistant', reply.text);
   } catch (error) {
     blocker = errorCategory(error);
     if (!connection.open) failSession();
@@ -187,6 +292,7 @@ async function send(text, images = []) {
     append('assistant', message);
     process.stderr.write(message + '\n');
   } finally {
+    if (message) appendUpdate(message, { type: 'finish' });
     if (provider === 'antigravity' && turn.interrupt) {
       lastInterrupt = { id: turn.id, state: stopReason === 'cancelled' ? 'cancelled' : 'unconfirmed' };
       if (lastInterrupt.state === 'cancelled') process.stdout.write('\n' + name + ': stopped.');
@@ -215,6 +321,22 @@ async function applyLaunchSettings() {
   }
   if (model) await connection.setModel(model);
   if (effort) await connection.setEffort(effort);
+  if (options.yolo === true) {
+    await connection.setPermission('auto');
+    if (connection.settings().permission?.current !== 'auto') {
+      throw new Error('Antigravity did not confirm automatic permissions.');
+    }
+  } else if (provider === 'antigravity' && options.switchDefaultPermission === true) {
+    if (connection.settings().permission?.current !== 'default') await connection.setPermission('default');
+    if (connection.settings().permission?.current !== 'default') {
+      throw new Error('Antigravity did not confirm manual permissions.');
+    }
+  } else if (provider === 'antigravity' && !resume) {
+    if (connection.settings().permission?.current !== 'auto') await connection.setPermission('auto');
+    if (connection.settings().permission?.current !== 'auto') {
+      throw new Error('Antigravity did not confirm automatic permissions.');
+    }
+  }
 }
 
 async function request(message) {
@@ -226,6 +348,30 @@ async function request(message) {
       ({ id: value, mode: value, label })) };
   }
   if (!connection.open) return { error: 'session_unavailable' };
+  if (message.method === 'decide') {
+    const card = permissionCard();
+    if (!card || card.key !== message.key || card.turn !== message.turn || card.turn !== activeTurn?.id) return { error: 'turn_changed' };
+    let selected;
+    if (message.action !== 'cancel') {
+      if (message.action !== 'answer') return { error: 'invalid_prompt' };
+      if (permission.fields) selected = formResponse(permission.fields, message.answers);
+      else if (Number.isSafeInteger(message.index)) selected = permission.choices[message.index]?.optionId;
+      if (selected == null) return { error: 'invalid_prompt' };
+    }
+    endPermission(selected);
+    publish('Working', 'working');
+    return { answered: true };
+  }
+  if (message.method === 'steer') {
+    if (!activeTurn || activeTurn.id !== message.turnId || activeTurn.interrupt || permission || input?.line || stopping
+        || !connection.canSteer || !activeTurn.appendSteer || !/^[a-f0-9-]{36}$/i.test(message.deliveryId)
+        || typeof message.text !== 'string' || Buffer.byteLength(message.text) > 16384) return { error: 'turn_changed' };
+    if (deliveries.has(message.deliveryId)) return { error: 'invalid_prompt' };
+    if (!connection.steer(message.text)) return { error: 'turn_changed' };
+    deliveries.set(message.deliveryId, message.text);
+    activeTurn.appendSteer(message.text);
+    return { accepted: true, turnId: activeTurn.id };
+  }
   if (message.method === 'interrupt') {
     if (provider === 'antigravity') {
       const { turnId } = message;
@@ -333,7 +479,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => void stop
 
 try {
   connection = await connectAgentAcp({ provider, input: child.stdin, output: child.stdout, cwd, session: resume ? { id: resume.nativeId } : 'new',
-    onPermission: askPermission, promptTimeoutMs: options.promptTimeoutMs, cancelTimeoutMs: options.cancelTimeoutMs });
+    onPermission: askPermission, onForm: askForm, promptTimeoutMs: options.promptTimeoutMs, cancelTimeoutMs: options.cancelTimeoutMs });
   await applyLaunchSettings();
   if (resume) {
     const history = createInterface({ input: createReadStream(filename), crlfDelay: Infinity });
@@ -347,7 +493,8 @@ try {
   }
   await listen();
   writeFileSync(metadata + '.tmp', JSON.stringify({ id, nativeId: connection.id, pid: process.pid, cwd, filename, startedAt,
-    features: { images: connection.features.images, interrupt: true, permission: connection.features.permissions,
+    features: { interactions: true, steering: connection.supportsSteering,
+      images: connection.features.images, interrupt: true, permission: connection.features.permissions,
       ...(provider === 'antigravity' && { interruptRequiresTurn: true }) } }),
     { mode: 0o600, flag: 'wx' });
   renameSync(metadata + '.tmp', metadata);

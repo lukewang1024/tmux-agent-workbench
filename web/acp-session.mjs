@@ -93,7 +93,9 @@ class AcpTransport {
     if (frame?.jsonrpc !== '2.0') throw new Error('Invalid ACP frame.');
     if (typeof frame.method === 'string') {
       if (Object.hasOwn(frame, 'id')) {
-        if (frame.method === 'session/request_permission') {
+        if (frame.method === 'elicitation/create' && this.elicit) {
+          this.elicit(frame.params, (result) => this.write({ id: frame.id, result: result ?? { action: 'cancel' } }));
+        } else if (frame.method === 'session/request_permission') {
           const cancelled = { outcome: 'cancelled' };
           const respond = (optionId) => this.write({ id: frame.id, result: {
             outcome: optionId ? { outcome: 'selected', optionId } : cancelled,
@@ -155,7 +157,7 @@ function validId(id) {
 // manages that process, its environment, and any storage ownership checks.
 export const connectDshAcp = (options) => connectAgentAcp({ ...options, provider: 'dsh' });
 
-export async function connectAgentAcp({ provider, input, output, cwd, session, onPermission,
+export async function connectAgentAcp({ provider, input, output, cwd, session, onPermission, onForm,
   requestTimeoutMs = 15_000, promptTimeoutMs = 300_000, cancelTimeoutMs = 15_000 }) {
   const runtime = Object.hasOwn(runtimes, provider) && runtimes[provider];
   if (!runtime) throw new TypeError('Unknown Workbench ACP provider.');
@@ -174,14 +176,25 @@ export async function connectAgentAcp({ provider, input, output, cwd, session, o
   let id;
   let settings;
   let supportsImages = false;
+  let promptSteers = false;
   let active;
   let closing;
   let settingQueue = Promise.resolve();
   const peer = new AcpTransport(input, output, (params) => {
     if (!id || params?.sessionId !== id) return;
     const update = params.update;
+    // Count progress on this prompt, never unrelated session or configuration traffic.
+    if (active && !active.cancelling && !active.permissions.size &&
+        ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) {
+      clearTimeout(active.timer);
+      active.remaining = promptTimeoutMs;
+      armPromptDeadline(active);
+    }
     if (update?.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
       settings = settingsFor(update.configOptions, runtime);
+    }
+    if (active && !active.cancelling && ['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) {
+      try { Promise.resolve(active.onTool?.(structuredClone(update))).catch(() => {}); } catch { /* UI observers cannot break protocol delivery. */ }
     }
     if (!active || active.cancelling || update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text'
         || typeof update.content.text !== 'string') return;
@@ -220,14 +233,31 @@ export async function connectAgentAcp({ provider, input, output, cwd, session, o
       if (!signal.aborted) return onPermission(options, params.toolCall, signal);
     }).then(finish, () => finish());
   }));
+  if (onForm) peer.elicit = (params, respond) => {
+    const turn = active;
+    if (!turn || turn.cancelling || params?.mode !== 'form'
+        || (params.sessionId != null && params.sessionId !== id) || turn.permissions.size) return respond();
+    clearTimeout(turn.timer);
+    turn.remaining = Math.max(0, turn.deadline - performance.now());
+    const finish = (answer) => {
+      if (!turn.permissions.delete(finish)) return;
+      respond(answer);
+      if (active === turn && !turn.cancelling && !turn.permissions.size) armPromptDeadline(turn);
+    };
+    turn.permissions.add(finish);
+    Promise.resolve().then(() => onForm(params, turn.approvals.signal)).then(finish, () => finish());
+  };
   const request = (method, params, timeout = requestTimeoutMs) => peer.request(method, params, timeout);
   try {
-    const info = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    const info = await request('initialize', { protocolVersion: 1, clientCapabilities: onForm ? { elicitation: { form: {} } } : {} });
     const capabilities = info?.agentCapabilities?.sessionCapabilities;
     if (info?.agentInfo?.name !== runtime.name || info.protocolVersion !== 1
         || !capabilities?.close || (!create && !capabilities.resume)) {
       throw new Error('Expected a compatible ACP runtime for this Agent.');
     }
+    // AGY 1.5.25+ yields the previous prompt when another prompt joins the same session.
+    const version = /^1\.5\.(\d+)(?:$|[-+])/u.exec(info.agentInfo.version || '');
+    promptSteers = provider === 'antigravity' && version && Number(version[1]) >= 25;
     supportsImages = info.agentCapabilities?.promptCapabilities?.image === true;
     const target = { cwd, mcpServers: [] };
     const opened = await (create ? request('session/new', target)
@@ -296,7 +326,22 @@ export async function connectAgentAcp({ provider, input, output, cwd, session, o
     setModel: (value) => setChoice('model', 'model', value),
     setEffort: (value) => setChoice('effort', runtime.effort, value),
     setPermission: (value) => setChoice('permission', runtime.mode, value),
-    async prompt(text, { onText, images = [] } = {}) {
+    get supportsSteering() { return Boolean(promptSteers); },
+    get canSteer() {
+      return Boolean(promptSteers && active && !closing && !peer.error && !active.cancelling
+        && !active.permissions.size && active.flights.length === 1);
+    },
+    steer(text) {
+      if (!this.canSteer || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 16384) return false;
+      const turn = active;
+      // Keep one deadline and one stream until both RPCs settle. Never resend
+      // on a lost reply, or let a later turn inherit this turn's notifications.
+      const flight = peer.request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text }] });
+      turn.flights.push(flight);
+      flight.catch((error) => peer.stop(error));
+      return true;
+    },
+    async prompt(text, { onText, onTool, images = [] } = {}) {
       checkOpen();
       if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > maxPrompt) {
         throw new TypeError('ACP requires a non-empty text prompt within the size limit.');
@@ -312,21 +357,27 @@ export async function connectAgentAcp({ provider, input, output, cwd, session, o
         parts.push({ type: 'image', mimeType: mime, data: content });
       }
       if (onText !== undefined && typeof onText !== 'function') throw new TypeError('onText must be a function.');
+      if (onTool !== undefined && typeof onTool !== 'function') throw new TypeError('onTool must be a function.');
       if (active) throw new Error('ACP is already processing a prompt.');
-      const turn = { text: '', onText, remaining: promptTimeoutMs, approvals: new AbortController(), permissions: new Set() };
+      const turn = { flights: [], text: '', onText, onTool, remaining: promptTimeoutMs, approvals: new AbortController(), permissions: new Set() };
       active = turn;
       armPromptDeadline(turn);
       let confirmed = false;
       try {
-        const result = await peer.request('session/prompt', { sessionId: id, prompt: parts });
-        if (typeof result?.stopReason !== 'string') throw new Error('ACP did not return a stop reason.');
+        turn.flights.push(peer.request('session/prompt', { sessionId: id, prompt: parts }));
+        let result;
+        while (turn.flights.length) {
+          result = await turn.flights[0];
+          if (typeof result?.stopReason !== 'string') throw new Error('ACP did not return a stop reason.');
+          turn.flights.shift();
+        }
         confirmed = true;
         if (turn.timeoutError) throw turn.timeoutError;
         return { text: turn.text, stopReason: result.stopReason };
       } catch (error) {
         // A session/update carries only a session ID. Wait for the original
         // prompt's response before opening a new turn on the same session.
-        if (turn.cancelling && !confirmed) peer.stop(turn.timeoutError || error);
+        if ((turn.cancelling || turn.flights.length > 1) && !confirmed) peer.stop(turn.timeoutError || error);
         throw turn.timeoutError || error;
       } finally {
         active = undefined;

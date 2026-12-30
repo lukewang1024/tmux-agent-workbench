@@ -342,7 +342,7 @@ if [ -n "$ATTENTION_BIN" ]; then
     "run-shell -b 'sleep 0.05; \"$ATTENTION_BIN\" sidebar-control maintain \"#{window_id}\" >/dev/null 2>&1'"
   tmux set-hook -gu 'after-resize-pane[920]' 2>/dev/null || true
   tmux bind-key -T root MouseDragEnd1Border run-shell -b \
-    "\"$ATTENTION_BIN\" sidebar-control remember \"#{mouse_pane}\""
+    "\"$ATTENTION_BIN\" sidebar-control remember \"#{?mouse_pane,#{mouse_pane},#{pane_id}}\""
   case "$(tmux show-hooks -g client-detached 2>/dev/null)" in
     *'client-detached[930]'*'@last-detached-pane'*)
       tmux set-hook -gu 'client-detached[930]' 2>/dev/null || true
