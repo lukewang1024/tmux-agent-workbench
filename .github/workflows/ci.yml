@@ -117,6 +117,9 @@ jobs:
         uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: i586-unknown-linux-musl
+      - name: Prepare 32-bit musl headers for bundled SQLite
+        if: runner.os == 'Linux'
+        run: sh .github/scripts/ish-headers.sh
       - name: Verify the static iSH build
         if: runner.os == 'Linux'
         run: |
