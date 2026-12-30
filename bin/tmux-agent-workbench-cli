@@ -22,8 +22,11 @@ usage: tmux-agent-workbench <command> [args]
 tmux workspace workflow (distinct from the distributed `workbench` CLI)
 
 workflow: new [--prompt] task new|list|done add done promote inspect run prune projects rebuild
-agents:   agent start|list|goto|next|profiles|handoff
+agents:   agent open SESSION CWD TITLE codex|traex|agy [args...]
+          agent-permission [--mode yolo|auto|ask|default --revision N]
+          agent start|list|goto|next|profiles|handoff
           direction create|ensure|status|spawn|assign|report
+          direction-cli-defaults agent show|set|clear
 tasks:    kanban intake|search|continue|list|show|directions|create|assign|delegate|update|notify|dispatch|retrospective
 layout:   reorganise batch-worker|snapshot|apply|restore
           auto-split status|finish
@@ -91,6 +94,24 @@ case $command_name in
     agent_command=$1
     shift
     case $agent_command in
+      open)
+        [ "$#" -ge 4 ] || { usage >&2; exit 2; }
+        session=$1 directory=$2 title=$3
+        shift 3
+        case $1 in codex|traex|trae|agy|antigravity|opencode|claude) ;; *) usage >&2; exit 2 ;; esac
+        [ -d "$directory" ] && [ -n "$session" ] && [ -n "$title" ] || exit 2
+        # Pass the prompt as an argument, never as a shell command. Resolve
+        # permissions inside the new pane using the same entry as agent start.
+        set -- "$plugin_dir/bin/tmux-agent-workbench-cli" agent start "$@"
+        for name in http_proxy https_proxy all_proxy no_proxy; do
+          upper=$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')
+          value=$(printenv "$upper" || printenv "$name" || :)
+          if [ -n "$value" ]; then
+            set -- -e "$name=$value" -e "$upper=$value" "$@"
+          fi
+        done
+        exec tmux new-window -d -P -F '#{pane_id}' -t "$session:" -c "$directory" -n "$title" "$@"
+        ;;
       start)
         managed=0
         if [ "${1:-}" = "--managed" ]; then managed=1; shift; fi

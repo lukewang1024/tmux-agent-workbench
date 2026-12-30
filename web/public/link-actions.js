@@ -1,6 +1,6 @@
 import { openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
+import { appLinkClient, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { favoriteNameLimit, favoriteURL, validFavoriteFile } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
 import { menuAction } from './menu-order.js?v=WORKBENCH_CACHE_VERSION';
 
@@ -18,6 +18,16 @@ export function createLinkActions({ t, showMenu, closeMenu, notify, favorites, t
     if (!linkAddress(link)) return;
     link.dataset.linkActions = '';
     link.setAttribute('aria-haspopup', 'dialog');
+    const client = appLinkClient(link.getAttribute('href'));
+    if (client) {
+      const label = t(client.label);
+      const open = make('a', 'chat-client-link', label);
+      open.href = client.href;
+      open.rel = 'noreferrer';
+      const name = link.textContent.trim();
+      if (name && !/^https?:\/\//i.test(name)) open.setAttribute('aria-label', t('openClientLinkFor', { label, name }));
+      link.after(' ', open);
+    }
   }
 
   function open(event) {
@@ -25,7 +35,7 @@ export function createLinkActions({ t, showMenu, closeMenu, notify, favorites, t
     if (!link) return false;
     const address = linkAddress(link);
     if (!address) return false;
-    menu(event, link, t('linkActions'), linkItems(address, link.textContent, target()));
+    menu(event, link, t('linkActions'), linkItems(address, link.textContent, target(link)));
     return true;
   }
 

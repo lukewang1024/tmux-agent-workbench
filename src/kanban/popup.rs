@@ -43,13 +43,15 @@ pub fn open(
     popup::open(&server, pane, client, &args, Sizing::Kanban)
 }
 
-const STATUSES: [Status; 6] = [
+const STATUSES: [Status; 8] = [
     Status::Backlog,
     Status::Todo,
     Status::InProgress,
     Status::Blocked,
     Status::Review,
     Status::Done,
+    Status::Cancelled,
+    Status::Archived,
 ];
 
 pub(super) fn label(status: Status) -> &'static str {
@@ -60,6 +62,8 @@ pub(super) fn label(status: Status) -> &'static str {
         Status::Blocked => tr("Blocked", "已阻塞"),
         Status::Review => tr("In review", "待验收"),
         Status::Done => tr("Done", "已完成"),
+        Status::Cancelled => tr("Cancelled", "已取消"),
+        Status::Archived => tr("Archived", "已归档"),
     }
 }
 
@@ -68,13 +72,8 @@ fn detail(task: &Task, confirmations: &[Confirmation]) -> Text<'static> {
         Line::from(format!("#{}  {}", task.id, task.title)).bold(),
         Line::from(label(task.state)),
     ];
-    if let Some(owner) = &task.owner {
-        let mut name = owner.name.clone();
-        if let Some(executor) = &task.executor {
-            name.push_str(" / ");
-            name.push_str(&executor.title);
-        }
-        lines.push(Line::from(name));
+    if let Some(agent) = &task.executor {
+        lines.push(Line::from(agent.title.clone()));
     }
     lines.push(Line::default());
     lines.extend(
@@ -197,10 +196,10 @@ impl Lanes {
             let index = state.selected().unwrap_or_default().min(items.len() - 1);
             state.select(Some(index));
             let rows = items.iter().map(|task| {
-                let owner = task.owner.as_ref().map_or("", |owner| owner.name.as_str());
+                let agent = task.executor.as_ref().map_or("", |a| a.title.as_str());
                 let lines = vec![
                     Line::from(format!("#{}  {}", task.id, task.title)).bold(),
-                    Line::from(owner).dim(),
+                    Line::from(agent).dim(),
                 ];
                 ListItem::new(Text::from(lines))
             });

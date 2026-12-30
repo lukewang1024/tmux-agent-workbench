@@ -552,6 +552,10 @@ test('AGY settings use the native composer and a permission hint does not block 
   const node = new LocalNode({});
   const pane = { key: '1.2.3.4', pane: '%3' };
   const entry = { id: 'agy', kind: 'antigravity', conversation: 'terminal', chat: true, state: 'idle', pane, thread: null };
+  if (process.platform === 'linux') {
+    const stat = await readFile('/proc/self/stat', 'utf8');
+    node.agentProcesses.set(entry, { pid: process.pid, proc_start_ticks: Number(stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]) });
+  }
   const target = { agent: entry.id, pane: pane.key };
   const modes = ['default', 'accept-edits', 'auto', 'plan'];
   const hints = ['', 'Accept-edits mode: file edits auto-approved (shift+tab to cycle)',

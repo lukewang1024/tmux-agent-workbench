@@ -3,6 +3,7 @@
 set -eu
 repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$repo"
+export TMUX_AGENT_WORKBENCH_WEB_DIR="$repo/web"
 python_runner="$repo/tests/python.sh"
 # Snapshot and team tests invoke the core before the later cargo test step.
 cargo build --locked --bin tmux-agent-workbench

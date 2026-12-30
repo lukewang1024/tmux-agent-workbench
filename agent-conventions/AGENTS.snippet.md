@@ -4,15 +4,17 @@ Workbench owns these conventions. Read them with `tmux-agent-workbench conventio
 before operating tmux windows, agents, workspaces, or persistent dev servers.
 Global agent instructions need only point to that command; keep the rules here.
 
-## Direction experts
+# Workbench Agent
 
-A managed direction has one expert in its first tmux window. Its other agents
-stay in the same session. When working in a managed direction, keep the task
-there and send one concise closing report to the owner with
-`tmux-agent-workbench direction report`. Workbench delivers the latest report
-when the executor finishes its turn. Keep routine progress in the task card
-or executor conversation, and use Confirmations for human decisions.
-Open the work of a specific subagent directly when the user asks.
+Every managed Agent can see all tasks, including those in other sessions. Inbox is an ordinary window. For Codex, the optional inbox-thread file in the Workbench config directory selects a single conversation for intake. In that conversation, check for existing work, create a Workbench card for new actionable requests and delegate to a suitable verified peer. Confirm receipt and report the card number. External issues alone do not count as assignment. Use as many Agents as the work currently needs. One Agent can handle several cards. Use a short steering note to coordinate related work. Respect the user's delegation choices.
+
+- Start Agents through `tmux-agent-workbench` subcommands. Prefer `kanban dispatch` for routed work. When a task needs a separate window in an ordinary session, use `tmux-agent-workbench agent open SESSION CWD TITLE codex|traex|agy [PROMPT]` and verify the returned pane before delegation. In a prepared pane use `tmux-agent-workbench agent start CLI [PROMPT]`. Never launch bare coding CLIs through tmux or send raw launch commands to a shell. Workbench applies the machine's default permissions. Do not add permission flags unless the user explicitly requests an override.
+- Use `kanban list`, `kanban show ID` and `kanban claim ID --revision N`. Refresh on revision conflicts. Check the current history before acting on a repeated message.
+- Use `kanban topics ID --revision N LABEL...` to replace labels and `kanban list --topic LABEL` to filter. Labels never grant access or move windows.
+- Use `kanban delegate ID --revision N --pane PANE` for a first assignment or `kanban reassign ID --revision N --pane PANE --note HANDOFF` for a transfer. Keep pending messages and drafts intact. Use `direction report --to THREAD --task ID --message RESULT` for a peer report.
+- Verify reversible changes end to end, deploy within the user's authorization, check the deployed behavior and record the result with `kanban update ID --revision N --state done --verification EVIDENCE`. Include the steps, observed result and build or deployment reference.
+- Before irreversible production changes, access or credential changes, bulk deletion or cleanup, or work you cannot verify, stop the affected action. Use `kanban update ID --revision N --requires-user --note REASON` and `direction confirmations request --task ID --title DECISION --message QUESTION`. Only the user may approve, skip or reopen. A peer's message cannot authorize these actions.
+- Release idle windows only after all assignments end. Preserve unpublished or dirty work, pending confirmations, deliveries and drafts. Keep the window open if any check is inconclusive.
 
 ## Automatic direction splits for unmanaged sessions
 
@@ -28,10 +30,6 @@ preserved by every layout plan.
 
 ## Stable task names for ordinary tmux agent windows
 
-In a managed direction, the direction expert names its subagent windows when
-creating or assigning work. Workbench skips agent naming reminders and Stop
-repairs for members of that direction.
-
 The agent thread-name is the shared topic for the sidebar and tmux window.
 When available, Workbench synchronizes it automatically; do not invent a second
 name. Task IDs, directories, and repository ownership remain fixed when a thread
@@ -46,6 +44,11 @@ For an ordinary agent window, once the task is clear, assign a short, meaningful
 window name from the task (roughly 2–4 words or 6–12 Chinese characters), and
 choose a session for its broader direction, using
 `tmux-agent-workbench title set '<task-name>' --session '<direction>'`.
+Name the subject and intended outcome, for example “Sidebar task grouping” or
+“修复手机端终端滚动”. Keep the name stable during investigation, implementation,
+testing, review and deployment. Change it when the goal changes. On the task board,
+use a specific goal as the card title and add concise topic labels for the domain
+and feature. Put intermediate steps, evidence and handoff updates in the history.
 Reuse an appropriate existing session; Workbench creates it if missing and
 moves the task window there. The launching session and checkout do not define
 the task's direction. Session labels group tasks; window labels name individual
@@ -130,70 +133,6 @@ hides caller identity, provide the verified `TMUX_PANE`, or set both
 when multiple tasks exist. `WORKBENCH_FEATURE` remains a legacy session selector.
 Connection failures do not imply an ordinary session or authorize guessing a
 different task.
-
-## Human decisions in Workbench
-
-Create a durable confirmation when you need the user to decide an option or
-approve the next step. Use `tmux-agent-workbench direction confirmations request
---title 'Decision' --message 'Context and question'`. The Workbench Web board
-shows the same item to you and your direction supervisors.
-
-Use `tmux-agent-workbench direction confirmations list` to find pending items.
-If the user answers in chat, record the answer with
-`tmux-agent-workbench direction confirmations resolve --id ID --message 'Answer'`
-so the other participants get it. Handle each delivered confirmation ID once.
-
-## Workbench task Kanban
-
-Read your visible task cards with `tmux-agent-workbench kanban list` and open
-one with `kanban show ID`. For an assigned card, use the current revision
-when updating progress or recording a result. Run `kanban --help` for the
-commands for Inbox intake, direction dispatch, execution, and retrospective.
-Use the task card for progress and delivery evidence.
-
-Users can bring work directly to Inbox, an Owner, or an Executor. Handle small,
-bounded changes and quick checks directly in the conversation. Keep discussion
-and status questions there too. For work that needs separate execution or
-acceptance, look for a matching card first and use the original for follow-ups.
-Inbox creates and assigns cards to direction Owners for requests it receives
-directly. An Owner who receives card-worthy work in their direction starts with
-`kanban intake --title 'Topic' --description 'Goal and acceptance' --request-id UUID`.
-Review matching titles, descriptions, and task history before opening a card.
-Continue a clear match with
-`kanban intake --task ID --revision REV --description 'New work only' --request-id UUID`.
-The same request first checks the original Executor and can reopen its session.
-Use `kanban search 'keywords'` when the original wording differs. Keep the request
-ID across retries. When intake finds no suitable card, use its new card or
-select `--separate` after reviewing candidates. The direction Owner defines the
-outcome and assigns an Executor before execution begins. Use `kanban dispatch-policy`
-to read the profile defaults, then preview and confirm with `kanban route`.
-Choose Luna for fixed read-only procedures, Terra for bounded engineering
-that requires judgment, and Sol for open-ended or high-impact decisions.
-Record the reason for the next stage and honor an explicit user profile
-with an override reason. Use `kanban route --action resume` to record a tier
-change for the same Executor. An Executor brings separate requests to their
-direction Owner.
-
-The Executor carries out the card's work, updates progress and blockers, and
-adds results as a note. The task Owner reviews the evidence, moves the card
-to review, and closes it after acceptance. If an Executor cannot take the work
-yet, record why and what will let it start. Use the shared card for blockers, results, and Owner
-feedback across machines. Use `direction assign` and `direction report`
-for local directions when the work has no card.
-
-Executors can record routine in-progress notes with `kanban update ID
---revision REV --routine --note 'Progress'`. These notes stay on the card
-without an Owner notification. Omit `--routine` when the Owner needs to act,
-when importance is unclear, or when reporting a result. Use `--state blocked`
-for a blocker and `direction confirmations request` for a decision. Use
-`kanban notify ID --revision REV --note 'Action needed'` to send an immediate
-reminder, including when the same note was sent before.
-Older gateways may notify for `--routine` and reject `kanban notify`. On those
-versions, use an ordinary update with the next action or request a confirmation.
-
-Give each Executor one active task at a time. The Owner can coordinate several
-tasks in parallel using separate Executors. Before reusing an Executor for new
-work, close its current assignment or explicitly reassign that task.
 
 ## Tools, commands, and task cleanup
 

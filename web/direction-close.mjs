@@ -1,4 +1,4 @@
-import { unfinishedAgentTasks } from './agent-tasks.mjs';
+import { assignedToAgent, unfinishedAgentTasks } from './agent-tasks.mjs';
 import { DirectionMemberKind, directionMemberKind } from './public/agent-roles.js';
 import { directionDescendants } from './public/direction-forest.js';
 import { Failure, hash } from './state.mjs';
@@ -45,8 +45,16 @@ export function agentCloseReview(node, agent, plan, tasks) {
   const completed = [];
   const executors = (plan?.executors || []).map((member) => {
     const active = tasks && unfinishedAgentTasks(tasks, member.node, member.agent);
-    if (member.agent.state === 'done' && active?.length === 0) completed.push(member);
-    return [member.node, member.agent.id, member.agent.state, active?.map(({ id }) => id).sort()];
+    const lastAssignment = tasks?.reduce((last, task) => {
+      if (!assignedToAgent(task, member.node, member.agent)) return last;
+      const at = task.latestUpdate?.at;
+      const lastAt = last?.latestUpdate?.at;
+      const isNewer = at != null && lastAt != null && at !== lastAt ? at > lastAt : !last || task.id > last.id;
+      return isNewer ? task : last;
+    }, null);
+    const done = member.agent.state === 'done' && active?.length === 0 && !['cancelled', 'archived'].includes(lastAssignment?.state);
+    if (done) completed.push(member);
+    return [member.node, member.agent.id, member.agent.state, active?.map(({ id }) => id).sort(), done];
   });
   const token = hash(JSON.stringify([node, agent.id, agent.pane.key, agent.state,
     unfinished?.map(({ id }) => id).sort(), plan?.token, executors.sort()]));

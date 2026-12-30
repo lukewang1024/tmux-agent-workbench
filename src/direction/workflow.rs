@@ -11,6 +11,7 @@ pub(super) struct Session<'a> {
     pub thread: Uuid,
     pub(super) native_id: String,
     socket: Option<PathBuf>,
+    pub(super) native_antigravity: Option<NativeAntigravity>,
 }
 
 #[derive(Deserialize)]
@@ -20,6 +21,104 @@ pub(super) struct SessionMarker {
     pub(super) native_id: Option<String>,
     pid: u32,
     started_at: u64,
+}
+
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub(super) struct NativeAntigravity {
+    pub(super) provider_id: String,
+    pub(super) mode: String,
+    pub(super) id: String,
+}
+
+#[derive(Deserialize)]
+struct NativeAntigravityMarker {
+    product: String,
+    managed: bool,
+    pid: u32,
+    started_at_ticks: u64,
+    proc_start_ticks: u64,
+    pane: String,
+    conversation_id: String,
+    resume_expected: Option<String>,
+    resume_permission_ready: Option<bool>,
+    workbench_id: Option<String>,
+    cycle_mode: String,
+    model: Option<NativeAntigravityModel>,
+}
+
+#[derive(Deserialize)]
+struct NativeAntigravityModel {
+    id: String,
+}
+
+pub(super) fn native_antigravity(
+    paths: &Paths,
+    agent: &AgentSnapshot,
+) -> Option<NativeAntigravity> {
+    if !cfg!(target_os = "linux") || agent.kind != AgentKind::Antigravity {
+        return None;
+    }
+    let process = agent.process.as_ref()?;
+    let directory = paths.state_dir.join("agy-live");
+    let path = directory.join(format!("{}.json", process.pid));
+    if !private_path(&directory, |kind| kind.is_dir())
+        || !private_path(&path, |kind| kind.is_file())
+    {
+        return None;
+    }
+    let mut content = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?
+        .take(16_385)
+        .read_to_end(&mut content)
+        .ok()?;
+    if content.len() > 16_384 {
+        return None;
+    }
+    let marker: NativeAntigravityMarker = serde_json::from_slice(&content).ok()?;
+    if marker.product != "antigravity"
+        || !marker.managed
+        || marker.pid != process.pid
+        || marker.started_at_ticks != process.started_at_ticks
+        || Some(marker.proc_start_ticks)
+            != crate::process::read_proc_start_ticks(sysinfo::Pid::from_u32(process.pid))
+        || marker.pane != agent.target.pane_id
+        || marker
+            .resume_expected
+            .as_ref()
+            .is_some_and(|expected| expected != &marker.conversation_id)
+        || uuid::Uuid::parse_str(&marker.conversation_id).is_err()
+        || marker.workbench_id.is_some()
+            && marker.resume_expected.as_deref() != Some(&marker.conversation_id)
+        || marker.resume_permission_ready == Some(false)
+        || marker.model.is_none_or(|model| model.id.trim().is_empty())
+    {
+        return None;
+    }
+    let id = marker
+        .workbench_id
+        .unwrap_or_else(|| marker.conversation_id.clone());
+    uuid::Uuid::parse_str(&id).ok()?;
+    let argv = fs::read(format!("/proc/{}/cmdline", marker.pid)).ok()?;
+    let mode = if argv
+        .split(|byte| *byte == 0)
+        .any(|arg| arg == b"--dangerously-skip-permissions")
+    {
+        "yolo".into()
+    } else {
+        match marker.cycle_mode.as_str() {
+            "default" | "accept-edits" | "auto" | "plan" => marker.cycle_mode,
+            _ => return None,
+        }
+    };
+    Some(NativeAntigravity {
+        id,
+        provider_id: marker.conversation_id,
+        mode,
+    })
 }
 
 fn private_path(path: &Path, matches_kind: impl FnOnce(fs::FileType) -> bool) -> bool {
@@ -78,8 +177,13 @@ pub(crate) fn observed_thread(paths: &Paths, agent: &AgentSnapshot) -> Option<Uu
         agent.kind,
         AgentKind::Antigravity | AgentKind::Dsh | AgentKind::Pi
     ) {
-        let (marker, _) = local_session(paths, agent)?;
-        agent.kind.workflow_thread(&marker.id)
+        if let Some((marker, _)) = local_session(paths, agent) {
+            agent.kind.workflow_thread(&marker.id)
+        } else {
+            agent
+                .kind
+                .workflow_thread(&native_antigravity(paths, agent)?.id)
+        }
     } else {
         agent
             .kind
@@ -92,10 +196,17 @@ impl<'a> Session<'a> {
         if !live(agent) || !interactive(agent) || agent.relay_focus.is_some() {
             return None;
         }
+        let mut native_antigravity_session = None;
         let (native_id, socket) = match agent.kind {
             AgentKind::Antigravity | AgentKind::Dsh | AgentKind::Pi => {
-                let (marker, socket) = local_session(paths, agent)?;
-                (marker.id, Some(socket))
+                if let Some((marker, socket)) = local_session(paths, agent) {
+                    (marker.id, Some(socket))
+                } else {
+                    let native = native_antigravity(paths, agent)?;
+                    let id = native.id.clone();
+                    native_antigravity_session = Some(native);
+                    (id, None)
+                }
             }
             _ => (agent.verified_session_id.clone()?, None),
         };
@@ -105,6 +216,7 @@ impl<'a> Session<'a> {
             thread,
             native_id,
             socket,
+            native_antigravity: native_antigravity_session,
         })
     }
 
@@ -163,6 +275,25 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    pub(super) fn local_status(&self) -> Result<Value, String> {
+        let socket = self
+            .socket
+            .as_ref()
+            .ok_or("the Agent session has no local socket")?;
+        let pid = self
+            .agent
+            .process
+            .as_ref()
+            .ok_or("the Agent process changed")?
+            .pid;
+        local_request(
+            socket,
+            pid,
+            &json!({"method": "status", "thread": self.native_id}),
+            || Ok(()),
+        )
+    }
+
     pub(super) fn send(
         &self,
         paths: &Paths,
@@ -205,6 +336,36 @@ impl<'a> Session<'a> {
                     Err("finish the terminal draft or wait for the Agent's active turn".into())
                 }
             });
+        }
+        if self.native_antigravity.is_some() {
+            let process = self.agent.process.as_ref().ok_or(moved)?;
+            let helper = super::live_readback_helper()
+                .ok_or("The Antigravity terminal bridge is unavailable")?;
+            let tmux = Tmux::new(server.clone());
+            let cwd = super::tmux(
+                &tmux,
+                &[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    &live_target.pane_id,
+                    "#{pane_current_path}",
+                ],
+            )?;
+            let request = json!({"action": "nativeAgyDeliver", "state": paths.state_dir, "socket": server.socket_path,
+                "cwd": cwd, "pane": live_target.pane_id, "session": live_target.session_id, "window": live_target.window_id,
+                "pid": process.pid, "startedAt": process.started_at_ticks, "procStart": process.proc_start_ticks,
+                "thread": self.native_id, "text": body, "deduplicate": delivery.is_some(), "confirm": true});
+            before_send()?;
+            let reply = super::executor_readback_request(&helper, &paths.state_dir, &request);
+            return if reply
+                .as_ref()
+                .is_some_and(|value| value["accepted"] == true && value["ordinal"].is_number())
+            {
+                Ok(())
+            } else {
+                Err("Antigravity did not confirm this delivery. Check the terminal before retrying.".into())
+            };
         }
         if matches!(self.agent.kind, AgentKind::Codex | AgentKind::Trae) {
             let fingerprint = self.agent.process.as_ref().ok_or(moved)?;

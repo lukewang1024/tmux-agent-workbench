@@ -1,3 +1,4 @@
+import { document } from './state-db.mjs';
 import { execFile } from 'node:child_process';
 import { lstat, mkdir, open, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -57,7 +58,8 @@ export async function readTraeQueue(thread, binding) {
 export async function enqueueTraePrompt({ directory, requestId, fingerprint, thread, text, prepare }) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, requestId.toLowerCase() + '.json');
-  const saved = await readFile(path, 'utf8').catch((error) => error.code === 'ENOENT' ? undefined : null);
+  const doc = document(path);
+  const saved = doc ? doc.db.get.get(doc.key)?.body : await readFile(path, 'utf8').catch((error) => error.code === 'ENOENT' ? undefined : null);
   if (saved !== undefined) {
     let receipt;
     try { receipt = JSON.parse(saved); } catch { throw uncertain(); }
@@ -71,9 +73,13 @@ export async function enqueueTraePrompt({ directory, requestId, fingerprint, thr
   // own message ID and cannot deduplicate a retry after an ambiguous failure.
   let file;
   try {
-    file = await open(path, 'wx', 0o600);
-    await file.writeFile(JSON.stringify({ fingerprint }));
-    await file.sync();
+    if (doc) {
+      if (!doc.db.claim.run(doc.key, JSON.stringify({ fingerprint })).changes) throw uncertain();
+    } else {
+      file = await open(path, 'wx', 0o600);
+      await file.writeFile(JSON.stringify({ fingerprint }));
+      await file.sync();
+    }
   } catch { throw uncertain(); }
   finally { await file?.close(); }
   let output;

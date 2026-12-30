@@ -1,17 +1,17 @@
 const bottomGap = 2;
 
-function measureInlineGutters(scroller) {
+function measureInlineGutters(scroller, target) {
   const style = getComputedStyle(scroller);
   const leftBorder = parseFloat(style.borderLeftWidth) || 0;
   const rightBorder = parseFloat(style.borderRightWidth) || 0;
   const left = Math.max(0, scroller.clientLeft - leftBorder);
   const right = Math.max(0, scroller.offsetWidth - scroller.clientWidth - leftBorder - rightBorder - left);
   const [start, end] = style.direction === 'rtl' ? [right, left] : [left, right];
-  scroller.style.setProperty('--scroll-gutter-start', start + 'px');
-  scroller.style.setProperty('--scroll-gutter-end', end + 'px');
+  target.style.setProperty('--scroll-gutter-start', start + 'px');
+  target.style.setProperty('--scroll-gutter-end', end + 'px');
 }
 
-export function mountScrollableContainer(scroller, { balanceInline = false, fadeBelow = false, followBottom = false } = {}) {
+export function mountScrollableContainer(scroller, { balanceInline = false, fadeBelow = false, followBottom = false, gutterSource = () => scroller } = {}) {
   const edge = scroller.parentElement;
   const end = () => scroller.scrollHeight - scroller.clientHeight;
   let following = followBottom;
@@ -27,7 +27,13 @@ export function mountScrollableContainer(scroller, { balanceInline = false, fade
   }
 
   function layoutChanged() {
-    if (balanceInline && scroller.clientWidth) measureInlineGutters(scroller);
+    if ((balanceInline || fadeBelow) && scroller.clientWidth) {
+      measureInlineGutters(gutterSource(), scroller);
+      if (fadeBelow) {
+        edge.parentElement.style.setProperty('--scroll-gutter-start', scroller.style.getPropertyValue('--scroll-gutter-start'));
+        edge.parentElement.style.setProperty('--scroll-gutter-end', scroller.style.getPropertyValue('--scroll-gutter-end'));
+      }
+    }
     if (followBottom && scroller.clientHeight) {
       previousEnd = end();
       if (following && scroller.scrollTop !== previousEnd) scroller.scrollTop = previousEnd;

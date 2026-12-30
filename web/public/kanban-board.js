@@ -1,4 +1,4 @@
-import { AgentRole, agentRoleLabel, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
+import { isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { dispatchProfileLabel, dispatchSourceLabel, dispatchTierLabel } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
@@ -12,7 +12,7 @@ export function kanbanTaskHref(id) {
 function assigneeHref(owner, executor, task) {
   const node = taskAssigneeNode(owner, executor);
   return '/?' + new URLSearchParams({
-    direction: owner.direction,
+    direction: executor?.direction ?? owner?.direction ?? "",
     ...(executor && { executor: executor.thread, fromTask: task }),
     ...(node !== 'local' && { node }),
   });
@@ -22,15 +22,15 @@ export function taskAssigneeNode(owner, executor) { return (executor || owner)?.
 
 export function taskDeliveryPending(task) { return Boolean(task.delivery && !task.delivery.queuedAt); }
 
-export const taskStates = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'];
-const mobilePriority = ['blocked', 'review', 'in-progress', 'todo', 'backlog', 'done'];
+export const taskStates = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done', 'cancelled', 'archived'];
+const mobilePriority = ['blocked', 'review', 'in-progress', 'todo', 'backlog', 'done', 'cancelled', 'archived'];
 
 export function kanbanAssignee(agents, owner, executor) {
-  if (!owner?.direction || (executor && !executor.thread)) return null;
+  if (executor ? !executor.thread : !owner?.direction) return null;
   const live = agents.filter((agent) => agent.pane?.key && !agent.exited && !agent.stale);
   let matches = live.filter((agent) => executor ? (agent.taskThread || agent.thread) === executor.thread
     : agent.direction === owner.direction && isDirectionOwner(agent));
-  if (!matches.length && executor && !executor.node && taskAssigneeNode(owner) === 'local') {
+  if (!matches.length && owner?.direction && executor && !executor.node && taskAssigneeNode(owner) === 'local') {
     // Older local tasks can predate the Agent's canonical thread ID.
     matches = live.filter((agent) => agent.direction === owner.direction && agent.threadAlias === executor.thread);
   }
@@ -38,13 +38,13 @@ export function kanbanAssignee(agents, owner, executor) {
 }
 
 function assignee(task, t, openAssignee, machineName, executor) {
-  const label = executor ? executor.title : task.owner.name;
-  const node = taskAssigneeNode(task.owner, executor);
+  const label = executor.title || executor.thread;
+  const node = taskAssigneeNode(null, executor);
   const display = node === 'local' ? label : label + ' · ' + machineName(node);
   let feedback;
   const action = make('a', 'kanban-assignee report-author-link');
-  action.href = assigneeHref(task.owner, executor, task.id);
-  action.append(glyph(executor ? 'terminal' : 'grouped-sort'), make('span', '', display));
+  action.href = assigneeHref(null, executor, task.id);
+  action.append(glyph('terminal'), make('span', '', display));
   action.addEventListener('click', async (event) => {
     event.stopPropagation();
     if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -53,7 +53,7 @@ function assignee(task, t, openAssignee, machineName, executor) {
     feedback?.remove();
     action.setAttribute('aria-busy', 'true');
     try {
-      if (!(await openAssignee(task.owner, executor, action, task.id))) {
+      if (!(await openAssignee(null, executor, action, task.id))) {
         feedback = make('span', 'kanban-assignee-error', t('kanbanAssigneeUnavailable'));
         feedback.setAttribute('role', 'status');
         action.after(feedback);
@@ -63,9 +63,13 @@ function assignee(task, t, openAssignee, machineName, executor) {
     }
   });
   action.setAttribute('aria-label', t('openAgentRole', {
-    name: display, role: agentRoleLabel(t, executor ? AgentRole.Executor : AgentRole.Owner),
+    name: display, role: t('kanbanAssignee'),
   }));
   return action;
+}
+
+export function taskEnded(state) {
+  return state === 'done' || state === 'cancelled' || state === 'archived';
 }
 
 export function taskStateLabel(t, state) {
@@ -237,7 +241,7 @@ function taskRelations({ id, t, href, openTask, listCandidates, write, reload, i
 
 export function kanbanTaskDetails(id, {
   t, readTask, updateConfirmation, openRequester, openAssignee, machineName, renderText, formatTime, setTitle, href = kanbanTaskHref,
-  adjustStatus, routeTask, listRelationCandidates, writeRelation, openRelatedTask, isCurrent = () => true,
+  adjustStatus, routeTask, listRelationCandidates, writeRelation, openRelatedTask, researchHelp = false, isCurrent = () => true,
 }) {
   const panel = make('div', 'kanban-task-details');
   panel.dataset.noTooltip = '';
@@ -249,6 +253,25 @@ export function kanbanTaskDetails(id, {
   let lastRead = 0;
   let latestSummary;
   let relations;
+  let research;
+
+  function researchDetails() {
+    const command = 'agent-team direction research options --task ' + id;
+    const details = make('details', 'kanban-task-section kanban-task-research');
+    const feedback = make('span', 'sheet-note');
+    feedback.setAttribute('role', 'status');
+    const copy = button(t('kanbanResearchCopy'), 'plain', async () => {
+      try {
+        await navigator.clipboard.writeText(command);
+        feedback.textContent = t('kanbanResearchCopied');
+      } catch {
+        feedback.textContent = t('kanbanResearchCopyFailed');
+      }
+    });
+    details.append(make('summary', '', t('kanbanResearchTitle')),
+      make('p', '', t('kanbanResearchHint')), make('code', '', command), copy, feedback);
+    return details;
+  }
 
   function activity(entry, label, showStatus = false, skipNote = false) {
     const item = make('div', 'kanban-event');
@@ -288,10 +311,10 @@ export function kanbanTaskDetails(id, {
     permalink.setAttribute('aria-label', t('kanbanOpenTask', { id: task.id }));
     header.append(permalink, state);
     if (adjustStatus && Number.isSafeInteger(task.revision)) {
-      header.append(button(t('kanbanAdjustStatus'), 'plain', (event) =>
+      header.append(button(t(['cancelled', 'archived'].includes(task.state) ? 'kanbanReopenTask' : 'kanbanAdjustStatus'), 'plain', (event) =>
         adjustStatus(task, event.currentTarget, refresh)));
     }
-    if (routeTask && task.owner && task.state !== 'done' && Number.isSafeInteger(task.revision)) {
+    if (routeTask && !taskEnded(task.state) && Number.isSafeInteger(task.revision)) {
       header.append(button(t('dispatchTask'), 'plain', (event) => routeTask(task, event.currentTarget, refresh)));
     }
     const grid = make('div', 'kanban-task-layout');
@@ -305,8 +328,9 @@ export function kanbanTaskDetails(id, {
       fields.append(field);
     };
 
-    addField(agentRoleLabel(t, AgentRole.Owner), task.owner ? assignee(task, t, openAssignee, machineName) : t('kanbanUnassigned'));
-    if (task.owner && task.executor) addField(agentRoleLabel(t, AgentRole.Executor), assignee(task, t, openAssignee, machineName, task.executor));
+    addField(t('kanbanAssignee'), task.assignee ? assignee(task, t, openAssignee, machineName, task.assignee) : t('kanbanUnassigned'));
+    if (task.topic?.length) addField(t('kanbanTopics'), task.topic.join(' · '));
+    if (task.verification) addField(t('kanbanVerification'), task.verification);
     if (Array.isArray(task.relatedTasks) && (task.relatedTasks.length || writeRelation)) {
       relations ??= taskRelations({ id, t, href, openTask: openRelatedTask,
         listCandidates: listRelationCandidates, write: writeRelation, isCurrent,
@@ -345,6 +369,11 @@ export function kanbanTaskDetails(id, {
       brief.append(make('h3', '', t('kanbanDescription')), renderText(task.description));
       main.append(brief);
     }
+    if (researchHelp && /^(todo|in-progress|blocked|review)$/.test(task.state)
+        && /^[1-9][0-9]*$/.test(String(id))) {
+      research ??= researchDetails();
+      main.append(research);
+    }
     const items = task.confirmations || [];
     if (!confirmations && items.length) {
       confirmationSection = make('section', 'kanban-task-section');
@@ -362,9 +391,10 @@ export function kanbanTaskDetails(id, {
       const kinds = { created: 'kanbanEventCreated', assigned: 'kanbanEventAssigned',
         delegated: 'kanbanEventDelegated', updated: 'kanbanEventUpdated', progress: 'kanbanEventUpdated',
         'status-corrected': 'kanbanEventStatusCorrected',
+        'retirement-cancelled': 'kanbanEventRetirementCancelled',
         'dispatch-routed': 'dispatchEventRouted',
         'execution-idle': 'kanbanExecutionIdle',
-        'executor-unavailable': task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable' };
+        'executor-unavailable': task.assignee ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable' };
       for (const entry of history) {
         const row = make('li');
         row.append(activity(entry, t(Object.hasOwn(kinds, entry.kind) ? kinds[entry.kind] : 'kanbanEventUpdated'),
@@ -378,6 +408,7 @@ export function kanbanTaskDetails(id, {
     panel.replaceChildren(header, grid);
     if (focused?.isConnected) focused.focus({ preventScroll: true });
     else if (relations?.field.contains(activeElement) && activeElement.isConnected) activeElement.focus({ preventScroll: true });
+    else if (research?.contains(activeElement) && activeElement.isConnected) activeElement.focus({ preventScroll: true });
     else if (hrefToRestore) panel.querySelector('a[href="' + CSS.escape(hrefToRestore) + '"]')?.focus({ preventScroll: true });
     if (confirmationId && confirmations?.panel.isConnected) {
       confirmations.focus(confirmationId);
@@ -459,16 +490,16 @@ export function kanbanCard(task, { t, openTask, openAssignee, machineName, previ
     trigger.append(metadata);
   } else trigger.append(glyph('next'));
   card.append(trigger);
-  if (task.owner) {
+  if (task.assignee || task.topic?.length) {
     const links = make('div', 'kanban-owner');
-    links.append(assignee(task, t, openAssignee, machineName));
-    if (task.executor) links.append(assignee(task, t, openAssignee, machineName, task.executor));
+    if (task.assignee) links.append(assignee(task, t, openAssignee, machineName, task.assignee));
+    if (task.topic?.length) links.append(make('span', '', task.topic.join(' · ')));
     card.append(links);
   }
   const update = task.latestUpdate;
   const paused = task.executionPause === 'execution-idle' ? 'kanbanExecutionIdle'
     : task.executionPause === 'executor-unavailable'
-      ? (task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable') : null;
+      ? (task.assignee ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable') : null;
   const text = previewText(update?.text || task.preview || '');
   const pending = taskDeliveryPending(task);
   if (paused || text || pending) {
@@ -534,12 +565,12 @@ export function kanbanBoard({ t, setPicker, paged, showEmpty, scopeName, machine
   let visible = [];
   let generation = 0;
   let preparing = false;
-  let boardError = false;
+  let boardError = '';
   const displayedState = () => paged() ? current : filter.value;
 
   function paintFooter() {
     const page = pages.get(displayedState());
-    feedback.textContent = preparing || page?.loading ? t('kanbanLoading') : boardError || page?.error ? t('kanbanError') : '';
+    feedback.textContent = preparing || page?.loading ? t('kanbanLoading') : boardError || page?.error || '';
     more.textContent = page?.error ? t('refresh') : t('kanbanMore');
     more.hidden = preparing || !page || page.loading || (!page.next && !page.error);
   }
@@ -557,7 +588,7 @@ export function kanbanBoard({ t, setPicker, paged, showEmpty, scopeName, machine
   async function load(state, before) {
     if (pages.get(state)?.loading) return;
     const request = generation;
-    const page = { loading: true, error: false, next: before };
+    const page = { loading: true, next: before };
     pages.set(state, page);
     paintFooter();
     try {
@@ -565,8 +596,8 @@ export function kanbanBoard({ t, setPicker, paged, showEmpty, scopeName, machine
       if (generation !== request || !panel.isConnected) return;
       appendTasks(tasks, state);
       page.next = cursor;
-    } catch {
-      page.error = true;
+    } catch (error) {
+      page.error = error.code === 'kanban_cancelled_unsupported' ? t('kanbanUpgradeForCancelled') : t('kanbanError');
     } finally {
       page.loading = false;
       if (generation === request && panel.isConnected) {
@@ -632,10 +663,10 @@ export function kanbanBoard({ t, setPicker, paged, showEmpty, scopeName, machine
       if (!live()) return;
       preparing = false;
       updateVisibleLanes();
-    } catch {
+    } catch (error) {
       if (!live()) return;
       preparing = false;
-      boardError = true;
+      boardError = error.code === 'kanban_cancelled_unsupported' ? t('kanbanUpgradeForCancelled') : t('kanbanError');
       paintFooter();
     }
   }
@@ -645,7 +676,7 @@ export function kanbanBoard({ t, setPicker, paged, showEmpty, scopeName, machine
     pages.clear();
     lanes.clear();
     visible = [];
-    boardError = false;
+    boardError = '';
     const paging = paged();
     preparing = paging;
     panel.toggleAttribute('data-paged', paging);

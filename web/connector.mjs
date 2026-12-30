@@ -43,20 +43,32 @@ function fitHistoryReply(id, result) {
   if (!Array.isArray(messages) || messages.length === 0) return result;
   // Reserve space for the envelope and the exclusive numeric cursor. Retain
   // the newest complete records so a subsequent page resumes at the cut.
-  let bytes = Buffer.byteLength(JSON.stringify({ id, result: { ...result, messages: [], before: Number.MAX_SAFE_INTEGER } }));
+  const envelope = Buffer.byteLength(JSON.stringify({ id, result: { ...result, messages: [], before: Number.MAX_SAFE_INTEGER } }));
+  let bytes = envelope;
   let first = messages.length;
+  let retained = messages;
   while (first > 0) {
-    const size = Buffer.byteLength(JSON.stringify(messages[first - 1])) + (first < messages.length ? 1 : 0);
+    const message = messages[first - 1];
+    let size = Buffer.byteLength(JSON.stringify(message));
+    // A single oversized Thought can still pass through as a marked preview.
+    if (size + envelope > nodeReplyLimit && typeof message.thoughtText === 'string') {
+      const { thoughtText, ...preview } = message;
+      size = Buffer.byteLength(JSON.stringify(preview));
+      if (retained === messages) retained = messages.slice();
+      retained[first - 1] = preview;
+    }
+    if (first < messages.length) size++;
     if (bytes + size > nodeReplyLimit) break;
     bytes += size;
     first--;
   }
-  if (first === 0 || first === messages.length) return result;
+  if (first === 0) return retained === messages ? result : { ...result, messages: retained };
+  if (first === messages.length) return result;
   const before = messages[first].id;
   if (!Number.isSafeInteger(before) || before <= 0) return result;
   return {
     ...result,
-    messages: messages.slice(first),
+    messages: retained.slice(first),
     before,
     ...(result.stopped && { stopped: result.stopped.filter((id) => id >= before) }),
     ...(result.turnTimings && { turnTimings: result.turnTimings.filter(({ id }) => id >= before) }),
@@ -120,7 +132,8 @@ export class RemoteNode {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Failure(504, 'The node did not respond.'));
-      }, method === 'usage' ? 25_000 : ['launch', 'add-subdirection'].includes(method) ? 105_000 : 10_000);
+      }, ['switch-agent', 'switch-agent-handoff'].includes(method) ? 50_000 : method === 'agent-switch-options' ? 25_000
+        : method === 'usage' ? 25_000 : ['launch', 'add-subdirection'].includes(method) ? 105_000 : 10_000);
       this.pending.set(id, { resolve, reject, timer });
       try {
         send(this.socket, { id, method, args });

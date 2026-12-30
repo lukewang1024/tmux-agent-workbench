@@ -10,7 +10,7 @@ const files = ['/', '/app.js', ...WORKBENCH_BROWSER_MODULES, '/reset.css', '/sty
   ...WORKBENCH_PROVIDER_ASSETS,
   ...WORKBENCH_MATH_FONTS, '/vendor/katex.js', '/vendor/katex.css',
   '/vendor/passkeys.js', '/vendor/xterm.js', '/vendor/xterm.css', '/vendor/fit.js', '/vendor/terminal-unicode.js', '/vendor/markdown-it.js',
-  '/vendor/readability.js', '/vendor/highlight.js', '/vendor/panzoom.js'];
+  '/vendor/readability.js', '/vendor/highlight.js', '/vendor/panzoom.js', '/vendor/zxing.js'];
 const shell = new Set(files);
 const workspacePath = new RegExp('WORKBENCH_WORKSPACE_PATH');
 const liveBranding = new Set(['/manifest.webmanifest', '/manifest-light.webmanifest', '/manifest-dark.webmanifest', '/icon-192.png', '/icon-512.png']);

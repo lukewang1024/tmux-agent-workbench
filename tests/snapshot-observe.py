@@ -85,7 +85,7 @@ def main():
             sidebar = view["sidebar"]
             assert sidebar["sessionRows"] == sidebar["pinnedSessions"] == [session], sidebar
             assert sidebar["pinnedAgents"][0]["window"] == window, sidebar
-            assert sidebar["agentRows"][0] == {"group": "observe"}, sidebar
+            assert sidebar["agentRows"][0] in ({"group": "Other Agents"}, {"group": "其他任务"}), sidebar
             assert {item["id"] for item in sidebar["agentRows"][1:]} == set(first_identity.values()), sidebar
             assert sidebar["colors"]["working"] == "#e5c07b", sidebar
 

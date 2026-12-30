@@ -40,7 +40,7 @@ test('favorite files use the source node without a running Agent and retain owne
   const node = new LocalNode({ socket: join(directory, 'unused.sock') });
   node.catalog = async () => ({ agents: sourceAgents, sessions: [], snapshotAvailable: true });
   // The source Agent can disappear after its path was resolved.
-  node.codexDirectory = async () => directory;
+  node.conversationDirectory = async () => directory;
   const gatewayNode = { cleanup() {}, close() {}, request(method, args) {
     nodeRequests.push(['local', method, args]);
     return method === 'catalog' ? { agents: [], sessions: [], snapshotAvailable: true } : node.request(method, args);

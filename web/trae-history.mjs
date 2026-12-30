@@ -224,7 +224,26 @@ export async function traeProjectionOffset(database, thread) {
   } finally { db.close(); }
 }
 
-export async function readTraeCanonical(thread, binding, { before, end, turn, image, tool, visibleMessage, sentImages }) {
+function firstPrompt(db, thread, expected) {
+  const rows = db.prepare(itemRows() + ` AND item_type = 'userMessage'
+    AND rollout_ordinal >= 0 ORDER BY rollout_ordinal LIMIT 2`).all(thread);
+  const input = (row) => {
+    const value = row && nativeItem(row);
+    const content = value && displayItem(value)?.content;
+    if (content?.length && content.every((item) => item.type === 'input_text')) {
+      return content.map(({ text }) => text).join('\n');
+    }
+  };
+  // Check the first native user item directly. The rendered transcript can
+  // strip Workbench envelopes and insert generated context.
+  const normalize = (text) => text?.replaceAll('\r\n', '\n');
+  if (normalize(input(rows[0])) === normalize(expected) && normalize(input(rows[1])) !== normalize(expected)) {
+    return { ordinal: rows[0].rollout_ordinal };
+  }
+  return null;
+}
+
+export async function readTraeCanonical(thread, binding, { before, end, turn, image, tool, visibleMessage, sentImages, submittedPrompt }) {
   const unavailable = () => new Failure(image || tool ? 404 : 409, image ? 'Image is unavailable.'
     : tool ? 'Tool result is unavailable.' : 'Trae history no longer matches this thread.');
   if (binding?.id !== thread || !await binding.verify()) throw unavailable();
@@ -234,7 +253,8 @@ export async function readTraeCanonical(thread, binding, { before, end, turn, im
     db = await openTraeDatabase(binding.database);
     db.exec('BEGIN');
     if (binding.verifyProjection && !await binding.verifyProjection(() => projectionOffset(db, thread))) throw unavailable();
-    if (end) {
+    if (submittedPrompt !== undefined) result = firstPrompt(db, thread, submittedPrompt);
+    else if (end) {
       const row = db.prepare('SELECT MAX(rollout_ordinal) AS ordinal FROM thread_items WHERE thread_id = ?').get(thread);
       const offset = row.ordinal == null ? 1 : row.ordinal + 2;
       if (Number.isSafeInteger(offset)) result = offset;

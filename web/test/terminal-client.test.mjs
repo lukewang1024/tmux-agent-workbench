@@ -15,6 +15,33 @@ test('older or unknown tmux versions do not enable per-window client resizing', 
   assert.equal(supportsTerminalClientVersion('unknown'), false);
 });
 
+test('closing a fitted viewer restores the size while another ignore-size viewer remains', { timeout: 20_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-shared-fit-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const id = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'fixture', '-x', '100', '-y', '35', '/bin/sh');
+  const pane = (await local.panes()).find((entry) => entry.pane === id);
+  const fitted = await local.watchOpen(pane.key, false, true);
+  await local.watchResize(fitted.watch, 40, 20);
+  const observer = await local.watchOpen(pane.key, false);
+  local.watchClose(fitted.watch);
+  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{window_width}x#{window_height}'), '100x35'));
+  await local.watchInput(observer.watch, 'echo SHARED_OK', { submit: true });
+  await t.waitFor(async () => assert.match(await tmux('capture-pane', '-p', '-t', id), /SHARED_OK/));
+  local.watchClose(observer.watch);
+  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}'), '0'));
+  const linked = await local.watchOpen(pane.key, false, true);
+  await local.watchResize(linked.watch, 45, 22);
+  await tmux('new-session', '-d', '-s', 'other');
+  await tmux('link-window', '-s', pane.window, '-t', 'other:');
+  local.watchClose(linked.watch);
+  await t.waitFor(async () => assert.equal(await tmux('show-options', '-pqv', '-t', id, '@workbench_web_view_owner'), ''));
+  assert.equal(await tmux('display-message', '-p', '-t', id, '#{window_width}x#{window_height}'), '45x22');
+});
+
 test('exclusive tmux client resizes only its window and restores size after disconnect', { timeout: 30_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-client-'));
   const socket = join(directory, 'tmux.sock');

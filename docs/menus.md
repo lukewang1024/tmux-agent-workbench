@@ -303,13 +303,26 @@ usable combination has been saved, it opens the Agent creation menu. Saved
 settings update only after a successful launch; cancelled and failed launches
 leave them alone.
 
+The Agents sidebar groups peers by their primary tag. The Web workspace
+publishes local display titles, groups and tags when an administrator loads
+or refreshes the workspace. tmux matches the display data by Agent instance.
+Unclassified Agents remain visible in **Other Agents**. This data never changes
+a session name, task assignment or access grant.
+
+With the Agents sidebar focused, press `f` for multi-select tag filtering or
+`g` for group visibility. Use the arrow keys and Space or Enter to toggle
+items, then Escape to dismiss the menu. Tag matches combine with the current
+state filter. Reset restores the previous group folds. The groups menu also
+offers Expand all and Collapse all. Selections are local to that sidebar.
+Press `P` to fold the pins separately or `0` to list all pinned items.
+
 The overview Sidebar pins its Agents/sort heading above the scrolling body.
 In Agents view, the heading shows colored counts in blocked, done, working,
 idle order. Click a number to hide or show that state; hidden states keep their
 palette color in a dim style. The right side uses icon-only grouping and menu
 controls, separated from the counts by a full-height Powerline divider.
 Its popup starts at the first group instead of following a lower current Agent
-and hiding the first Session name. Persistent Sidebar panes retain their current
+and hiding the first group label. Persistent Sidebar panes retain their current
 Agent selection. Changing sort explicitly starts the newly sorted list at its top.
 
 The left group runs Session/Sidebar → tmux → window labels.

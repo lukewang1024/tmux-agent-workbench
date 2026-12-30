@@ -1,5 +1,7 @@
 import { open, realpath, stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import { imageType } from './file-preview.mjs';
+import { recordedToolInvocation, recordedToolOutput } from './history-tools.mjs';
 import { processEnvironment } from './history.mjs';
 import { Failure } from './state.mjs';
 import { discoverLocalSession, sessionControl } from './local-agent-session.mjs';
@@ -10,8 +12,16 @@ const sessionFiles = new Map();
 
 const discoverPiSession = (agent) => discoverLocalSession(agent, 'pi-live');
 
+export function archivedPiSource(source, thread) {
+  const { id, cwd, filename } = source || {};
+  return id === thread && isAbsolute(cwd || '') && isAbsolute(filename || '')
+    ? { id, cwd, filename, archived: true } : null;
+}
+
 function parse(bytes, source, leaf) {
   const branch = new Map();
+  const parents = new Set();
+  let forked = false;
   let last;
   let offset = 0;
   for (let end; (end = bytes.indexOf(10, offset)) >= 0; offset = end + 1) {
@@ -23,9 +33,12 @@ function parse(bytes, source, leaf) {
       continue;
     }
     if (typeof row?.id !== 'string') continue;
+    forked ||= parents.has(row.parentId);
+    parents.add(row.parentId);
     branch.set(row.id, { offset, row });
     last = row.id;
   }
+  if (source.archived && forked) throw new Failure(409, 'The selected branch of this ended Pi session could not be verified.');
   if (leaf !== undefined) last = leaf;
   const active = [];
   const seen = new Set();
@@ -45,7 +58,7 @@ async function piHistory(source) {
   if (!info) throw new Failure(404, 'Pi history is unavailable.');
   if (!info.isFile() || info.size > sessionLimit) throw new Failure(409, 'Pi history exceeds the supported read limit.');
   const live = source.socket ? await sessionControl(source, 'status') : null;
-  const key = JSON.stringify([filename, source.id, source.cwd, info.ino, info.size, info.mtimeMs, live?.leaf]);
+  const key = JSON.stringify([filename, source.id, source.cwd, info.ino, info.size, info.mtimeMs, live?.leaf, source.archived]);
   const cached = sessionFiles.get(key);
   if (cached) return cached;
   const file = await open(filename, 'r');
@@ -63,24 +76,65 @@ function imageParts(content) {
   return Array.isArray(content) ? content.filter((item) => item?.type === 'image' && typeof item.data === 'string') : [];
 }
 
-function messageOf({ row, offset }) {
+function messageText(content) {
+  return typeof content === 'string' ? content : (Array.isArray(content) ? content : [])
+    .filter((item) => item?.type === 'text' && typeof item.text === 'string').map(({ text }) => text).join('\n');
+}
+
+function messageOf({ row, offset }, tools) {
   const message = row.type === 'message' && row.message;
   if (!['user', 'assistant'].includes(message?.role)) return null;
   const content = message.content;
-  const text = typeof content === 'string' ? content : (Array.isArray(content) ? content : [])
-    .filter((item) => item?.type === 'text' && typeof item.text === 'string').map((item) => item.text).join('\n');
+  const text = messageText(content);
   const images = message.role === 'user' ? imageParts(content).length : 0;
   const error = message.role === 'assistant' && message.stopReason === 'error' && typeof message.errorMessage === 'string'
     ? message.errorMessage.slice(0, 1000) : '';
-  if (!text && !images && !error) return null;
-  return { id: offset, role: message.role, text: (text || error).slice(0, 32_000), time: row.timestamp, ...(images && { images, imagePlaceholderIds: [] }) };
+  if (!text && !images && !error && !tools.length) return null;
+  return { id: offset, role: message.role, text: (text || error).slice(0, 32_000), time: row.timestamp,
+    ...(tools.length && { tools }), ...(images && { images, imagePlaceholderIds: [] }) };
+}
+
+function readPiTools(records) {
+  const byMessage = new Map();
+  const results = new Map();
+  const outstanding = new Map();
+  for (const { offset, row } of records) {
+    const message = row.type === 'message' && row.message;
+    if (message?.role === 'user') outstanding.clear();
+    if (message?.role === 'assistant' && Array.isArray(message.content)) {
+      const tools = message.content.filter((part) => part?.type === 'toolCall'
+        && typeof part.id === 'string' && typeof part.name === 'string' && part.name.trim()).slice(0, 32);
+      if (!tools.length) continue;
+      byMessage.set(offset, tools.map((part, index) => {
+        const tool = { id: offset + index, name: part.name.slice(0, 150), state: 'unconfirmed', ...recordedToolInvocation(part.arguments) };
+        outstanding.set(part.id, tool);
+        return tool;
+      }));
+    }
+    if (message?.role === 'toolResult') {
+      const tool = outstanding.get(message.toolCallId);
+      if (!tool || (message.toolName && tool.name !== message.toolName)) continue;
+      outstanding.delete(message.toolCallId);
+      tool.state = message.isError === true ? 'failed' : 'finished';
+      if (typeof message.content === 'string'
+          || (Array.isArray(message.content) && message.content.some((part) => part?.type === 'text' && typeof part.text === 'string'))) {
+        tool.resultOffset = offset;
+        results.set(offset, { call: tool.id, message });
+      }
+    }
+  }
+  return { byMessage, results };
 }
 
 export const piHistoryAdapter = {
   discover: discoverPiSession,
-  features: (source) => ({ images: Boolean(source?.socket) }),
+  features: (source) => ({ images: Boolean(source?.socket),
+    ...(source?.socket && source.features?.interrupt && { interrupt: true, interruptRequiresTurn: true }) }),
   async page(source, before) {
-    const messages = (await piHistory(source)).filter(({ offset }) => !(Number.isSafeInteger(before) && before > 0) || offset < before).map(messageOf).filter(Boolean);
+    const records = await piHistory(source);
+    const { byMessage } = readPiTools(records);
+    const messages = records.filter(({ offset }) => !(Number.isSafeInteger(before) && before > 0) || offset < before)
+      .map((record) => messageOf(record, byMessage.get(record.offset) || [])).filter(Boolean);
     const page = messages.slice(-35);
     return { messages: page, before: messages.length > page.length ? page[0].id : null };
   },
@@ -96,6 +150,12 @@ export const piHistoryAdapter = {
       throw new Failure(404, 'Image is unavailable.');
     }
     return { mime, content: data };
+  },
+  async toolResult(source, call, offset) {
+    const { results } = readPiTools(await piHistory(source));
+    const result = results.get(offset);
+    if (!result || result.call !== call) throw new Failure(404, 'Tool result is unavailable.');
+    return { failed: result.message.isError === true, ...recordedToolOutput(messageText(result.message.content)) };
   },
   async endOffset(source) { return (await stat(source.filename).catch(() => null))?.size; },
 };

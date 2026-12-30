@@ -20,6 +20,7 @@ pub(crate) fn agents_are_idle(agents: &[AgentSnapshot]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayState {
+    Background,
     Working,
     Blocked,
     Done,
@@ -248,11 +249,18 @@ pub struct AgentSnapshot {
     pub thread_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction_manual_title: Option<String>,
+    // Only populated on the sidebar's private copy, never used for routing.
+    #[serde(skip)]
+    pub sidebar_tags: Vec<String>,
+    #[serde(skip)]
+    pub sidebar_subtitle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_progress: Option<TaskProgress>,
     pub target: TmuxTarget,
     pub process: Option<ProcessFingerprint>,
     pub base_state: BaseState,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub background_tasks: u64,
     pub display_state: DisplayState,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub updated_at_unix_ms: u64,
@@ -416,8 +424,9 @@ fn rank(state: DisplayState) -> u8 {
         DisplayState::Blocked => 0,
         DisplayState::Done => 1,
         DisplayState::Working => 2,
-        DisplayState::Idle => 3,
-        DisplayState::Unknown => 4,
+        DisplayState::Background => 3,
+        DisplayState::Idle => 4,
+        DisplayState::Unknown => 5,
     }
 }
 

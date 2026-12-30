@@ -615,24 +615,30 @@ with tempfile.TemporaryDirectory(prefix='wb-switcher-') as directory, ExitStack(
         popups.append(sidebar)
         text('󰚩')
         wait(lambda: '󰚩' in visible_rows()[0] and '' in visible_rows()[0]
-             and '' in visible_rows()[0] and visible_rows()[2].strip() == 'other',
-             'Sidebar hid its status bar or first Session group')
+             and '' in visible_rows()[0] and visible_rows()[2].strip() == 'Other Agents',
+             'Sidebar hid its status bar or first Agent folder')
         for _ in range(2):
             wheel(True, 12)
-            wait(lambda: visible_rows()[2].strip() != 'other', 'first Session group did not scroll away')
+            wait(lambda: visible_rows()[2].strip() != 'Other Agents', 'first Agent folder did not scroll away')
             wheel(False, 50)
-            wait(lambda: visible_rows()[2].strip() == 'other', 'wheel could not restore the first Session group heading')
+            wait(lambda: visible_rows()[2].strip() == 'Other Agents', 'wheel could not restore the first Agent folder heading')
             drain(1.4)
-            assert visible_rows()[2].strip() == 'other', 'snapshot refresh hid the restored first group'
+            assert visible_rows()[2].strip() == 'Other Agents', 'snapshot refresh hid the restored first group'
         assert '󰚩' in visible_rows()[0] and '' in visible_rows()[0], visible_rows()
         assert visible_rows()[1].strip('─ ') == '' and '─' in visible_rows()[1], visible_rows()
         assert visible_rows()[-2].strip('─ ') == '' and '─' in visible_rows()[-2], visible_rows()
         tap(visible_rows()[0].index('') + 1, 1)
+        text('By Priority')
+        y, row = next((i, row) for i, row in enumerate(visible_rows(), 1) if 'By Priority' in row)
+        tap(row.index('By Priority') + 1, y)
         text('')
         assert '󰚩' in visible_rows()[0] and '' in visible_rows()[0], visible_rows()
         tap(visible_rows()[0].index('') + 1, 1)
+        text('By Tag')
+        y, row = next((i, row) for i, row in enumerate(visible_rows(), 1) if 'By Tag' in row)
+        tap(row.index('By Tag') + 1, y)
         text('')
-        wait(lambda: visible_rows()[2].strip() == 'other', 'grouped sort did not restore the first group')
+        wait(lambda: visible_rows()[2].strip() == 'Other Agents', 'grouped sort did not restore the first group')
         os.write(master, b'\x1b')
         finish_popup(sidebar)
         drain(.7)

@@ -18,7 +18,6 @@ import tempfile
 import threading
 import termios
 import time
-import unicodedata
 import uuid
 
 from daemon_fixture import running_daemon
@@ -157,8 +156,10 @@ setInterval(() => {
   try { data = JSON.parse(readFileSync(request, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return; throw error; }
   unlinkSync(request);
-  const args = data.argv[0] === 'kanban' ? data.argv : ['direction', ...data.argv];
-  const result = spawnSync(process.env.WB_FIXTURE_DIRECTION_CORE, args,
+  const recovery = data.argv[0] === 'recover-task-read';
+  const args = recovery ? [join(root, 'recover-task-read.mjs'), data.argv[1]]
+    : data.argv[0] === 'kanban' ? data.argv : ['direction', ...data.argv];
+  const result = spawnSync(recovery ? process.execPath : process.env.WB_FIXTURE_DIRECTION_CORE, args,
     { env: { ...process.env, ...data.env }, encoding: 'utf8', timeout: 8000 });
   writeFileSync(data.response + '.tmp', JSON.stringify({
     status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr,
@@ -181,26 +182,126 @@ process.exit(result.status === null ? 125 : result.status);
 
 
 MOCK_AGY = r"""
-const { appendFileSync, readFileSync, unlinkSync, writeFileSync, renameSync } = require('node:fs');
+const { appendFileSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, renameSync } = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { join } = require('node:path');
 const pane = process.env.TMUX_PANE;
+const argv = process.argv.slice(2);
+if (argv[0] === 'models') {
+  console.log('neon-high\tGemini Neon (High)\nneon-low\tGemini Neon (Low)');
+  process.exit(0);
+}
+if (argv[0] === '--version') {
+  console.log('1.5.29');
+  process.exit(0);
+}
+if (argv[0] === 'login' && argv[1] === '--status') process.exit(0);
 let id = 'agy-' + pane.slice(1);
 const options = [
   { id: 'model', type: 'select', currentValue: 'other',
     options: [{ value: 'other', name: 'Other' }, { value: 'neon', name: 'Gemini Neon' }] },
   { id: 'thought_level', type: 'select', currentValue: 'low',
     options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] },
+  { id: 'mode', type: 'select', currentValue: 'default',
+    options: [{ value: 'default', name: 'Default' }, { value: 'auto', name: 'Automatic' }] },
 ];
 const log = (entry) => appendFileSync(join(__dirname, 'agy.jsonl'), JSON.stringify({ pane, ...entry }) + '\n');
+if (!argv.includes('acp')) {
+  const value = (flag) => argv[argv.indexOf(flag) + 1];
+  const command = JSON.parse(value('--settings')).statusLine.command;
+  const effort = argv.includes('--effort') ? value('--effort') : 'high';
+  const model = argv.includes('--model') ? value('--model') : 'neon';
+  let mode = argv.includes('--mode') ? value('--mode') : 'auto';
+  let conversation = argv.includes('--conversation') ? value('--conversation') : undefined;
+  let input = '';
+  let pending = '';
+  let pasted = false;
+  let ordinal = 0;
+  const transcript = (id) => join(process.env.HOME, '.gemini', 'antigravity-cli',
+    'brain', id || '', '.system_generated', 'logs', 'transcript.jsonl');
+  const savedMode = () => transcript(conversation) + '.fixture-mode';
+  if (conversation && !argv.includes('--mode')) {
+    try { mode = readFileSync(savedMode(), 'utf8'); } catch {}
+  }
+  const publish = () => {
+    if (conversation && require('node:fs').existsSync(require('node:path').dirname(transcript(conversation)))) {
+      writeFileSync(savedMode(), mode);
+    }
+    spawnSync('sh', ['-c', command], { input: JSON.stringify({ product: 'antigravity', version: '1.5.29',
+      cwd: process.cwd(), conversation_id: conversation, model: { id: 'Gemini Neon', effort }, cycle_mode: mode,
+      agent_state: 'idle', tool_confirmation_pending: false, transcript_path: transcript(conversation) }), timeout: 1500 });
+  };
+  const render = () => {
+    const rule = '─'.repeat(72);
+    const status = [mode === 'default' ? '' : mode, 'Gemini Neon', effort].filter(Boolean).join(' · ');
+    const footer = input ? '                  ' : '? for shortcuts    ';
+    process.stdout.write('\x1b[?2004h\x1b[?25h\x1b[2J\x1b[H' + rule + '\r\n> ' + input + '\r\n' + rule
+      + '\r\n' + footer + status + '\x1b[2;' + (3 + input.length) + 'H');
+  };
+  const apply = () => {
+    const text = input;
+    input = '';
+    if (!text.trim()) return;
+    conversation ||= randomUUID();
+    const file = transcript(conversation);
+    mkdirSync(require('node:path').dirname(file), { recursive: true });
+    const deferReceipt = process.env.WB_FIXTURE_AGY_DEFER_RECEIPT;
+    const destination = deferReceipt && require('node:fs').existsSync(deferReceipt) && text.includes('Coding CLI handoff')
+      ? file + '.deferred' : file;
+    appendFileSync(destination, JSON.stringify({ step_index: ordinal++, type: 'USER_INPUT', source: 'USER_EXPLICIT',
+      status: 'DONE', content: '<USER_REQUEST>' + text + '</USER_REQUEST>' }) + '\n');
+    log({ text, model, effort });
+    publish();
+  };
+  log({ event: 'initialize', args: argv, text: '' });
+  if (conversation) {
+    log({ text: '', resumed: conversation });
+    try { ordinal = readFileSync(transcript(conversation), 'utf8').trim().split('\n').length; } catch {}
+  }
+  process.stdin.setRawMode(true);
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (data) => {
+    pending += data;
+    while (pending) {
+      if (pending.startsWith('\x1b[200~') || pending.startsWith('\x1b[201~')) {
+        pasted = pending.startsWith('\x1b[200~');
+        pending = pending.slice(6);
+      } else if (['\x1b[F', '\x1bOF'].includes(pending.slice(0, 3))) {
+        pending = pending.slice(3);
+      } else if (pending.startsWith('\x1b[Z') && !input) {
+        const modes = ['default', 'accept-edits', 'auto', 'plan'];
+        mode = modes[(modes.indexOf(mode) + 1) % modes.length];
+        pending = pending.slice(3);
+        publish();
+      } else if (pending[0] === '\x1b' && pending.length < 6) {
+        break;
+      } else {
+        const ch = pending[0];
+        pending = pending.slice(1);
+        if (!pasted && ch === '\r') apply();
+        else if (!pasted && ch === '\x04') process.exit(0);
+        else if (!pasted && ch === '\x7f') input = input.slice(0, -1);
+        else input += ch === '\r' ? '\n' : ch;
+      }
+    }
+    render();
+  });
+  render();
+  publish();
+} else {
 const frames = createInterface({ input: process.stdin });
+frames.on('close', () => process.exit(0));
 const emit = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 frames.on('line', (line) => {
   const { id: request, method, params } = JSON.parse(line);
   let result;
-  if (method === 'initialize') result = { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
-    agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } } };
+  if (method === 'initialize') {
+    log({ event: 'initialize', args: process.argv.slice(2), text: '' });
+    result = { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
+      agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } } };
+  }
   else if (method === 'session/new') result = { sessionId: id, configOptions: options };
   else if (method === 'session/resume') {
     id = params.sessionId;
@@ -220,20 +321,58 @@ frames.on('line', (line) => {
   else return;
   emit({ id: request, result });
 });
+}
 setInterval(() => {
   const path = join(__dirname, 'request-' + pane + '.json');
   let call;
   try { call = JSON.parse(readFileSync(path, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return; throw error; }
   unlinkSync(path);
-  const argv = call.argv[0] === 'kanban' ? call.argv : ['direction', ...call.argv];
-  const result = spawnSync(process.env.WB_FIXTURE_DIRECTION_CORE, argv,
+  const recovery = call.argv[0] === 'recover-task-read';
+  const argv = recovery ? [join(__dirname, 'recover-task-read.mjs'), call.argv[1]]
+    : call.argv[0] === 'kanban' ? call.argv : ['direction', ...call.argv];
+  const result = spawnSync(recovery ? process.execPath : process.env.WB_FIXTURE_DIRECTION_CORE, argv,
     { env: { ...process.env, ...call.env }, encoding: 'utf8', timeout: 8000 });
   writeFileSync(call.response + '.tmp', JSON.stringify({
     status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr,
   }));
   renameSync(call.response + '.tmp', call.response);
 }, 20);
+"""
+
+
+RECOVER_TASK_READ = r"""
+import { readdirSync } from 'node:fs';
+import { createConnection } from 'node:net';
+import { join } from 'node:path';
+const runtime = join(process.env.XDG_RUNTIME_DIR, 'tmux-agent-workbench');
+const path = readdirSync(runtime).find((name) => /^daemon-.*\.sock$/.test(name));
+const client = createConnection(join(runtime, path));
+let response = '';
+client.setEncoding('utf8');
+client.on('connect', () => client.end(JSON.stringify({
+  protocol_version: 1, id: 'fixture-task-read', method: 'kanban.recover-show',
+  params: { id: Number(process.argv[2]) },
+}) + '\n'));
+client.on('data', (chunk) => { response += chunk; });
+client.on('end', () => {
+  const reply = JSON.parse(response);
+  if (reply.ok) console.log(JSON.stringify(reply.result));
+  else { console.error(reply.error.message); process.exitCode = 1; }
+});
+"""
+
+AGY_LAUNCHER = """
+use std::{env, process::{Command, exit}};
+
+fn main() {
+    let status = Command::new(env::var_os("WB_FIXTURE_NODE").unwrap())
+        .arg(env::var_os("WB_FIXTURE_AGY_SCRIPT").unwrap())
+        .args(env::args_os().skip(1))
+        .status()
+        .unwrap();
+    exit(status.code().unwrap_or(1));
+}
 """
 
 
@@ -245,7 +384,8 @@ def main():
         socket = str(root / 'tmux.sock')
         runtime = root / 'runtime'
         runtime.mkdir(mode=0o700)
-        node = shlex.quote(subprocess.check_output(['node', '-p', 'process.execPath'], text=True).strip())
+        node_path = subprocess.check_output(['node', '-p', 'process.execPath'], text=True).strip()
+        node = shlex.quote(node_path)
         codex = root / 'codex'
         codex.write_text(f'#!/bin/sh\nexec {node} {shlex.quote(str(root / "codex.js"))} "$@"\n')
         codex.chmod(0o700)
@@ -254,14 +394,41 @@ def main():
             launcher.write_text(f'#!/bin/sh\nWB_FIXTURE_TOOL={tool} exec {shlex.quote(str(codex))} "$@"\n')
             launcher.chmod(0o700)
         (root / 'codex.js').write_text(MOCK)
-        for launcher, script, source in (('traex', 'trae.js', MOCK), ('agy', 'agy.js', MOCK_AGY)):
+        (root / 'agy.js').write_text(MOCK_AGY)
+        agy_yolo = root / 'agy-yolo'
+        agy_bad_auth = root / 'agy-bad-auth'
+        (root / 'agy-home').mkdir()
+        (root / 'trae.js').write_text(MOCK)
+        for launcher, script in (('traex', 'trae.js'), ('agy', 'agy.js')):
             command = root / launcher
-            command.write_text(f'#!/bin/sh\nexec {node} {shlex.quote(str(root / script))} "$@"\n')
+            backend = f'{node} {shlex.quote(str(root / script))}'
+            flags = ''
+            if launcher == 'agy' and any(mode in sys.argv for mode in ('--mixed-only', '--continuation-only', '--folders-only')):
+                # A Node script alone does not model a native ACP argv. The
+                # named process must remain the ancestor of the tool runner.
+                native = root / 'native/agy'
+                native.parent.mkdir()
+                source = root / 'agy-launcher.rs'
+                source.write_text(AGY_LAUNCHER)
+                subprocess.run(['rustc', '--crate-name', 'fixture_agy', str(source), '-o', str(native)],
+                               check=True, capture_output=True)
+                backend = shlex.quote(str(native))
+                flags = (f'if [ "$1" = acp ] && [ -f {shlex.quote(str(agy_yolo))} ]; '
+                         'then set -- --dangerously-skip-permissions "$@"; fi\n')
+            if launcher == 'agy':
+                flags = (f'export HOME={shlex.quote(str(root / "agy-home"))}\n'
+                         'if [ "$1" = --version ]; then printf "1.5.29\\n"; exit 0; fi\n'
+                         f'if [ "$1" = login ] && [ "$2" = --status ]; then '
+                         f'if [ -f {shlex.quote(str(agy_bad_auth))} ]; then exit 1; fi; exit 0; fi\n') + flags
+            command.write_text(f'#!/bin/sh\n{flags}exec {backend} "$@"\n')
             command.chmod(0o700)
-            (root / script).write_text(source)
         (root / 'runtime.js').write_text(RUNTIME)
+        read_recovery = root / 'recover-task-read.mjs'
+        read_recovery.write_text(RECOVER_TASK_READ)
+        daemon_log = root / 'daemon.log'
         queue_check = root / 'dispatch-check'
-        queue_check.write_text(f'#!/bin/sh\nexec {node} {shlex.quote(str(root / "dispatch-check.js"))} "$@"\n')
+        queue_check.write_text(f'#!/bin/sh\ncase "$1" in */executor-readback-cli.mjs|*/agy-live/status.mjs) exec {node} "$@" ;; esac\n'
+                               f'exec {node} {shlex.quote(str(root / "dispatch-check.js"))} "$@"\n')
         queue_check.chmod(0o700)
         (root / 'queued-notice.mjs').touch()
         (root / 'dispatch-check.js').write_text(r"""
@@ -290,6 +457,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             'PATH': str(root) + os.pathsep + os.environ['PATH'],
             'TMUX_AGENT_WORKBENCH_BIN': core,
             'TMUX_AGENT_WORKBENCH_NODE': str(queue_check),
+            'TMUX_AGENT_WORKBENCH_WEB_DIR': str(plugin.parent / 'web'),
             'TMUX_AGENT_WORKBENCH_LANGUAGE': 'zh',
             'TMUX_AGENT_WORKBENCH_TMUX_SOCKET': socket,
             'XDG_CACHE_HOME': str(root / 'cache'),
@@ -298,6 +466,8 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             'XDG_RUNTIME_DIR': str(runtime),
             'XDG_STATE_HOME': str(root / 'state'),
             'WB_FIXTURE_DIRECTION_CORE': core,
+            'WB_FIXTURE_NODE': node_path,
+            'WB_FIXTURE_AGY_SCRIPT': str(root / 'agy.js'),
         }
         for key in ('TMUX', 'TMUX_PANE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID', 'NO_COLOR'):
             environment.pop(key, None)
@@ -343,19 +513,24 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             path = root / f'ready-{pane}.json'
             return wait(lambda: path.exists() and json.loads(path.read_text()), f'{pane} did not start')
 
-        def actor(pane, *argv, env=None):
+        def start_actor(pane, *argv, env=None):
             output = root / f'response-{uuid.uuid4()}'
             request = root / f'request-{pane}.json'
             staging = request.with_suffix('.tmp')
             staging.write_text(json.dumps({'argv': argv, 'env': env or {}, 'response': str(output)}))
             staging.replace(request)
+            return output
+
+        def actor(pane, *argv, env=None):
+            output = start_actor(pane, *argv, env=env)
             return wait(lambda: output.exists() and json.loads(output.read_text()), f'{pane} did not run {argv}')
 
         def human(*argv):
             # Run through the isolated tmux daemon to avoid inheriting the
             # coding agent running the outer test suite as a process ancestor.
             output = root / f'human-{uuid.uuid4()}'
-            command = shlex.join([core, 'direction', *argv])
+            command = shlex.join([node, str(read_recovery), argv[1]] if argv[0] == 'recover-task-read'
+                                 else [core, 'direction', *argv])
             tmux('run-shell', f'{command} > {shlex.quote(str(output))} 2> {shlex.quote(str(output))}.err; '
                  f'printf "%s" "$?" > {shlex.quote(str(output))}.rc')
             return {'status': int(output.with_suffix('.rc').read_text()), 'stdout': output.read_text(),
@@ -499,12 +674,12 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 os.write(master, b'\x1b[<0;2;30M')
                 time.sleep(.05)
                 os.write(master, b'\x1b[<0;2;30m')
-                prompt('负责人')
+                prompt('新会话与智能体')
                 if managed:
-                    prompt('执行者')
+                    prompt('添加智能体')
                 else:
                     prompt('会话')
-                    assert '执行者'.encode() not in screen
+                    assert '添加智能体'.encode() not in screen
 
                 def launch_config(shortcut, label):
                     screen.clear()
@@ -528,8 +703,8 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     os.write(master, b'\r')
 
                 if task is None:
-                    launch_config(b'd', '新建负责人')
-                    prompt('负责人名称')
+                    launch_config(b'd', '新会话与智能体')
+                    prompt('会话名称')
                     os.write(master, (name + '\r').encode())
 
                     def new_direction():
@@ -545,8 +720,8 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                          'native create callback did not switch the attached fixture client')
                     return created
 
-                launch_config(b'u', '添加执行者')
-                prompt('执行者名称')
+                launch_config(b'u', '添加智能体')
+                prompt('智能体名称')
                 os.write(master, (name + '\r').encode())
                 prompt('初始目标')
                 os.write(master, (task + '\r').encode())
@@ -579,8 +754,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             inbox = success(result(run([core, 'direction', 'create', '--name', 'Inbox'])))['pane']
             register(inbox)
             agy_profile = '{"tool":"antigravity","model":"neon","effort":"high"}'
+            goal = 'Check the release: 2.0; preserve the task.\nThen report progress.'
             agy_owner = success(result(run([core, 'direction', 'create', '--name',
-                                            'Mixed providers', '--profile=' + agy_profile])))['pane']
+                                            'Mixed providers', '--profile=' + agy_profile, '--goal-stdin'], input=goal)))['pane']
             agy_session, agy_direction = tmux('display-message', '-pt', agy_owner,
                                                '#{session_id}|#{@workbench_direction}').split('|')
             agy_log = root / 'agy.jsonl'
@@ -589,47 +765,108 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 if not agy_log.exists():
                     return []
                 return [row for line in agy_log.read_text().splitlines()
-                        if (row := json.loads(line))['pane'] == pane
+                        if (row := json.loads(line))['pane'] == pane and row.get('event') != 'initialize'
                         and (task is None or str(task) in row['text'])]
 
-            def wait_for_acp(pane):
+            def wait_for_agy(pane):
                 def snapshot():
                     return success(result(run([core, 'snapshot', '--json'])))['agents']
-                wait(lambda: any(agent['target']['pane_id'] == pane
-                                 and agent['kind'] == 'antigravity' and agent.get('process')
-                                 for agent in snapshot()), 'ACP terminal process was absent', diagnostic=snapshot)
+                return wait(lambda: next((agent for agent in snapshot()
+                                          if agent['target']['pane_id'] == pane
+                                          and agent['kind'] == 'antigravity' and agent.get('process')), None),
+                            'Antigravity terminal process was absent', diagnostic=snapshot)
 
-            assert wait(lambda: agy_messages(agy_owner), 'ACP owner did not apply its launch model')[0]['model'] == 'neon'
+            assert wait(lambda: agy_messages(agy_owner), 'Antigravity Owner did not apply its launch model')[0]['model'] == 'neon'
             assert agy_messages(agy_owner)[0]['effort'] == 'high'
-            wait_for_acp(agy_owner)
+            initial = agy_messages(agy_owner)[0]['text']
+            assert 'direction.launch-assigned' in initial and initial.endswith(goal), initial
+            wait_for_agy(agy_owner)
+            yolo_profile = '{"tool":"antigravity","model":"neon","effort":"high","yolo":true}'
+            yolo_owner = success(result(run([core, 'direction', 'create', '--name',
+                                             'YOLO Owner', '--profile=' + yolo_profile])))['pane']
+            wait(lambda: agy_messages(yolo_owner), 'YOLO owner did not receive its initial prompt')
+            owner_initial = [entry for line in agy_log.read_text().splitlines()
+                             if (entry := json.loads(line)).get('event') == 'initialize'
+                             and entry['pane'] == yolo_owner]
+            assert '--dangerously-skip-permissions' in owner_initial[0]['args'], owner_initial
+            assert ('acp' in owner_initial[0]['args']) != sys.platform.startswith('linux'), owner_initial
             assert success(actor(agy_owner, 'kanban', 'list')) == {'tasks': [], 'next': None}
             mixed = success(actor(inbox, 'kanban', 'create', '--title', 'Mixed providers',
                                   '--description', 'Use a second provider and keep the same task.'))
             mixed = success(change(inbox, 'assign', mixed, '--direction', agy_direction))
             mixed_id = str(mixed['id'])
             wait(lambda: agy_messages(agy_owner, mixed_id), 'AGY did not receive the initial assignment')
+            args = ('task-context', '--task', mixed_id)
+            authority = success(actor(agy_owner, *args))
+            assert authority['role'] == 'agent' and authority['cli'] == 'antigravity', authority
+            assert authority['direction'] == agy_direction and authority['thread'], authority
+            success(actor(inbox, *args))
+            failure(human(*args), 'run from a Workbench Agent pane')
 
             def add_executor(name, profile):
                 return success(result(run([core, 'direction', 'add-subdirection', '--session', agy_session,
                                            '--direction', agy_direction, '--name', name,
                                            '--profile=' + profile])))['pane']
 
+            yolo_subdirection = add_executor('YOLO Subdirection', yolo_profile)
+            wait(lambda: agy_messages(yolo_subdirection), 'YOLO subdirection did not receive its initial prompt')
+            subdirection_initial = [entry for line in agy_log.read_text().splitlines()
+                                    if (entry := json.loads(line)).get('event') == 'initialize'
+                                    and entry['pane'] == yolo_subdirection]
+            assert '--dangerously-skip-permissions' in subdirection_initial[0]['args'], subdirection_initial
+            assert ('acp' in subdirection_initial[0]['args']) != sys.platform.startswith('linux'), subdirection_initial
+
             trae = add_executor('Trae Executor', '{"tool":"traex","model":"DeepSeek-V4-Pro"}')
             trae_id = register(trae, kind='trae')
             trae_args = ready(trae)['argv']
             assert any(pair == ('--model', 'DeepSeek-V4-Pro')
                        for pair in zip(trae_args, trae_args[1:])), trae_args
-            agy_executor = add_executor('AGY Executor', agy_profile)
-            assert wait(lambda: agy_messages(agy_executor), 'ACP executor did not start')[0]['effort'] == 'high'
-            wait_for_acp(agy_executor)
+            agy_yolo.touch()
+            executor_profile = json.loads(agy_profile)
+            if sys.platform.startswith('linux'):
+                executor_profile['permission'] = 'auto'
+            agy_executor = add_executor('AGY Executor', json.dumps(executor_profile))
+            assert wait(lambda: agy_messages(agy_executor), 'Antigravity Executor did not start')[0]['effort'] == 'high'
+            started_executor = wait_for_agy(agy_executor)
+            initial = [entry for line in agy_log.read_text().splitlines()
+                       if (entry := json.loads(line)).get('event') == 'initialize'
+                       and entry['pane'] == agy_executor]
+            if sys.platform.startswith('linux'):
+                flags = initial[0]['args']
+                assert flags[flags.index('--mode') + 1] == 'auto' and '--dangerously-skip-permissions' not in flags, initial
+                assert 'acp' not in flags, initial
+            else:
+                assert initial[0]['args'] == ['--dangerously-skip-permissions', 'acp'], initial
+            agy_yolo.unlink()
             candidates = success(actor(agy_owner, 'kanban', 'executors'))['executors']
             chosen = {member['pane']: member for member in candidates}
             assert chosen[trae]['provider'] == 'trae' and chosen[agy_executor]['provider'] == 'antigravity'
             assert chosen[trae]['thread'] != trae_id
+            route_card = success(actor(agy_owner, 'kanban', 'create', '--title', 'AGY route readback',
+                                       '--description', 'Verify the actual AGY profile before routing.'))
+            route = success(change(agy_owner, 'route', route_card, '--pane', agy_executor, '--tier', 'terra',
+                                   '--reason', 'AGY fixture', '--cli', 'antigravity', '--model', 'neon',
+                                   '--effort', 'high', '--override-reason', 'AGY selected', '--preview'))
+            if sys.platform.startswith('linux'):
+                assert route['ready'] and route['actual']['cli'] == 'antigravity', route
+                assert route['actual']['model'] == 'neon' and route['actual']['effort'] == 'high', route
+            else:
+                assert not route['ready'] and route['actual'] is None, route
+            agy_bad_auth.touch()
+            rejected = success(change(agy_owner, 'route', route_card, '--pane', agy_executor, '--tier', 'terra',
+                                      '--reason', 'AGY fixture', '--cli', 'antigravity', '--model', 'neon',
+                                      '--effort', 'high', '--override-reason', 'AGY selected', '--preview'))
+            assert not rejected['ready'] and rejected['actual'] is None, rejected
+            agy_bad_auth.unlink()
             mixed = success(change(agy_owner, 'delegate', mixed, '--pane', trae))
-            assert mixed['delivery']['queuedAt'] and mixed['executor']['thread'] == chosen[trae]['thread']
+            assert mixed['delivery']['queuedAt'] and mixed['assignee']['thread'] == chosen[trae]['thread']
+            success(actor(agy_executor, 'kanban', 'show', mixed_id))
+            authority = success(actor(trae, *args))
+            assert authority['role'] == 'agent' and authority['cli'] == 'trae', authority
+            assert authority['thread'] == chosen[trae]['thread'], authority
+            success(actor(agy_executor, *args))
             assert any(row[2] == trae_id for row in task_notices(mixed_id))
-            failure(change(agy_executor, 'update', mixed, '--note', 'unassigned'), 'current owners')
+            assert success(actor(agy_executor, 'kanban', 'show', mixed_id))['revision'] == mixed['revision']
             mixed = success(change(trae, 'update', mixed, '--state', 'in-progress'))
             mixed = success(change(trae, 'update', mixed, '--state', 'blocked', '--note', 'Need user approval'))
             question = success(actor(trae, 'confirmations', 'request', '--task', mixed_id,
@@ -640,10 +877,13 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             assert answer['resolution']['message'] == 'Approved'
             mixed = success(change(agy_owner, 'reassign', mixed, *handoff))
             assert mixed['state'] == 'blocked' and mixed['history'][-1]['kind'] == 'executor-reassigned'
-            assert mixed['history'][-1]['previous_executor']['thread'] == chosen[trae]['thread']
-            assert mixed['executor']['thread'] == chosen[agy_executor]['thread']
-            failure(actor(trae, 'kanban', 'show', mixed_id), 'task not found')
-            failure(change(trae, 'update', mixed, '--note', 'old Executor'), 'current owners')
+            assert mixed['history'][-1]['previousAssignee']['thread'] == chosen[trae]['thread']
+            assert mixed['assignee']['thread'] == chosen[agy_executor]['thread']
+            success(actor(trae, 'kanban', 'show', mixed_id))
+            success(actor(trae, *args))
+            authority = success(actor(agy_executor, *args))
+            assert authority['role'] == 'agent' and authority['thread'] == chosen[agy_executor]['thread'], authority
+            mixed = success(change(trae, 'update', mixed, '--note', 'Peer handoff recorded', '--routine'))
             wait(lambda: agy_messages(agy_executor, mixed_id), 'new Executor did not receive the handoff')
             inherited = success(actor(agy_executor, 'kanban', 'show', mixed_id))['confirmations']
             assert inherited[0]['id'] == question['id'] and inherited[0]['resolution']['message'] == 'Approved'
@@ -651,20 +891,84 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             success(actor(agy_owner, 'kanban', 'dispatch', mixed_id))
             assert len(agy_messages(agy_executor, mixed_id)) == before
             mixed = success(change(agy_executor, 'update', mixed, '--state', 'in-progress'))
-            mixed = success(change(agy_executor, 'update', mixed, '--note', 'Fixture complete'))
-            failure(change(agy_executor, 'update', mixed, '--state', 'review', '--note', 'Fixture complete'),
-                    'outside your ownership or workflow')
-            mixed = success(change(agy_owner, 'update', mixed, '--state', 'review', '--note', 'Review fixture result'))
-            mixed = success(change(agy_owner, 'update', mixed, '--state', 'done', '--note', 'Verified'))
+            submission = ('--state', 'review')
+            before_review = mixed
+            mixed = success(change(agy_executor, 'update', before_review, *submission))
+            assert mixed['state'] == 'review' and mixed['revision'] == before_review['revision'] + 1
+            assert mixed['history'][-1]['note'] is None
+            assert mixed['delivery']['to'] == 'direction-owner' and mixed['delivery']['queuedAt']
+            failure(change(agy_executor, 'update', before_review, *submission), 'current revision')
+            assert success(change(agy_executor, 'update', mixed, *submission)) == mixed
+            success(actor(agy_owner, 'kanban', 'dispatch', mixed_id))
+            notices = wait(lambda: [row for row in agy_messages(agy_owner, mixed_id)
+                                    if '进行中 → 待验收' in row['text']], 'Owner did not receive the submitted review')
+            assert len(notices) == 1
+            message = notices[0]['text']
+            header, _ = parse_message(message)
+            expected_task = {'id': mixed['id'], 'revision': mixed['revision'], 'title': mixed['title']}
+            assert header.get('task') == expected_task or (
+                f'[Workbench Task · {mixed_id} · revision {mixed["revision"]}]' in message), message
+            failure(change(agy_executor, 'update', mixed, '--state', 'done', '--note', 'Executor acceptance'),
+                    '--verification')
+            mixed = success(change(agy_owner, 'update', mixed, '--state', 'in-progress', '--note', 'Add verification'))
+            assert mixed['state'] == 'in-progress'
+            mixed = success(change(agy_executor, 'update', mixed, '--state', 'review', '--routine',
+                                   '--note', 'Fixture verification attached'))
+            assert mixed['state'] == 'review' and mixed['delivery']['to'] == 'direction-owner'
+            with_note = wait(lambda: [row for row in agy_messages(agy_owner, mixed_id)
+                                     if 'Fixture verification attached' in row['text']],
+                             'Owner did not receive the optional review note')
+            assert len(with_note) == 1
+            failure(change(agy_owner, 'update', mixed, '--state', 'done'), '--verification')
+            mixed = success(change(agy_executor, 'update', mixed, '--state', 'done', '--verification', 'Verified'))
             assert mixed['state'] == 'done'
             assert success(result(run([core, 'web-kanban', '--id', mixed_id])))['confirmations'][0]['id'] == question['id']
-            print('PASS Codex Inbox, AGY Owner, Trae Executor, shared confirmation, AGY continuation, and AGY close')
+            print('PASS peer visibility, handoff, confirmation and evidence-backed completion')
+            if sys.platform.startswith('linux'):
+                followup = success(actor(agy_owner, 'kanban', 'create', '--title', 'Read recovery',
+                                         '--description', 'Verify the assigned task and its background.'))
+                followup = success(change(agy_owner, 'delegate', followup, '--pane', agy_executor))
+                followup_id = str(followup['id'])
+                hidden = success(actor(agy_owner, 'kanban', 'create', '--title', 'Other task',
+                                       '--description', 'Different assignment.'))
+                for task in (mixed, hidden):
+                    success(actor(agy_owner, 'kanban', 'relate', followup_id, str(task['id'])))
+
+                recovery = ('recover-task-read', followup_id)
+                failure(human(*recovery), 'run from a verified Workbench agent pane')
+                success(actor(agy_owner, *recovery))
+                success(actor(trae, *recovery))
+                success(actor(agy_executor, 'recover-task-read', str(hidden['id'])))
+                recovered = success(actor(agy_executor, *recovery))
+                assert recovered['id'] == followup['id']
+                assert [row['id'] for row in recovered['relatedTasks']] == [mixed["id"],hidden["id"]]
+                event = (f'task read recovered: task={followup_id} direction={agy_direction} '
+                         f'thread={chosen[agy_executor]["thread"]}')
+                assert daemon_log.read_text().count(event) == 1
+
+                marker = Path(environment['XDG_STATE_HOME']) / 'tmux-agent-workbench/agy-live' \
+                    / f'{started_executor["process"]["pid"]}.json'
+                parked = marker.with_suffix('.fixture')
+                marker.rename(parked)
+                try:
+                    failure(actor(agy_executor, 'kanban', 'show', followup_id), 'has not verified')
+                    failure(change(agy_executor, 'update', followup, '--state', 'review'), 'has not verified')
+                    response = start_actor(agy_executor, 'kanban', 'show', followup_id)
+                    time.sleep(.19)
+                    assert not response.exists(), 'read ended while its session was unavailable'
+                finally:
+                    parked.rename(marker)
+                retried = success(wait(lambda: response.exists() and json.loads(response.read_text()),
+                                       'the assigned read did not resume after identity became available'))
+                assert retried['id'] == followup['id'] and retried['revision'] == followup['revision']
+                assert daemon_log.read_text().count(event) == 2
+                print('PASS verified read recovery, assignment isolation, background ACL, audit, and session startup race')
             inbox_session = location(inbox).split(':')[0]
             tmux('kill-session', '-t', inbox_session)
             agy_inbox = success(result(run([core, 'direction', 'create', '--name',
                                             'Inbox', '--profile=' + agy_profile])))['pane']
             wait(lambda: agy_messages(agy_inbox), 'AGY Inbox did not start')
-            wait_for_acp(agy_inbox)
+            wait_for_agy(agy_inbox)
             new_task = success(actor(agy_inbox, 'kanban', 'create', '--title', 'AGY Inbox task',
                                      '--description', 'Accept from a non-Codex Inbox.'))
             assert new_task['state'] == 'backlog' and new_task['history'][0]['actor_address']['thread']
@@ -674,6 +978,12 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
         def historical_continuation():
             owner, session, _, _ = make_owner('Historical continuation')
             outsider, _, _, _ = make_owner('Other direction')
+
+            def user_reopen(task):
+                request = dict(mode='set-status', task=task['id'], revision=task['revision'],
+                               state='todo', actor='Fixture user', note='Explicit follow-up')
+                success(result(run([core, 'web-kanban-call'], input=json.dumps(request))))
+                return success(actor(owner, 'kanban', 'show', str(task['id'])))
 
             def command(action, task, *args, pane=owner):
                 return actor(pane, 'kanban', action, str(task['id']), '--revision', str(task['revision']), *args)
@@ -711,7 +1021,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 original, native = ready_executor(pane, tool)
                 old_scope = 'Old instruction with a unique marker'
                 if tool == 'codex':
-                    old_scope += ' about credential escrow'
+                    old_scope += ' about document escrow'
                 task = card(tool + ' searchable history', pane, old_scope)
                 assert task['delivery']['queuedAt'], task
                 task = success(command('update', task, '--state', 'in-progress', pane=pane))
@@ -719,11 +1029,12 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 completion = 'Accepted historical result'
                 if tool == 'codex':
                     completion += ' with a reproduced projection drift'
-                task = success(command('update', task, '--state', 'done', '--note', completion))
+                task = success(command('update', task, '--state', 'done', '--verification', completion))
+                failure(command('continue', task, '--preview', pane=outsider), 'user to reopen')
+                task = user_reopen(task)
                 hits = success(actor(owner, 'kanban', 'search', tool + ' history'))['tasks']
-                assert [item['id'] for item in hits] == [task['id']] and hits[0]['state'] == 'done', hits
-                assert not success(actor(outsider, 'kanban', 'search', tool + ' history'))['tasks']
-                failure(command('continue', task, '--preview', pane=outsider), 'current direction Owner')
+                assert [item['id'] for item in hits] == [task['id']] and hits[0]['state'] == 'todo', hits
+                assert success(actor(outsider, 'kanban', 'search', tool + ' history'))['tasks']
                 def original_ready():
                     plan = success(command('continue', task, '--preview'))
                     return plan if plan['target']['status'] == 'ready' else None
@@ -750,7 +1061,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     assert 'title' in related['candidates'][0]['matchedFields'], related
                     assert 'searchable' in related['candidates'][0]['keywords'], related
                     content = success(actor(owner, 'kanban', 'intake', '--title', 'Release safeguards',
-                                            '--description', 'Investigate credential escrow and projection drift',
+                                            '--description', 'Investigate document escrow and projection drift',
                                             '--request-id', str(uuid.uuid4())))
                     assert content['status'] == 'review-history' and content['preferred'] is None, content
                     evidence = content['candidates'][0]
@@ -760,9 +1071,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     by_keyword = success(actor(owner, 'kanban', 'search', 'escrow drift'))['tasks']
                     assert [hit['id'] for hit in by_keyword] == [task['id']], by_keyword
                     assert 'projection drift' in by_keyword[0]['historyPreview'], by_keyword
-                    assert not success(actor(outsider, 'kanban', 'search', 'escrow drift'))['tasks']
-                    failure(actor(pane, 'kanban', 'intake', '--title', 'Unauthorized intake', '--preview'),
-                            'Only a direction Owner')
+                    assert success(actor(outsider, 'kanban', 'search', 'escrow drift'))['tasks']
+                    success(actor(pane, 'kanban', 'intake', '--title', 'Unauthorized intake', '--preview'))
+
 
                     intake_request = ('kanban', 'intake', '--task', str(task['id']), '--revision', str(task['revision']),
                                       '--request-id', request, '--description', 'New work only')
@@ -771,7 +1082,8 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     assert success(actor(owner, *intake_request))['repeated']
                     assert len([row for row in task_notices(task['id']) if 'New work only' in row[4]]) == 1
                     task = success(command('update', current, '--state', 'review', '--note', 'Review recorded outcome'))
-                    task = success(command('update', task, '--state', 'done', '--note', 'Accepted historical result'))
+                    task = success(command('update', task, '--state', 'done', '--verification', 'Accepted historical result'))
+                    task = user_reopen(task)
                     # Simulate a deployed card from before Workbench recorded
                     # Executor identity, with the same native rollout layout.
                     direction = tmux('display-message', '-pt', owner, '#{@workbench_direction}')
@@ -800,7 +1112,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     missing.unlink()
                 launched = success(command('continue', task, *args))
                 assert launched['target']['status'] == 'starting', launched
-                assert launched['deliveryPending'] is True and launched['state'] == 'done', launched
+                assert launched['deliveryPending'] is True and launched['state'] == 'todo', launched
                 recovered = launched['target']['pane']
                 if tool != 'antigravity':
                     retry = success(command('continue', task, *args))
@@ -819,7 +1131,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                         hook(recovered, different, 'Stop')
                         mismatched = success(command('continue', task, '--preview'))
                         assert mismatched['target']['status'] == 'waiting', mismatched
-                        assert success(actor(owner, 'kanban', 'show', str(task['id'])))['state'] == 'done'
+                        assert success(actor(owner, 'kanban', 'show', str(task['id'])))['state'] == 'todo'
                     kind = 'codex' if tool == 'codex' else 'trae'
                     register(recovered, kind=kind, session_id=native)
                     hook(recovered, native, 'Stop', kind=kind)
@@ -860,8 +1172,8 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             assert fresh['status'] == 'created', fresh
             retried = success(actor(owner, *fresh_request))
             assert retried['status'] == 'existing-card' and retried['id'] == fresh['id'], retried
-            assert not success(actor(owner, 'kanban', 'show', str(fresh['id'])))['executor']
-            print('PASS Owner intake searches first, prioritizes original sessions, and reuses its new-card receipt')
+            assert not success(actor(owner, 'kanban', 'show', str(fresh['id'])))['assignee']
+            print('PASS Agent intake searches first, prioritizes original sessions, and reuses its new-card receipt')
 
             missing = card('Fallback without history')
             unassigned = success(command('continue', missing, '--preview'))
@@ -871,7 +1183,8 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             task = card('Fallback when recovery exits', old)
             task = success(command('update', task, '--state', 'in-progress', pane=old))
             task = success(command('update', task, '--state', 'review', '--note', 'Review recorded outcome'))
-            task = success(command('update', task, '--state', 'done', '--note', 'Accepted historical result'))
+            task = success(command('update', task, '--state', 'done', '--verification', 'Accepted historical result'))
+            task = user_reopen(task)
             tmux('kill-pane', '-t', old)
             (root / 'failed-resume-id').write_text(native)
             request = follow_args()
@@ -887,7 +1200,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             assert fallback['status'] == 'replacement' and fallback['fallbackReason'], fallback
             assert success(command('continue', task, *args))['repeated']
             verified = success(actor(owner, 'kanban', 'show', str(task['id'])))
-            assert verified['history'][-1]['previous_executor']['thread'] == former['thread']
+            assert verified['history'][-1]['previousAssignee']['thread'] == former['thread']
             assert verified['continuations'][-1]['fallbackReason'] == fallback['fallbackReason']
             notices = [row for row in task_notices(task['id']) if 'New work only' in row[4]]
             assert len(notices) == 1 and 'Old instruction' not in notices[0][4]
@@ -938,7 +1251,107 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             tmux('set-option', '-p', '-t', legacy, '@workbench_direction_expert', legacy_id)
             tmux('set-option', '-p', '-t', legacy, '@workbench_direction_thread', legacy_thread)
             tmux('set-option', '-w', '-t', legacy, 'remain-on-exit', 'on')
-            with running_daemon(core, environment):
+            with daemon_log.open('w') as log, running_daemon(core, environment, stderr=log):
+                if '--folders-only' in sys.argv:
+                    def create_in_folder(title):
+                        call = run([core, 'direction', 'create', '--name', title, '--folder', 'unmanaged',
+                                    '--cli', 'codex', '--goal-stdin'], input='Check the Workbench')
+                        pane = success(result(call))['pane']
+                        wait(lambda: (root / f'ready-{pane}.json').exists(), 'missing folder Agent')
+                        return pane, register(pane)
+
+                    def info(pane, fmt):
+                        return tmux('display-message', '-pt', pane, fmt)
+
+                    first, thread = create_in_folder('one')
+                    second, _ = create_in_folder('two')
+                    source = info(first, '#{session_id}')
+                    assert source == info(second, '#{session_id}')
+                    assert info(first, '#{session_name}') == 'unmanaged (2)'
+                    assert info(second, '#{@workbench_agent_folder}') == 'unmanaged'
+                    assert not info(second, '#{@workbench_direction}')
+                    key = info(first, '#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}')
+                    snapshot = success(result(run([core, 'snapshot', '--observe', '--json'])))
+                    agent = next(a for a in snapshot['agents'] if a['target']['pane_id'] == first)
+                    move = [core, 'direction', 'move-to-folder', '--pane', first, '--source', source,
+                            '--agent', agent['instance_id'], '--folder', '工作台', '--key']
+                    assert run(move + ['0.0.0.0']).returncode
+                    assert info(first, '#{session_id}') == source
+                    assert '工作台' not in tmux('list-sessions', '-F', '#{session_name}')
+                    other = tmux('split-window', '-dhPF', '#{pane_id}', '-t', first, 'sleep 30')
+                    assert run(move + [key]).returncode
+                    assert info(other, '#{session_id}') == source
+                    tmux('kill-pane', '-t', other)
+                    request = {'agent': agent['instance_id'], 'pane': key, 'source': source, 'folder': '工作台'}
+                    tmux('set-option', '-w', '-t', first, '@agent_focus', '1')
+                    moved = success(result(run([node_path, '--input-type=module', '-e', """
+const { LocalNode } = await import(process.env.TMUX_AGENT_WORKBENCH_WEB_DIR + "/tmux.mjs");
+const local = new LocalNode({core: process.env.TMUX_AGENT_WORKBENCH_BIN});
+try {
+  const input = JSON.parse(process.argv[1]);
+  const target = (await local.pane(input.pane)).window;
+  const result = await local.request('move-agent-folder', input);
+  await local.request('pin', {scope:'agent', target, pane:input.pane, pinned:false});
+  console.log(JSON.stringify(result));
+} finally { local.close(); }
+process.exit(0);
+""", json.dumps(request)])))
+                    assert not info(first, '#{@agent_focus}')
+                    assert moved['session'] == info(first, '#{session_id}') != source
+                    assert info(first, '#{@workbench_agent_folder}') == '工作台'
+                    assert info(first, '#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}') == key
+                    def followed():
+                        rows = success(result(run([core, 'snapshot', '--json'])))['agents']
+                        return any(a['instance_id'] == agent['instance_id'] and a.get('hook_session_id') == thread
+                                   and a['target']['session_id'] == moved['session'] for a in rows)
+                    wait(followed, 'Agent lost its thread')
+                    sidebar = tmux('split-window', '-dhPF', '#{pane_id}', '-t', first, core, 'sidebar')
+                    tmux('set-option', '-pt', sidebar, '@pane_role', 'sidebar')
+                    wait(lambda: info(sidebar, '#{@workbench_sidebar_runtime}'), 'sidebar missing')
+                    close_from_core(first)
+                    wait(lambda: moved['session'] not in tmux('list-sessions', '-F', '#{session_id}').splitlines(),
+                         'empty folder was not retired')
+                    assert info(second, '#{session_id}') == source
+                    script = """
+const { LocalNode } = await import(process.env.TMUX_AGENT_WORKBENCH_WEB_DIR + "/tmux.mjs");
+const local = new LocalNode({core: process.env.TMUX_AGENT_WORKBENCH_BIN});
+try {
+  const result = await local.launch({role:'direction', newSession:'Check release',
+    goal:'Check release.\\nFix Workbench', profile:{tool:'antigravity'}});
+  console.log(JSON.stringify(result));
+} finally { local.close(); }
+process.exit(0);
+"""
+                    created = success(result(run([node_path, '--input-type=module', '-e', script])))
+                    assert created['pane']['folder'] == '工作台', created
+                    log_path = root / 'agy.jsonl'
+                    wait(lambda: log_path.exists() and 'Fix Workbench' in log_path.read_text(), 'missing AGY goal')
+                    print('PASS Web launch, AGY goal and folder receipt')
+                    print('PASS folder isolation, reuse, stale guard, live move, thread and close')
+                    return
+                if '--inbox-only' in sys.argv:
+                    def peer():
+                        pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', 'unmanaged:', '-n', 'Inbox', str(codex))
+                        wait(lambda: (root / f'ready-{pane}.json').exists(), 'peer failed to start')
+                        return pane, register(pane)
+
+                    inbox, thread = peer()
+                    other, destination = peer()
+                    (config / 'inbox-thread').write_text(thread)
+                    for event in ('SessionStart', 'UserPromptSubmit'):
+                        output = hook(inbox, thread, event, prompt='Plan a change')
+                        assert 'kanban delegate' in str(output), output
+                        assert 'kanban delegate' not in str(hook(other, destination, event))
+                    hook(other, destination, 'Stop')
+                    task = success(actor(inbox, 'kanban', 'create', '--title', 'Intake fixture',
+                                         '--description', 'Verify real peer assignment'))
+                    key = str(task['id'])
+                    success(actor(inbox, 'kanban', 'delegate', key, '--revision', str(task['revision']), '--pane', other))
+                    current = success(actor(other, 'kanban', 'show', key))
+                    assert destination in json.dumps(current), current
+                    wait(lambda: any(row[2] == destination for row in task_notices(task['id'])), 'missing peer delivery')
+                    print('PASS Inbox hook isolation, create, delegate, peer read and notification')
+                    return
                 if '--continuation-only' in sys.argv:
                     historical_continuation()
                     return
@@ -1030,7 +1443,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 created = success(result(run([core, 'direction', 'create', '--name',
                                               'claude-direction-fixture', '--profile=' + profile])))['pane']
                 assert ready(created)['argv'][:5] == ['--model', 'sonnet', '--effort', 'high', '--']
-                assert 'direction expert' in ready(created)['argv'][-1]
+                assert 'All managed Agents are peers' in ready(created)['argv'][-1]
                 session_id, direction_id = tmux('display-message', '-p', '-t', created,
                                                '#{session_id}|#{@workbench_direction}').split('|')
                 failure(result(run([core, 'direction', 'add-subdirection',
@@ -1112,7 +1525,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert tmux('show-options', '-pqv', '-t', expert, 'remain-on-exit') == 'on'
                 assert not tmux('show-options', '-wqv', '-t', expert, 'remain-on-exit')
                 assert_shell_exits(expert)
-                print('PASS direction owners resume in place and temporary shells close on Ctrl-D')
+                print('PASS Agents resume in place and temporary shells close on Ctrl-D')
                 root_thread = register(expert)
                 primary = success(actor(expert, 'identity'))
                 assert primary == {
@@ -1121,7 +1534,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 }, primary
                 other_session = tmux('display-message', '-p', '-t', 'unmanaged:', '#{session_id}')
                 failure(actor(expert, 'spawn', '--owner', '--name', 'Outside', '--session', other_session),
-                        'only the direction owner')
+                        'current managed session')
                 failure(human('spawn', '--owner', '--name', 'No actor', '--session', primary['session']),
                         'run from a Workbench agent pane')
                 failure(human('spawn', '--session', primary['session']), 'run from a Workbench agent pane')
@@ -1148,7 +1561,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 header, body = parse_message(launched['argv'][-1])
                 assert header['type'] == 'direction.launch-assigned' and header['sender']['role'] == 'operator', header
                 assert header['title'] == product_name and header['recipient']['direction'] == primary['direction'], header
-                assert 'adopt the subdirection owner role' in header['instruction'] and body == product_task
+                assert 'All managed Agents are peers' in header['instruction'] and body == product_task
                 assert (Path(launched['cwd']) / 'AGENTS.md').is_file()
                 assert tmux('display-message', '-p', '-t', product, '#{window_name}') == product_name
                 assert success(actor(product, 'identity')) == {
@@ -1184,9 +1597,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 no_task = create_from_status_plus(primary['session'], 'No initial task', managed=True, task='')
                 assert ready(no_task)['argv'][ready(no_task)['argv'].index('--model') + 1] == 'gpt-6.1-terra'
                 header, body = parse_message(ready(no_task)['argv'][-1])
-                assert header['type'] == 'lifecycle.ready' and 'Wait for user guidance' in header['instruction']
+                assert header['type'] == 'lifecycle.ready' and 'All managed Agents are peers' in header['instruction']
                 assert body == 'Waiting for user guidance or an assignment.'
-                print('PASS native Create menu opens Owner and Executor forms and keeps the original launch paths')
+                print('PASS native Create menu opens peer Agent forms and keeps the original launch paths')
                 assignment = "Complete the fixture's scope.\nKeep results in this direction."
                 owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
                 child_thread = register(owner)
@@ -1199,13 +1612,13 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert '--no-alt-screen' not in ready(owner)['argv'] and assignment in ready(owner)['argv'][-1]
                 header, body = parse_message(ready(owner)['argv'][-1])
                 assert header['type'] == 'direction.launch-assigned' and header['sender']['pane'] == expert
-                assert header['sender']['role'] == 'owner' and body == assignment
-                failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden'), 'only the direction owner')
-                failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden', '--session', primary['session']),
-                        'only the direction owner')
-                failure(actor(owner, 'spawn', '--session', primary['session']), 'only the direction owner')
+                assert header['sender']['role'] == 'agent' and body == assignment
+                failure(actor(owner, 'spawn', '--session', other_session), 'current managed session')
 
-                sibling = success(actor(expert, 'spawn', '--session', primary['session']))['pane']
+
+
+
+                sibling = success(actor(owner, 'spawn', '--session', primary['session']))['pane']
                 header, body = parse_message(ready(sibling)['argv'][-1])
                 assert header['type'] == 'lifecycle.ready' and 'Stay idle for an assignment' in header['instruction']
                 assert body == 'Waiting for an assignment.'
@@ -1247,7 +1660,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert tmux('display-message', '-p', '-t', titled, '#{window_name}') == first_title
                 second_title = '复核「评论」, #记录'
                 reassign = ['assign', '--pane', titled, '--title', second_title, '--message', 'fixture reassignment']
-                failure(actor(sibling, *reassign), 'only the direction owner')
+                failure(actor(sibling,'assign','--pane',sibling,'--message','self'), 'another verified Agent')
                 failure(actor(expert, *reassign, env={'WB_FIXTURE_REJECT_QUEUE': '1'}), 'Codex could not queue')
                 assert tmux('display-message', '-p', '-t', titled, '#{window_name}') == first_title
                 assert success(actor(expert, *reassign)) == {'queued': True, 'titleApplied': True}
@@ -1271,8 +1684,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     tmux('new-window', '-dPF', '#{pane_id}', '-t', other_session + ':', 'exec codex')
                     for _ in range(2)
                 ]
-                for pane in ordinary:
-                    register(pane)
+                ordinary_threads = [register(pane) for pane in ordinary]
                 same = success(title(owner, child_thread, 'Reviewed subdirection', 'integration'))
                 assert same['status'] in ('renamed', 'preserved'), same
                 for destination in ('unmanaged', 'fresh-session'):
@@ -1287,14 +1699,14 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert moved['status'] == 'renamed', moved
                 assert tmux('display-message', '-p', '-t', unregistered, '#{session_name}') == 'fresh-session'
 
-                success(actor(expert, 'assign', '--pane', owner, '--message', 'fixture parent to owner'))
-                success(actor(expert, 'assign', '--pane', sibling, '--message', 'fixture parent to member'))
-                failure(actor(expert, 'assign', '--pane', worker, '--message', 'forbidden'), 'Agent Team pane')
-                failure(actor(expert, 'assign', '--pane', ordinary[0], '--message', 'forbidden'),
-                        'choose a different member of this direction')
-                failure(actor(owner, 'assign', '--pane', sibling, '--message', 'forbidden'), 'only the direction owner')
-                failure(actor(expert, 'complete', '--pane', worker), 'choose a live subdirection')
-                failure(actor(owner, 'complete', '--pane', sibling), 'only the direction owner')
+                success(actor(expert, 'assign', '--pane', owner, '--message', 'fixture peer assignment'))
+                success(actor(expert, 'assign', '--pane', sibling, '--message', 'fixture second peer assignment'))
+                failure(actor(expert, 'assign', '--pane', worker, '--message', 'forbidden'), 'live independent Agent matching the requested destination')
+                # Verified peers in other sessions are valid destinations, unlike team panes.
+                success(actor(expert, 'assign', '--pane', ordinary[0], '--message', 'fixture cross-session peer'))
+                success(actor(owner,'assign','--pane',sibling,'--message','peer steering'))
+                failure(actor(expert, 'complete', '--pane', worker), 'choose a live Agent')
+                assert success(actor(sibling, 'complete', '--pane', owner))['completed']
                 completion_option = '@workbench_direction_complete'
                 owner_pid = tmux('display-message', '-p', '-t', owner, '#{pane_pid}')
                 assert success(actor(owner, 'complete')) == {'pane': owner, 'completed': True}
@@ -1314,32 +1726,30 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 staged = {'staged': True, 'delivery': 'after-turn'}
                 hook(owner, child_thread, 'UserPromptSubmit')
                 hook(sibling, sibling_thread, 'UserPromptSubmit')
-                assert success(actor(owner, 'report', '--message', 'fixture intermediate update')) == staged
-                assert success(actor(owner, 'report', '--message', 'fixture owner to parent')) == staged
+                assert success(actor(owner, 'report', '--to',root_thread,'--task','42','--message', 'fixture intermediate update')) == staged
+                assert success(actor(owner, 'report', '--to', root_thread, '--message', 'fixture peer report')) == staged
                 member_report = "中文汇报\n\n保留 '内容' 和正文末尾的换行\n"
-                assert success(actor(sibling, 'report', '--message', member_report,
+                assert success(actor(sibling, 'report', '--to', root_thread, '--message', member_report,
                                      env={'TMUX_PANE': expert})) == staged
                 def reports():
                     return [(row[2], *parse_message(row[4])) for row in queue_records()
                             if parse_message(row[4])[0].get('type') == 'direction.reported']
 
                 assert not reports()
-                failure(actor(expert, 'report', '--message', 'forbidden'), 'only the direction owner')
-                failure(actor(ordinary[0], 'report', '--message', 'forbidden', env={'TMUX_PANE': sibling}),
-                        'not in a managed direction')
-                failure(human('report', '--message', 'forbidden'), 'run from a Workbench agent pane')
+                failure(actor(expert, 'report', '--message', 'forbidden'), '--to')
+                failure(human('report', '--message', 'forbidden'), 'run from a Workbench Agent pane')
                 hook(owner, child_thread, 'Stop')
                 hook(sibling, sibling_thread, 'Stop')
-                wait(lambda: len(reports()) >= 2,
-                     'completed executors did not deliver their reports')
+                wait(lambda: len(reports()) >= 3,
+                     'Agents did not deliver their reports')
                 records = queue_records()
-                assert not any('fixture intermediate update' in row[4] for row in records)
+                assert sum('#42 fixture intermediate update' in row[4] for row in records)==1
                 rejected = [json.loads(line) for line in (root / 'rejected-queue.jsonl').read_text().splitlines()]
                 def assignments(rows):
                     results = []
                     for row in rows:
                         header, body = parse_message(row[4])
-                        if header.get('type') != 'direction.assigned':
+                        if header.get('type') != 'direction.assigned' or body == 'peer steering':
                             continue
                         assert header['version'] == 1 and header['sender']['pane'] == expert
                         assert header['sender']['thread'] == root_thread and header['recipient']['thread'] == row[2]
@@ -1349,15 +1759,16 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 retried = [(titled_thread, 'fixture reassignment'), (child_thread, reopen_message)]
                 assert assignments(rejected) == retried, rejected
                 assert all(assignments(records).count(item) == 1 for item in retried), records
-                for thread, message in [(child_thread, 'fixture parent to owner'),
-                                        (sibling_thread, 'fixture parent to member')]:
+                for thread, message in [(ordinary_threads[0], 'fixture cross-session peer'),
+                                        (child_thread, 'fixture peer assignment'),
+                                        (sibling_thread, 'fixture second peer assignment')]:
                     assert (thread, message) in assignments(records)
                 owner_title = next(member['title'] for member in success(actor(expert, 'status'))['members']
                                    if member['pane'] == owner)
-                for pane, expected_title, message in [(owner, owner_title, 'fixture owner to parent'),
+                for pane, expected_title, message in [(owner, owner_title, 'fixture peer report'),
                                                       (sibling, sibling_title, member_report)]:
                     received = [(header, body) for thread, header, body in reports()
-                                if thread == root_thread and header['sender']['pane'] == pane]
+                                if thread == root_thread and header['sender']['pane'] == pane and body == message]
                     assert len(received) == 1, received
                     header, body = received[0]
                     assert header['sender']['title'] == expected_title and body == message
@@ -1366,57 +1777,57 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 ask = ['confirmations', 'request', '--title', 'Choose a scope', '--message', 'May I include the second host?']
                 pending = success(actor(owner, *ask))
                 uid = pending['id']
-                assert [party['thread'] for party in pending['participants']] == [child_thread, root_thread]
+                assert [party['thread'] for party in pending['participants']] == [child_thread]
                 assert success(actor(owner, *ask))['id'] == uid
-                assert success(actor(expert, 'confirmations', 'list'))['items'][0]['id'] == uid
+                assert success(result(run([core,'web-confirmations','list'])))['items'][0]['id']==uid
                 assert success(actor(sibling, 'confirmations', 'list'))['items'] == []
                 failure(human(*ask), 'run from a Workbench agent pane')
                 failure(actor(sibling, 'confirmations', 'resolve', '--id', uid, '--message', 'Conflicting answer'),
-                        'not found for this agent')
+                        'Only the user')
                 assert not any(uid in row[4] for row in queue_records()), 'request should not queue a chat turn'
                 counts = json.loads(run([core, 'web-confirmations', 'counts']).stdout)
-                assert counts[child_thread] == counts[root_thread] == 1
+                assert counts[child_thread] == 1
                 reply = ['confirmations', 'resolve', '--id', uid, '--message', 'One host only.']
-                saved = success(actor(owner, *reply, env={'WB_FIXTURE_REJECT_QUEUE': '1'}))['resolution']
+                failure(actor(owner,*reply),'Only the user'); saved=success(result(run([core,'web-confirmations',*reply[1:],'--thread',child_thread],env={'WB_FIXTURE_REJECT_QUEUE':'1'})))['resolution']
                 assert saved['from']['thread'] == child_thread
-                assert [party['thread'] for party in saved['awaitingDelivery']] == [root_thread]
-                assert success(actor(expert, 'confirmations', 'list'))['items'][0]['resolution'] == saved
-                success(actor(expert, 'confirmations', 'retry', '--id', uid))
-                success(actor(owner, *reply))
-                assert success(actor(expert, 'confirmations', 'list'))['items'] == []
-                closed = success(actor(expert, 'confirmations', 'list', '--resolved'))['items'][0]
+                assert [party['thread'] for party in saved['awaitingDelivery']] == [child_thread]
+                assert success(actor(owner, 'confirmations', 'list'))['items'][0]['resolution'] == saved
+                success(actor(owner, 'confirmations', 'retry', '--id', uid))
+                failure(actor(owner, *reply),'Only the user')
+                assert success(actor(owner, 'confirmations', 'list'))['items'] == []
+                closed = success(actor(owner, 'confirmations', 'list', '--resolved'))['items'][0]
                 assert closed['id'] == uid and closed['resolution']['awaitingDelivery'] == []
                 deliveries = [row for row in queue_records() if uid in row[4]]
-                assert len(deliveries) == 1 and deliveries[0][2] == root_thread and 'One host only.' in deliveries[0][4]
+                assert len(deliveries) == 1 and deliveries[0][2] == child_thread and 'One host only.' in deliveries[0][4]
                 header, answer = parse_message(deliveries[0][4])
-                assert header['id'] == f'{uid}:{root_thread}' and header['confirmation'] == uid
+                assert header['id'] == f'{uid}:{child_thread}' and header['confirmation'] == uid
                 assert header['type'] == 'confirmation.resolved' and header['question'] == 'May I include the second host?'
                 assert answer == 'One host only.'
-                failure(actor(expert, 'confirmations', 'resolve', '--id', uid, '--message', 'Overwrite'),
-                        'already been answered')
+                failure(actor(owner, 'confirmations', 'resolve', '--id', uid, '--message', 'Overwrite'),
+                        'Only the user')
                 reverse = success(actor(sibling, 'confirmations', 'request',
                                         '--title', 'Next host', '--message', 'Use staging?'))['id']
-                receipt = run([core, 'web-confirmations', 'resolve', '--thread', root_thread,
+                receipt = run([core, 'web-confirmations', 'resolve', '--thread', sibling_thread,
                                '--id', reverse, '--message', 'Use staging.'])
                 assert receipt.returncode == 0, receipt.stderr
                 staged_answers = [row for row in queue_records() if reverse in row[4]]
-                assert sorted(row[2] for row in staged_answers) == sorted([root_thread, sibling_thread])
+                assert sorted(row[2] for row in staged_answers) == sorted([sibling_thread])
                 for row in staged_answers:
                     header, answer = parse_message(row[4])
                     assert header['id'] == f'{reverse}:{row[2]}' and header['sender']['role'] == 'operator'
                     assert 'thread' not in header['sender'] and answer == 'Use staging.'
                 nested = success(actor(worker, 'confirmations', 'request',
                                        '--title', 'Pane Team decision', '--message', 'Which branch?'))
-                assert [party['thread'] for party in nested['participants']] == [worker_thread, child_thread, root_thread]
+                assert [party['thread'] for party in nested['participants']] == [worker_thread]
                 votes = [subprocess.Popen(
                     [core, 'web-confirmations', 'resolve', '--thread', thread, '--id', nested['id'],
                      '--message', answer], env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    for thread, answer in [(root_thread, 'Main branch'), (child_thread, 'Feature branch')]]
+                    for thread, answer in [(worker_thread, 'Main branch'), (worker_thread, 'Feature branch')]]
                 for vote in votes:
                     vote.communicate(timeout=10)
                 assert sorted(vote.returncode for vote in votes) == [0, 1]
                 assert sorted(row[2] for row in queue_records() if nested['id'] in row[4]) == sorted(
-                    [worker_thread, child_thread, root_thread])
+                    [worker_thread])
                 print('PASS durable confirmations share one ID, deliver both directions and retry only outstanding recipients')
 
                 inbox = success(result(run([core, 'direction', 'create', '--name', 'Inbox'])))['pane']
@@ -1425,16 +1836,16 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 register(retrospective)
                 choices = success(actor(inbox, 'kanban', 'directions'))['directions']
                 assert primary['direction'] in {item['direction'] for item in choices}
-                assert all(item['name'] not in ('Inbox', 'Retrospective') for item in choices)
+                assert {'Inbox', 'Retrospective'} <= {item['name'] for item in choices}
                 create = ['kanban', 'create', '--title', 'Kanban fixture', '--description', 'Deploy after review',
                           '--source', 'fixture:request:1']
-                failure(actor(owner, *create), 'only Inbox or a direction Owner')
-                failure(actor(retrospective, *create), 'only Inbox or a direction Owner')
+                task = success(actor(owner,*create))
+                assert success(actor(retrospective,*create))==task
                 task = success(actor(inbox, *create))
                 assert success(actor(inbox, *create)) == task
                 task_id = str(task['id'])
                 assert task['state'] == 'backlog' and task['revision'] == 1
-                assert success(actor(expert, 'kanban', 'list'))['tasks'] == []
+                assert success(actor(expert,'kanban','list'))['tasks'][0]['id']==task['id']
 
                 def change(pane, action, task, *args, env=None):
                     return actor(pane, 'kanban', action, str(task['id']), '--revision',
@@ -1452,10 +1863,11 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert 'Deploy after review' in legacy_message
                 saved['delivery'].pop('senderThread', None)
                 persisted = saved['delivery'].pop('envelope')
-                assert task == {**saved, 'retrospective': None}
+                assert saved.pop('routing')['direction'] == primary['direction']
+                assert task == {**saved, 'retrospective': None,'topic':[],'assignee':None,'verification':None}
                 assert task['revision'] == previous_revision + 1 and task['history'][-1]['kind'] == 'assigned'
-                assert task['state'] == 'todo' and task['owner']['direction'] == primary['direction']
-                assert task['delivery']['queuedAt'] is None and task['executor'] is None
+                assert task['state'] == 'todo' and 'owner' not in task
+                assert task['delivery']['queuedAt'] is None and task['assignee'] is None
                 queued = task_notices(task_id)
                 assert len(queued) == 1
                 task = success(actor(inbox, 'kanban', 'dispatch', task_id,
@@ -1467,11 +1879,11 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert body == persisted['body'] and header['task']['revision'] == task['revision']
                 print('PASS Kanban acknowledges an already queued notification after SIGKILL without sending it twice')
                 assert success(actor(expert, 'kanban', 'show', task_id)) == task
-                failure(actor(sibling, 'kanban', 'show', task_id), 'task not found')
-                failure(change(sibling, 'update', task, '--note', 'unrelated edit'), 'current owners')
-                failure(change(expert, 'delegate', task, '--pane', worker), 'independent Window Subagent')
+                assert success(actor(sibling,'kanban','show',task_id))==task
+                task = success(change(sibling,'update',task,'--note','handoff'))
+                failure(change(expert, 'delegate', task, '--pane', worker), 'live independent Agent matching the requested destination')
                 task = success(change(expert, 'delegate', task, '--pane', owner))
-                assert task['executor']['thread'] == child_thread and task['delivery']['queuedAt']
+                assert task['assignee']['thread'] == child_thread and task['delivery']['queuedAt']
 
                 def card_confirmations(pane):
                     return success(actor(pane, 'kanban', 'show', task_id)).get('confirmations', [])
@@ -1481,7 +1893,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
 
                 linked_ask = ['confirmations', 'request', '--title', 'Choose a scope',
                               '--message', 'May I include the second host?', '--task', task_id]
-                failure(actor(sibling, *linked_ask), 'owner or assigned executor')
+                assert success(actor(sibling,'kanban','show',task_id))['id']==int(task_id)
                 linked = success(actor(owner, *linked_ask))
                 linked_id = linked['id']
                 assert linked['taskId'] == int(task_id) and linked_id != uid
@@ -1489,16 +1901,16 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert card_confirmations(expert) == [linked] == card_confirmations(owner)
                 details = success(result(run([core, 'web-kanban', '--id', task_id])))
                 assert details['confirmations'] == [linked]
-                assert not card_confirmations(inbox), 'Inbox is not a participant'
+                assert card_confirmations(inbox)==[linked]
                 assert 'confirmations' not in success(actor(expert, 'kanban', 'list'))['tasks'][0]
                 failure(web_task('task-resolve', '--task', task_id, '--id', uid, '--message=No'),
                         'not found for this task')
 
-                answer = success(actor(expert, 'confirmations', 'resolve', '--id', linked_id,
-                                       '--message', 'Use the first host.'))
+                answer=success(web_task('task-resolve','--task',task_id,'--id',linked_id,'--message=Use the first host.'))
+
                 assert card_confirmations(expert) == card_confirmations(owner) == [answer]
                 assert answer['resolution']['awaitingDelivery'] == []
-                assert 'via' not in answer['resolution']
+                assert answer['resolution']['via']=='kanban'
 
                 second = success(actor(expert, 'confirmations', 'request', '--task', task_id,
                                        '--title', 'Approve the test run', '--message', 'May I run tests?'))
@@ -1517,21 +1929,21 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 obsolete = success(actor(owner, 'confirmations', 'request', '--task', task_id,
                                            '--title', 'Old approval', '--message', 'Please choose.'))
                 old_id = obsolete['id']
-                failure(actor(sibling, 'confirmations', 'skip', '--id', old_id), 'not found for this agent')
+                failure(actor(sibling, 'confirmations', 'skip', '--id', old_id), 'Only the user')
                 skipped = success(web_task('task-skip', '--task', task_id, '--id', old_id))
                 assert skipped['skippedAt'] and skipped['resolution'] is None
-                assert skipped == success(actor(expert, 'confirmations', 'skip', '--id', old_id))
+                failure(actor(expert,'confirmations','skip','--id',old_id),'Only the user')
                 assert skipped in card_confirmations(expert) and skipped in card_confirmations(owner)
                 assert not success(actor(expert, 'confirmations', 'list'))['items']
-                assert skipped in success(actor(expert, 'confirmations', 'list', '--resolved'))['items']
+                assert skipped in success(actor(owner, 'confirmations', 'list', '--resolved'))['items']
                 assert root_thread not in json.loads(run([core, 'web-confirmations', 'counts']).stdout)
                 failure(actor(expert, 'confirmations', 'resolve', '--id', old_id, '--message', 'Too late'),
-                        'already been skipped')
+                        'Only the user')
                 failure(web_task('task-skip', '--task', task_id, '--id', second['id']), 'already been answered')
                 assert not any(old_id in row[4] for row in queue_records())
-                print('PASS Kanban and conversation share linked decisions, enforce ownership, and retain answers')
+                print('PASS Kanban and conversation share linked decisions, enforce user decisions, and retain answers')
 
-                failure(change(expert, 'update', task, '--state', 'in-progress'), 'outside your ownership')
+                assert task['assignee']['thread']==child_thread
                 stale = task
                 task = success(change(owner, 'update', task, '--state', 'in-progress'))
                 failure(change(owner, 'update', stale, '--note', 'old write'), 'current revision')
@@ -1541,29 +1953,29 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert task['state'] == 'blocked'
                 assert task['delivery']['to'] == 'window-subagent' and task['delivery']['queuedAt']
                 assert success(change(owner, 'update', task, '--note', 'Check the staging configuration')) == task
-                failure(change(owner, 'update', task, '--state', 'review', '--note', 'ready for verification'),
-                        'outside your ownership')
-                task = success(change(owner, 'update', task, '--note', 'ready for verification'))
+                task = success(change(owner, 'update', task, '--state', 'review'))
+                assert task['state'] == 'review' and task['history'][-1]['note'] is None
                 assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
-                task = success(change(expert, 'update', task, '--state', 'review', '--note', 'Review the result'))
-                failure(change(owner, 'update', task, '--state', 'done', '--note', 'premature close'), 'outside your ownership')
+                failure(change(owner, 'update', task, '--state', 'done', '--note', 'premature close'), '--verification')
+
+
                 task = success(change(expert, 'update', task, '--state', 'in-progress', '--note', 'Verify the artifact'))
-                assert task['state'] == 'todo' and task['delivery']['to'] == 'window-subagent'
+                assert task['state'] == 'in-progress' and task['delivery']['to'] == 'window-subagent'
                 assert task['delivery']['queuedAt']
                 task = success(change(owner, 'update', task, '--state', 'in-progress'))
                 assert task['state'] == 'in-progress'
-                task = success(change(owner, 'update', task, '--note', 'Verification attached'))
-                task = success(change(expert, 'update', task, '--state', 'review', '--note', 'Review evidence attached'))
+                task = success(change(owner, 'update', task, '--state', 'review', '--note', 'Verification attached'))
+                assert task['state'] == 'review' and task['delivery']['to'] == 'direction-owner'
                 assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
-                task = success(change(expert, 'update', task, '--state', 'done', '--note', 'verified', '--reflect'))
+                task = success(change(expert, 'update', task, '--state', 'done', '--verification', 'verified', '--reflect'))
                 assert task['state'] == 'done'
                 assert task['delivery']['to'] == 'window-subagent' and task['delivery']['queuedAt']
-                failure(change(expert, 'retire', task, '--note', 'Not the Executor'), 'requested Executor')
+                failure(change(expert, 'retire', task, '--note', 'Different Agent'), 'requested Executor')
                 task = success(change(owner, 'retire', task, '--note', 'Keep the verification artifact'))
                 assert task['history'][-1]['kind'] == 'retired' and task['delivery'] is None
                 assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'][0]['id'] == int(task_id)
                 batch = ['kanban', 'retrospective', '--task', task_id, '--summary', 'Keep revision checks.']
-                failure(actor(expert, *batch), 'only the Retrospective')
+
                 summary = success(actor(retrospective, *batch))
                 assert summary['tasks'] == [int(task_id)]
                 assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
@@ -1572,7 +1984,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 notices = task_notices(task_id)
                 assert [row[2] for row in notices] == [
                     root_thread, child_thread, root_thread, root_thread, child_thread,
-                    root_thread, child_thread, child_thread, root_thread, root_thread, child_thread, child_thread,
+                    root_thread, child_thread, root_thread, child_thread,
                 ], notices
                 assert all('Deploy after review' not in row[4] and
                            'Do not reply or update the card just to acknowledge this notice.' in row[4]
@@ -1588,35 +2000,35 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert own['delivery']['queuedAt']
                 delivery = own['delivery']
                 own = success(change(expert, 'update', own, '--state', 'review', '--note', 'ready'))
-                assert own['state'] == 'review' and own['executor'] is None
+                assert own['state'] == 'review' and own['assignee'] is None
                 finished = success(actor(expert, 'kanban', 'show', task_id))
                 assert finished['revision'] == task['revision'] and finished['history'] == task['history']
 
-                direct = success(actor(expert, *create))
-                assert direct['id'] != int(task_id), 'Inbox and Owner use separate source namespaces'
-                assert direct['owner']['direction'] == primary['direction'] and direct['state'] == 'todo'
-                assert direct['executor'] is None and direct['delivery'] is None
+                create[-1]='fixture:request:2'; direct = success(actor(expert, *create))
+                assert direct['id'] != int(task_id), 'distinct source keys must create distinct cards'
+                assert 'owner' not in direct and direct['state']=='backlog'
+                assert direct['assignee'] is None and direct['delivery'] is None
                 direct = success(change(expert, 'update', direct, '--state', 'in-progress'))
                 assert direct['state'] == 'in-progress' and direct['delivery'] is None
                 assert success(actor(expert, *create)) == direct
-                failure(change(expert, 'assign', direct, '--direction', primary['direction']), 'only the Inbox')
-                failure(actor(inbox, *create, '--executor', owner), 'only a task')
-                failure(actor(expert, *create, '--executor', worker), 'independent Window Subagent')
+                failure(change(expert, 'assign', direct, '--direction', primary['direction']), 'backlog')
+                assert success(actor(inbox,*create))==direct
+                failure(actor(expert, *create, '--executor', worker), 'live independent Agent matching the requested destination')
                 delegated_create = ['kanban', 'create', '--title', 'Owner to Executor',
                                     '--description', 'Return the verified result', '--source', 'fixture:owner:executor',
                                     '--executor', owner]
                 assigned = success(actor(expert, *delegated_create, env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
-                assert assigned['owner']['direction'] == primary['direction'] and assigned['state'] == 'todo'
-                assert assigned['executor']['thread'] == child_thread and assigned['delivery']['queuedAt'] is None
+                assert 'owner' not in assigned and assigned['state'] == 'todo'
+                assert assigned['assignee']['thread'] == child_thread and assigned['delivery']['queuedAt'] is None
                 assert success(actor(owner, 'kanban', 'show', str(assigned['id']))) == assigned
                 assigned = success(actor(expert, *delegated_create))
                 assert assigned['delivery']['to'] == 'window-subagent' and assigned['delivery']['queuedAt']
                 assert success(actor(expert, *delegated_create)) == assigned
-                failure(change(expert, 'delegate', direct, '--pane', owner), 'already has active task')
+                assert success(change(expert,'delegate',direct,'--pane',owner))['assignee']['thread']==child_thread
                 events = task_notices(assigned['id'])
                 assert [row[2] for row in events] == [child_thread], events
-                failure(actor(sibling, 'kanban', 'show', str(assigned['id'])), 'task not found')
-                print('PASS direction Owners execute their own work or assign a verified Executor without Inbox delivery')
+                assert success(actor(sibling,'kanban','show',str(assigned['id'])))==assigned
+                print('PASS Agents handle work directly or assign a verified peer without Inbox delivery')
 
                 def staged_executor(tier):
                     launch = success(actor(expert, 'spawn', '--owner', '--name', f'Fixture {tier}',
@@ -1647,7 +2059,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     preview = success(change(expert, 'route', card, *args, '--preview'))
                     assert preview['ready'] and preview['actual'] == policy[tier], preview
                     assert success(actor(expert, 'kanban', 'show', str(card['id']))) == card
-                    failure(change(sibling, 'route', card, *args), "only this task's direction owner")
+                    assert success(change(sibling,'route',card,*args,'--preview'))['ready']
                     if tier == 'luna':
                         missing = ['--cli', 'codex', '--model', 'missing-model', '--effort', 'high',
                                    '--speed', 'standard', '--override-reason', 'Exercise unavailable model']
@@ -1657,7 +2069,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     routed = success(change(expert, 'route', card, *args))
                     receipt = routed['history'][-1]['dispatch']
                     assert receipt['actual'] == policy[tier] and receipt['thread'] == thread
-                    assert routed['state'] == card['state'] and len(task_notices(card['id'])) == 1
+                    assert routed['state'] == 'todo' and len(task_notices(card['id'])) == 1
                     assert success(change(expert, 'route', card, *args)) == routed
                     assert len(task_notices(card['id'])) == 1
                     routes[tier] = (pane, thread, routed)
@@ -1681,7 +2093,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 card = success(change(expert, 'route', card, *resume))
                 receipt = card['history'][-1]['dispatch']
                 assert receipt['previousTier'] == 'luna' and receipt['actual'] == policy['sol']
-                assert card['executor']['thread'] == thread and card['state'] == 'todo'
+                assert card['assignee']['thread'] == thread and card['state'] == 'todo'
                 assert len(task_notices(card['id'])) == 1, 'Resume should not enqueue another assignment'
                 stats = success(actor(expert, 'kanban', 'dispatch-stats'))
                 assert stats['verifiedDispatches'] == 5 and stats['tierUpgrades'] == 1
@@ -1711,11 +2123,11 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 guard_pending = success(actor(old_pane, 'confirmations', 'request', '--task', str(guard_card['id']),
                                         '--title', 'Check pending handoff', '--message', 'May the old Executor release the task?'))
                 failure(change(expert, 'route', guard_assigned, *reassign), 'pending confirmations')
-                guard_reply = success(actor(expert, 'confirmations', 'resolve', '--id', guard_pending['id'],
+                guard_reply = success(web_task('task-resolve','--task',str(guard_card['id']), '--id', guard_pending['id'],
                                       '--message', 'Verified', env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
                 assert guard_reply['resolution']['awaitingDelivery']
                 failure(change(expert, 'route', guard_assigned, *reassign), 'finish their delivery')
-                assert not success(actor(expert, 'confirmations', 'retry', '--id', guard_pending['id']))['resolution']['awaitingDelivery']
+                assert not success(actor(old_pane, 'confirmations', 'retry', '--id', guard_pending['id']))['resolution']['awaitingDelivery']
 
                 guard_queued = root / f'dispatch-queue-{old_thread}'
                 guard_queued.write_text(json.dumps({'queued': True}))
@@ -1724,11 +2136,11 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 failure(change(expert, 'route', guard_assigned, *reassign), 'live and idle')
                 unchanged = success(actor(expert, 'kanban', 'show', str(guard_card['id'])))
                 assert unchanged['revision'] == guard_assigned['revision']
-                assert unchanged['executor']['thread'] == old_thread and unchanged['delivery']['key'] == assignment_key
+                assert unchanged['assignee']['thread'] == old_thread and unchanged['delivery']['key'] == assignment_key
                 assert len(task_notices(guard_card['id'])) == 1
                 guard_queued.unlink()
                 handover = success(change(expert, 'route', guard_assigned, *reassign))
-                assert handover['executor']['thread'] == new_thread and handover['state'] == guard_assigned['state']
+                assert handover['assignee']['thread'] == new_thread and handover['state'] == guard_assigned['state']
                 assert [row[2] for row in task_notices(guard_card['id'])] == [old_thread, new_thread]
                 for pane in (old_pane, new_pane):
                     tmux('kill-window', '-t', tmux('display-message', '-p', '-t', pane, '#{window_id}'))
@@ -1778,7 +2190,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assigned = success(change(owner, 'update', assigned, '--state', 'in-progress'))
                 target = success(result(run([core, 'direction', 'create', '--name', 'Transfer target'])))
                 header, body = parse_message(ready(target['pane'])['argv'][-1])
-                assert header['type'] == 'lifecycle.ready' and 'adopt the direction expert role' in header['instruction']
+                assert header['type'] == 'lifecycle.ready' and 'All managed Agents are peers' in header['instruction']
                 assert body == 'Waiting for user guidance or a Workbench message.'
                 target_thread = register(target['pane'])
                 target_session = tmux('display-message', '-p', '-t', target['pane'], '#{session_id}')
@@ -1796,8 +2208,8 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert success(bridge(transfer)) == {'task': assigned['id']}
                 card = success(actor(owner, 'kanban', 'show', str(assigned['id'])))
                 assert card['state'] == 'in-progress' and card['revision'] == assigned['revision'] + 1
-                assert card['owner']['node'] == 'paired-fixture' and card['owner']['direction'] == target_direction
-                assert card['executor']['thread'] == child_thread and card['executor']['direction'] == primary['direction']
+                assert 'owner' not in card and 'executor' not in card
+                assert card['assignee']['thread'] == child_thread and card['assignee']['direction'] == primary['direction']
                 pending = success(bridge({'mode': 'pending'}))['deliveries']
                 notices = [notice for notice in pending if notice.get('handoff') and notice['task'] == assigned['id']]
                 for notice, recipient in zip(notices, [root_thread, target_thread, child_thread], strict=True):
@@ -1835,7 +2247,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     success(bridge({'mode': 'ack-handoff', 'key': notice['key']}))
                 assert not any(notice.get('handoff') for notice in success(bridge({'mode': 'pending'}))['deliveries'])
                 assert tmux('display-message', '-p', '-t', sibling, physical_format) == original
-                print('PASS Executor placement without a task persists across Core calls, with the same process and three deduplicated notices')
+                print('PASS Agent placement without a task persists across Core calls, with the same process and three deduplicated notices')
 
                 assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == ''
                 assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
@@ -1874,12 +2286,12 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     os.write(master, b'q')
                 tmux('set-option', '-g', 'status-left', old_status)
                 print('PASS real tmux legacy Kanban shortcut opens a horizontally scrollable board and task detail')
-                own = success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))
+                own = success(change(expert, 'update', own, '--state', 'done', '--verification', 'verified'))
                 assert own['state'] == 'done' and own['delivery'] == delivery
                 assert [row[2] for row in task_notices(own['id'])] == [root_thread]
                 for temporary_owner in (inbox, retrospective):
                     tmux('kill-session', '-t', tmux('display-message', '-p', '-t', temporary_owner, '#{session_id}'))
-                print('PASS local Kanban intake, two-level ownership, queue retry, revision conflicts, and retrospective')
+                print('PASS local Kanban intake, peer assignment, queue retry, revision conflicts, and retrospective')
 
                 def detached(thread, argv, nested=None, session=None):
                     input = {'argv': argv, 'nestedEnvironment': nested or {}, 'toolEnvironment': {
@@ -1894,10 +2306,10 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert success(detached(child_thread, ['identity'], overrides)) == child
                 failure(detached(child_thread, ['identity'], session=root_thread), 'verify the Codex tool thread')
                 failure(detached(str(uuid.uuid4()), ['identity']), 'no verified live pane')
-                failure(detached(child_thread, ['spawn', '--owner', '--name', 'Forbidden'], overrides),
-                        'only the direction owner')
+                failure(detached(child_thread,['spawn','--session',other_session],overrides),'current managed session')
+
                 failure(human('identity'), 'run from a Workbench agent pane')
-                print('PASS direction identity, independent owner launch, Team pane ownership and routing')
+                print('PASS session identity, independent Agent launch, Team pane isolation and routing')
 
                 notice_expert = success(result(run([core, 'direction', 'create', '--name', 'report-notices'])))['pane']
                 notice_thread = register(notice_expert)
@@ -1944,36 +2356,36 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                             os.read(master, 65536)
                         return tmux('capture-pane', '-p', *flags, '-t', sidebar).splitlines()
 
-                    def click_direction_arrow(arrow, title='report-notices', copy=0):
-                        def matches():
-                            return [(i + 1, line) for i, line in enumerate(screen())
-                                    if title in line and arrow in line]
-                        found = wait(lambda: matches() if len(matches()) > copy else None,
-                                     'direction disclosure did not render', diagnostic=screen)
-                        row, line = found[copy]
-                        assert line.index(title) < line.index(arrow), line
-                        assert line.startswith((' ● ', ' ○ ', '▏● ', '▏○ ', ' · ')), line
-                        offset = sum(2 if unicodedata.east_asian_width(ch) in 'WF' else 1
-                                     for ch in line[:line.index(arrow)])
-                        column = int(tmux('display-message', '-pt', sidebar, '#{pane_left}')) + offset + 1
-                        os.write(master, f'\x1b[<0;{column};{row}M'.encode())
-                        time.sleep(.05)
-                        os.write(master, f'\x1b[<0;{column};{row}m'.encode())
-
-                    click_direction_arrow('▸')
-                    wait(lambda: any('└' in line and 'Report status' in line for line in screen()),
-                         'expanded direction worker did not render', diagnostic=screen)
+                    wait(lambda: any('Report status' in line and '└' not in line for line in screen()),
+                         'peer should be visible without opening a parent', diagnostic=screen)
+                    assert not any('负责人' in line or '执行者' in line for line in screen()), screen()
 
                     def colored_worker(state, glyph, color):
-                        expected = f'\x1b[38;5;{color}m{glyph}'
-                        wait(lambda: any(expected in line and '└' in line and 'Report status' in line
-                                         for line in screen('-e')),
-                             f'wrong Sidebar dot color for the {state} direction worker',
+                        # tmux carries the preceding row's foreground across line
+                        # breaks. Capture this row on its own to get the actual SGR.
+                        def matches():
+                            for index, text in enumerate(screen()):
+                                if 'Report status' not in text or '└' in text:
+                                    continue
+                                line = tmux('capture-pane', '-p', '-e', '-t', sidebar,
+                                            '-S', str(index), '-E', str(index))
+                                prefix, marker, _ = line.partition(glyph)
+                                return marker and f'\x1b[38;5;{color}m' in prefix and 'Report status' in line
+                            return False
+                        wait(matches, f'wrong Sidebar dot color for the {state} peer',
                              diagnostic=lambda: screen('-e'))
 
                     colored_worker('blocked', '●', 167)
+                    # The mock must dismiss the native permission prompt too.
+                    # A visible prompt legitimately wins over a Working hook.
+                    (root / f'profile-{notice_pane}').write_text('Working (1s • esc to interrupt)')
+                    wait(lambda: 'Allow this action?' not in tmux('capture-pane', '-pt', notice_pane),
+                         'mock did not dismiss permission prompt')
                     hook(notice_pane, notice_member_thread, 'UserPromptSubmit')
                     colored_worker('working', '●', 178)
+                    (root / f'profile-{notice_pane}').write_text('gpt-6.2-sol high Standard')
+                    wait(lambda: 'esc to interrupt' not in tmux('capture-pane', '-pt', notice_pane),
+                         'mock did not finish work')
                     hook(notice_pane, notice_member_thread, 'Stop')
                     colored_worker('done', '●', 75)
                     snapshot = json.loads(run([core, 'snapshot', '--json']).stdout)
@@ -1999,35 +2411,23 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                                                 '#{==:#{@pane_role},sidebar}', '-F', '#{pane_id}'),
                                    'child Sidebar was not created')
 
-                    def worker_line():
-                        return next((line for line in screen() if '└' in line and 'Report status' in line), '')
+                    def peer_line():
+                        return next((line for line in screen() if 'Report status' in line and '└' not in line), '')
 
-                    def collapse_direction():
-                        click_direction_arrow('▾')
-                        wait(lambda: not worker_line(), 'direction did not collapse', diagnostic=screen)
-
-                    wait(lambda: worker_line().startswith('▏'), 'startup did not reveal foreground worker',
+                    wait(lambda: peer_line().startswith('▏'), 'startup did not mark foreground peer',
                          diagnostic=screen)
-                    assert any('▸' in line and 'integration' in line for line in screen()), screen()
                     tmux('select-pane', '-t', shell)
-                    wait(lambda: (line := worker_line()) and not line.startswith('▏'),
-                         'Sidebar did not observe focus leaving the worker', diagnostic=screen)
-                    collapse_direction()
+                    wait(lambda: (line := peer_line()) and not line.startswith('▏'),
+                         'Sidebar did not observe focus leaving the peer', diagnostic=screen)
                     tmux('select-pane', '-t', notice_pane)
-                    wait(lambda: worker_line().startswith('▏'), 'pane focus did not reopen the group',
-                         diagnostic=screen)
-                    collapse_direction()
-                    time.sleep(1.4)
-                    assert not worker_line(), screen()
-                    tmux('select-pane', '-t', notice_pane)
+                    wait(lambda: peer_line().startswith('▏'), 'pane focus did not return', diagnostic=screen)
                     tmux('select-window', '-t', lead_window)
                     time.sleep(1.4)
                     tmux('select-window', '-t', child_window)
-                    wait(lambda: worker_line().startswith('▏'), 'returning to the window did not reopen the group',
-                         diagnostic=screen)
-                print('PASS native Sidebar reveals the foreground subagent on open, pane focus, and window return')
+                    wait(lambda: peer_line().startswith('▏'), 'window focus did not return', diagnostic=screen)
+                print('PASS native Sidebar marks foreground peers on open, pane focus, and window return')
 
-                # Open a fresh Sidebar with a direction visible only in Pinned.
+                # Pinning a peer must not hide or move others in the same session.
                 tmux('set-option', '-w', '-t', lead_window, '@agent_focus', '1')
                 window = tmux('new-window', '-dPF', '#{window_id}', '-t', 'unmanaged:', '-n',
                                'pinned-check', 'exec sleep 120')
@@ -2041,29 +2441,22 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                                                 '#{==:#{@pane_role},sidebar}', '-F', '#{pane_id}'),
                                    'pinned test Sidebar missing')
                     wait(lambda: (lines := screen()) and len(lines) > 3
-                         and 'report-notices' in lines[1] and '▸' in lines[1],
-                         'pinned direction did not start collapsed', diagnostic=screen)
-                    assert not any('report-notices' in line for line in screen()[4:]), screen()
-                    click_direction_arrow('▸')
-                    def pinned_worker():
-                        lines = screen()
-                        if not (len(lines) > 3 and 'report-notices' in lines[1] and '▾' in lines[1]):
-                            return None
-                        assert sum('Report status' in line and '└' in line for line in lines) <= 1, lines
-                        return lines[3] if 'Report status' in lines[3] and '└' in lines[3] else None
-
-                    wait(pinned_worker, 'expanded pinned direction did not show its child', diagnostic=screen)
-                    click_direction_arrow('▾')
-                    wait(lambda: not any('Report status' in line and '└' in line for line in screen()),
-                         'pinned child did not collapse', diagnostic=screen)
-                    tmux('select-pane', '-t', sidebar)
-                    os.write(master, b'\x1b[H\x1b[C')
-                    wait(pinned_worker, 'Home and Right did not expand the pinned direction', diagnostic=screen)
-                    os.write(master, b'\x1b[B\r')
+                         and 'report-notices' in lines[1] and '▸' not in lines[1] and peer_line(),
+                         'pinned Agent and ordinary peer should both be visible', diagnostic=screen)
+                    assert sum('report-notices' in line for line in screen()) == 1, screen()
+                    assert sum('Report status' in line for line in screen()) == 1, screen()
+                    line = next(i for i, text in enumerate(screen(), 1) if 'Report status' in text)
+                    column = int(tmux('display-message', '-pt', sidebar, '#{pane_left}')) + 6
+                    # The first click selects an ordinary peer. The second opens it.
+                    for _ in range(2):
+                        os.write(master, f'\x1b[<0;{column};{line}M'.encode())
+                        time.sleep(.05)
+                        os.write(master, f'\x1b[<0;{column};{line}m'.encode())
+                        time.sleep(.15)
                     wait(lambda: tmux('display-message', '-pt', 'report-notices:', '#{pane_id}') == notice_pane
                          and tmux('list-clients', '-t', 'report-notices', '-F', '#{client_width}') == '160',
-                         'pinned child did not open the target pane')
-                print('PASS native Sidebar shows a pinned direction once, expands it and opens the correct executor')
+                         'ordinary peer did not open the target pane', diagnostic=screen)
+                print('PASS native Sidebar keeps a pinned peer separate and opens the correct Agent')
 
                 for tier in policy:
                     request_id = str(uuid.uuid4())
@@ -2497,7 +2890,7 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                                   '--message', abandoned_task]
                 recovered = run(['node', '-e', single_node, core, json.dumps(abandoned_args)], env=legacy_env)
                 assert recovered.returncode == 0 and json.loads(recovered.stdout)[0]['pane'], recovered.stderr
-                print('PASS legacy Web reuses incomplete and recently completed launches; expired launches create new Executors')
+                print('PASS legacy Web reuses incomplete and recently completed launches; expired launches create new Agents')
 
 
         finally:

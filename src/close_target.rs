@@ -101,13 +101,21 @@ impl Target<'_> {
             if title.key != live.key {
                 return Err(CHANGED.into());
             }
-            let screen =
-                manifests.classify_pane(tmux, agent.kind, self.pane, &content, &title.title);
+            let screen = manifests.classify_pane(
+                tmux,
+                agent.kind,
+                self.pane,
+                &content,
+                crate::detection::observation_title(agent, &title.title),
+            );
             let visible_startup_review = screen.is_hook_review();
             let visible_account_block = screen.state == BaseState::Blocked
                 && screen.strong_visible_signal
                 && !screen.skip_state_update
                 && account_blocker(screen.reason_category.as_deref());
+            if screen.background_tasks > 0 {
+                return Err(UNVERIFIED.into());
+            }
             let visible_prompt = screen.state == BaseState::Idle
                 && screen.strong_visible_signal
                 && !screen.skip_state_update
@@ -616,6 +624,10 @@ fn recent_snapshot(paths: &Paths, tmux: &Tmux) -> Result<Snapshot> {
 fn close_warning(state: DisplayState) -> Option<&'static str> {
     match state {
         DisplayState::Idle => None,
+        DisplayState::Background => Some(tr(
+            "Closing interrupts background tasks.",
+            "关闭会中断后台任务。",
+        )),
         DisplayState::Working => Some(tr(
             "Closing interrupts the current work.",
             "关闭会中断正在进行的工作。",

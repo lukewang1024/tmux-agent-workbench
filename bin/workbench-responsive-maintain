@@ -40,7 +40,7 @@ while [ "$rounds" -lt 8 ]; do
   rounds=$((rounds + 1))
   snapshot || exit 0
   before=$stamp
-  "$core" sidebar-control maintain "$window"
+  WORKBENCH_FOREGROUND=1 "$core" sidebar-control maintain "$window"
   snapshot || exit 0
   [ "$before" = "$stamp" ] || continue
   "$(dirname "$0")/workbench-responsive-zoom" "$width" "$window"

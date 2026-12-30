@@ -80,8 +80,17 @@ pub(crate) fn is_antigravity_workbench_process(args: &[OsString]) -> bool {
     let Ok(paths) = crate::paths::Paths::discover_read_only() else {
         return false;
     };
-    script == paths.state_dir.join("agy-acp/terminal.mjs")
+    same_helper(script, &paths.state_dir.join("agy-acp/terminal.mjs"))
         && args.get(2).is_some_and(|launcher| launcher == "agy")
+}
+
+fn same_helper(script: &Path, installed: &Path) -> bool {
+    script == installed
+        || script
+            .canonicalize()
+            .ok()
+            .zip(installed.canonicalize().ok())
+            .is_some_and(|(script, installed)| script == installed)
 }
 
 pub(crate) const WEB_ARGS: &[&str] = &[
@@ -98,6 +107,24 @@ pub(crate) const WEB_ARGS: &[&str] = &[
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn helper_recognition_accepts_a_symlinked_state_root_only_for_the_same_file() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real/agy-acp");
+        std::fs::create_dir_all(&real).unwrap();
+        let installed = real.join("terminal.mjs");
+        std::fs::write(&installed, "").unwrap();
+        symlink(root.path().join("real"), root.path().join("alias")).unwrap();
+        assert!(same_helper(
+            &root.path().join("alias/agy-acp/terminal.mjs"),
+            &installed
+        ));
+        let other = root.path().join("other.mjs");
+        std::fs::write(&other, "").unwrap();
+        assert!(!same_helper(&other, &installed));
+        assert!(!same_helper(&root.path().join("missing"), &installed));
+    }
 
     #[test]
     fn launch_and_discovery_require_the_official_npm_entry() {

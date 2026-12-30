@@ -1,3 +1,4 @@
+import { addCodeToolbars } from './code-block.js?v=WORKBENCH_CACHE_VERSION';
 import { renderWorkspaceFile, revealWorkspaceLine } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { embeddedImageURL, prepareEmbeddedImage, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { androidMirrorHost, androidOrigin, githubMarkdownEndpoint } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
@@ -349,12 +350,14 @@ function renderArticle(page, source, url, { t, markdown, openLink }, readPublic)
       const pre = element('pre');
       pre.append(element('code', '', plain));
       article.append(pre);
+      addCodeToolbars(article, t);
       return [article];
     }
     const template = element('template');
     template.innerHTML = html;
     prepareImages(template.content, source, base, t);
     renderMarkdownDiagrams(template.content, t);
+    addCodeToolbars(template.content, t);
     article.append(template.content);
     bindArticleLinks(article, url, base, openLink);
     return [article];

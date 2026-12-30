@@ -1,4 +1,4 @@
-import { activityStatus, bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { activityStatus, bindTextareaEnter, button, glyph, make, systemMessageCard, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip, taskAction, isCurrent, changed, formatTime }) {
   const panel = make('div', 'confirmation-board');
@@ -33,6 +33,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     const entry = make('details', 'confirmation-item');
     entry.dataset.confirmationId = item.id;
     entry.dataset.state = skipped ? 'skipped' : response ? 'answered' : 'pending';
+    systemMessageCard(entry, waiting || entry.dataset.state === 'pending' ? 'attention' : 'standard');
     entry.open = expanded.has(item.id);
     entry.addEventListener('toggle', () => {
       if (!entry.isConnected) return;

@@ -18,12 +18,20 @@ jobs:
   native_p0:
     name: Native P0
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Web runtime for Agent folder integration tests
+        run: npm ci --omit=dev
+        working-directory: web
       - name: Install P0 test dependencies
         run: |
           sh .github/scripts/install-ci-linux-test-deps.sh libevent-dev libncurses-dev bison pkg-config
@@ -31,7 +39,11 @@ jobs:
       - run: sh tests/p0.sh
 
   web:
-    name: Web tests and Chromium
+    name: Web tests and Chromium (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [other, 1, 2, 3, 4]
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     defaults:
@@ -50,7 +62,15 @@ jobs:
           sh ../.github/scripts/install-ci-tmux.sh
       - run: npm ci --include=dev
       - run: npm exec --no -- playwright install --with-deps --only-shell chromium
-      - run: npm test
+      - name: Run Web tests
+        env:
+          WORKBENCH_NAV_SUITE: ${{ matrix.suite }}
+        run: |
+          if [ "$WORKBENCH_NAV_SUITE" = other ]; then
+            npm test
+          else
+            node --test test/workspace-navigation.test.mjs
+          fi
 
   ci_gate:
     name: CI gate

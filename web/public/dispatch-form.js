@@ -38,7 +38,7 @@ export function dispatchForm({ task, hosts, t, setPicker, request, cancel, saved
   overrideToggle.append(override, document.createTextNode(t('dispatchOverride')));
   status.setAttribute('role', 'status');
   apply.type = 'submit';
-  const node = task.executor?.node ?? task.owner.node ?? 'local';
+  const node = task.assignee?.node ?? 'local';
   let candidates = [];
   let models = [];
   let provider;
@@ -113,7 +113,7 @@ export function dispatchForm({ task, hosts, t, setPicker, request, cancel, saved
       candidates = executors;
       options(executor, [{ value: '', name: t('dispatchChooseExecutor') }, ...candidates.map(({ thread, title, pane }) => ({
         value: thread, name: [title, pane].filter(Boolean).join(' · '),
-      }))], machine.value === (task.executor?.node ?? 'local') ? task.executor?.thread : '');
+      }))], machine.value === (task.assignee?.node ?? 'local') ? task.assignee?.thread : '');
       status.textContent = candidates.length ? '' : t('dispatchNoExecutors');
     } catch (error) {
       if (current === generation) status.textContent = error.message;
@@ -126,8 +126,8 @@ export function dispatchForm({ task, hosts, t, setPicker, request, cancel, saved
     if (isPreview ? check.disabled : apply.disabled) return;
     const target = activeExecutor();
     if (!target) return;
-    const action = !task.executor ? 'assign'
-      : target.thread === task.executor.thread && machine.value === (task.executor.node ?? 'local') ? 'resume' : 'reassign';
+    const action = !task.assignee ? 'assign'
+      : target.thread === task.assignee.thread && machine.value === (task.assignee.node ?? 'local') ? 'resume' : 'reassign';
     waiting = true;
     status.textContent = '';
     refresh();

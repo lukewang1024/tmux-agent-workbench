@@ -37,6 +37,7 @@ pub mod picker;
 mod popup;
 mod popup_surface;
 pub mod process;
+mod query_cache;
 pub mod relay;
 pub mod resurrect;
 pub mod semantic;
@@ -44,6 +45,7 @@ pub mod server;
 pub mod sidebar;
 #[doc(hidden)]
 pub mod sidebar_pin_order;
+mod state_db;
 mod state_file;
 pub mod state_machine;
 pub mod status_menu;
@@ -58,7 +60,7 @@ pub mod workspace;
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Changes when a same-version daemon requires a runtime handoff.
-pub const DAEMON_RUNTIME_REVISION: u32 = 14;
+pub const DAEMON_RUNTIME_REVISION: u32 = 25;
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 pub const CLIENT_PROTOCOL_VERSION: u32 = 2;

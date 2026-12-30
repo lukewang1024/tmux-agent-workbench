@@ -26,6 +26,12 @@ pub fn control(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let server = ServerIdentity::discover()?;
     let paths = Paths::discover()?;
+    if matches!(action, Action::Maintain)
+        && std::env::var_os("WORKBENCH_FOREGROUND").is_some()
+        && let Some(window) = target.filter(|w| valid_target(w, '@'))
+    {
+        crate::sidebar::expansion::foreground(&paths, &server, window);
+    }
     seed_layout_options(&server, &Config::load(&paths.config_file())?)?;
     let lock = lock_layout(&paths, &server)?;
     let result = match action {
@@ -72,6 +78,13 @@ pub(crate) fn executable_identity() -> std::io::Result<String> {
     ))
 }
 
+pub(crate) fn sidebar_window(server: &ServerIdentity) -> Option<String> {
+    let pane = std::env::var("TMUX_PANE").ok()?;
+    validate_target(&pane, '%').ok()?;
+    let window = display(server, &pane, "#{window_id}").ok()?;
+    valid_target(window.trim(), '@').then(|| window.trim().to_owned())
+}
+
 pub(crate) fn register_sidebar_runtime(
     server: &ServerIdentity,
     identity: &str,
@@ -91,6 +104,33 @@ pub(crate) fn register_sidebar_runtime(
         )?;
     }
     Ok(())
+}
+
+// Some previous upgrades launched sidebars from a renamed rollback binary.
+// Require the registered PID and executable identity as well as the backup path.
+fn backup_sidebar(paths: &Paths, pid: &str, runtime: &str) -> bool {
+    let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    if !matches!(
+        exe.file_name().and_then(|s| s.to_str()),
+        Some("old-daemon" | "daemon-core")
+    ) {
+        return false;
+    }
+    let Ok(root) = paths.state_dir.join("deploy-backups").canonicalize() else {
+        return false;
+    };
+    exe.starts_with(root)
+        && exe.metadata().is_ok_and(|meta| {
+            runtime
+                == format!(
+                    "{pid}:{}:{}:{}",
+                    crate::ENGINE_VERSION,
+                    meta.dev(),
+                    meta.ino()
+                )
+        })
 }
 
 /// Replace only managed sidebar processes, keeping their panes and layout.
@@ -157,19 +197,20 @@ pub fn handoff_sidebars(
         // tmux's displayed command name may be truncated by the OS. Verify the
         // actual argv instead, including legacy sidebars without a marker.
         if process.cmd().get(1).map(|arg| arg.as_os_str()) != Some(std::ffi::OsStr::new("sidebar"))
-            || !process
-                .cmd()
-                .first()
-                .and_then(|arg| std::path::Path::new(arg).file_name())
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    [
-                        basename,
-                        "tmux-agent-workbench",
-                        "tmux-agent-workbench-core",
-                    ]
-                    .contains(&name)
-                })
+            || (!backup_sidebar(paths, pid, runtime)
+                && !process
+                    .cmd()
+                    .first()
+                    .and_then(|arg| std::path::Path::new(arg).file_name())
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        [
+                            basename,
+                            "tmux-agent-workbench",
+                            "tmux-agent-workbench-core",
+                        ]
+                        .contains(&name)
+                    }))
         {
             continue;
         }
@@ -1044,8 +1085,7 @@ fn remember(server: &ServerIdentity, pane: &str) -> Result<(), Box<dyn std::erro
     let max = option_u16(server, "@sidebar_max_width", 64).min(64);
     let main_min = option_u16(server, "@sidebar_main_min_width", 80);
     let saved = option_u16(server, "@sidebar_width", 26);
-    let mut effective_max = max;
-    let mut all_at_saved = true;
+    let width = requested.clamp(min, max.max(min));
     let output = tmux(
         server,
         &[
@@ -1072,23 +1112,21 @@ fn remember(server: &ServerIdentity, pane: &str) -> Result<(), Box<dyn std::erro
         if !valid_target(sidebar, '%') {
             continue;
         }
-        all_at_saved &= pane_width == saved;
-        // One column belongs to tmux's separator between the sidebar and the
-        // main area. Existing sidebars should converge on the widest value
-        // that still leaves every main area at its configured minimum.
-        effective_max = effective_max.min(window_width.saturating_sub(main_min.saturating_add(1)));
-        sidebars.push(sidebar.to_owned());
+        // A narrow window must not dictate the preferred width of other windows.
+        // Reserve one column for the tmux divider in each layout.
+        let available = window_width.saturating_sub(main_min.saturating_add(1));
+        let local_width = width.min(available.max(min));
+        if pane_width != local_width {
+            sidebars.push((sidebar.to_owned(), local_width));
+        }
     }
-    effective_max = effective_max.max(min);
-    let width = requested.clamp(min, effective_max);
-    if width == saved && requested == saved && all_at_saved {
-        return Ok(());
+    if width != saved {
+        tmux(
+            server,
+            &["set-option", "-g", "@sidebar_width", &width.to_string()],
+        )?;
     }
-    tmux(
-        server,
-        &["set-option", "-g", "@sidebar_width", &width.to_string()],
-    )?;
-    for sidebar in sidebars {
+    for (sidebar, width) in sidebars {
         tmux(
             server,
             &["resize-pane", "-t", &sidebar, "-x", &width.to_string()],

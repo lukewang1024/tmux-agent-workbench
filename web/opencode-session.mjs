@@ -4,6 +4,7 @@ import { basename, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { imageType } from './file-preview.mjs';
 import { sameProcess } from './history.mjs';
+import { recordedToolInvocation, recordedToolOutput } from './history-tools.mjs';
 import { Failure } from './state.mjs';
 
 const run = promisify(execFile);
@@ -243,6 +244,8 @@ function messageRows(db, session, before, limit) {
       WHERE m.session_id = ? AND m.time_created BETWEEN 1 AND ?
     )
     SELECT id, CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END AS role,
+      CASE WHEN json_valid(data) THEN json_type(data, '$.time.created') = 'integer'
+        AND json_extract(data, '$.time.completed') IS NULL END AS streaming,
       time_created, time_created * ${timeStride} + ordinal AS key
     FROM ranked
     WHERE ordinal < ${timeStride} AND time_created * ${timeStride} + ordinal < ?
@@ -295,7 +298,35 @@ function revertedMessage(db, session) {
   if (typeof id === 'string') return db.prepare('SELECT id FROM message WHERE session_id = ? AND id = ?').get(session.id, id)?.id;
 }
 
-export async function readOpenCodeHistory(source, before) {
+const maxTools = 32;
+const toolStates = new Map([['pending', 'unconfirmed'], ['running', 'running'], ['completed', 'finished'], ['error', 'failed']]);
+
+function openCodeTools(db, session, message, call) {
+  const details = call !== undefined;
+  const rows = db.prepare(`
+    SELECT substr(json_extract(data, '$.tool'), 1, 150) AS name,
+      json_extract(data, '$.state.status') AS status,
+      substr(json_extract(data, '$.state.input'), 1, 12001) AS input,
+      json_type(data, '$.state.output') = 'text' OR json_type(data, '$.state.error') = 'text' AS hasOutput,
+      json_extract(data, '$.state.time.start') AS started, json_extract(data, '$.state.time.end') AS finished
+      ${details ? `, substr(COALESCE(json_extract(data, '$.state.output'), json_extract(data, '$.state.error')), 1, 24001) AS output` : ''}
+    FROM part
+    WHERE session_id = ? AND message_id = ?
+      AND CASE WHEN json_valid(data) THEN json_extract(data, '$.type') = 'tool' END
+    ORDER BY id LIMIT ? OFFSET ?
+  `).all(session.id, message.id, details ? 1 : maxTools, details ? call - 1 : 0);
+  return rows.flatMap(({ name, status, input, output, hasOutput, started, finished }, index) => {
+    const state = toolStates.get(status);
+    if (!state || typeof name !== 'string' || !name.trim()) return [];
+    const invocation = recordedToolInvocation(input);
+    if (details) return [{ ...invocation, ...recordedToolOutput(output), failed: state === 'failed' }];
+    return [{ id: index + 1, name, state, ...invocation,
+      ...(hasOutput && { resultOffset: message.key }),
+      ...(Number.isFinite(started) && Number.isFinite(finished) && finished >= started && { elapsed: finished - started }) }];
+  });
+}
+
+export async function readOpenCodeHistory(source, before, { includeLive } = {}) {
   const page = await readSource(source, (db, session) => {
     const cutoff = Number.isSafeInteger(before) && before > 0 ? before : Number.MAX_SAFE_INTEGER;
     const rows = messageRows(db, session, cutoff, scanSize + 1);
@@ -308,9 +339,12 @@ export async function readOpenCodeHistory(source, before) {
       const { role } = row;
       if (role !== 'user' && role !== 'assistant') continue;
       const { text, images } = messageParts(db, session, row);
-      if (!text.trim() && !images.length) continue;
+      const tools = role === 'assistant' ? openCodeTools(db, session, row) : [];
+      if (!text.trim() && !images.length && !tools.length) continue;
       const time = new Date(row.time_created).toISOString();
       messages.push({ id: row.key, role, text, time, timestamp: time,
+        ...(includeLive && !before && role === 'assistant' && row.streaming && { streaming: true }),
+        ...(tools.length && { tools }),
         ...(images.length && { images: images.length, imagePlaceholderIds: [] }) });
       if (messages.length === pageSize) break;
     }
@@ -318,6 +352,19 @@ export async function readOpenCodeHistory(source, before) {
   });
   if (!page) throw new Failure(409, 'The active OpenCode session changed or its history is unavailable.');
   return page;
+}
+
+export async function readOpenCodeToolResult(source, call, message) {
+  const unavailable = () => new Failure(404, 'Tool result is unavailable.');
+  if (!Number.isSafeInteger(call) || call < 1 || call > maxTools || !Number.isSafeInteger(message) || message < 1) throw unavailable();
+  const result = await readSource(source, (db, session) => {
+    const [row] = messageRows(db, session, message + 1, 1);
+    if (row?.key !== message || row.role !== 'assistant') return;
+    const reverted = revertedMessage(db, session);
+    if (!reverted || row.id < reverted) return openCodeTools(db, session, row, call)[0];
+  });
+  if (!Object.hasOwn(result || {}, 'output')) throw unavailable();
+  return result;
 }
 
 export async function readOpenCodeImage(source, message, index) {
@@ -340,7 +387,7 @@ function composerFrame(screen) {
   const raw = screen.text.split('\n');
   const rows = raw.map((line) => line.replace(ansi, ''));
   const bottom = rows.findLastIndex((line) => /^ *╹▀{8,} *$/u.test(line));
-  const footer = /^( *┃)  (\S.*?) · (\S.*?)(?: · (\S.*?))?\s*$/u.exec(rows[bottom - 1] || '');
+  const footer = /^( *┃)  (\S.*?) · (\S.*?)(?: · (\S.*?))?(?: {3,}\S.*?)?\s*$/u.exec(rows[bottom - 1] || '');
   if (bottom < 2 || !footer || !rows[bottom - 2].startsWith(footer[1])) return null;
   const [, rail, agent, label, variant] = footer;
   return { raw, rows, bottom, rail, agent, label, variant };
@@ -386,7 +433,8 @@ export const openCodeSessionAdapter = Object.freeze({
     const socket = env.TMUX_AGENT_WORKBENCH_TMUX_SOCKET || /^(.*),\d+,\d+$/.exec(env.TMUX || '')?.[1];
     return discoverOpenCodeSession(agent, socket);
   },
-  history: Object.freeze({ page: readOpenCodeHistory, image: readOpenCodeImage }),
+  history: Object.freeze({ page: readOpenCodeHistory, image: readOpenCodeImage, toolResult: readOpenCodeToolResult,
+    features: (source) => source && { liveHistory: true } }),
   readStatus: readOpenCodeStatus,
   imageCount: openCodeImageCount,
 });

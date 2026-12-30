@@ -86,7 +86,18 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
             targets = ((result.get('_workbench_surface') or {}).get('sidebar') or {}).get('selection_targets') or {}
             live = {agent['target']['session_name'] for agent in result.get('agents', []) if not agent['exited']}
             expected = {'a-target', 'b-agent', 'c-agent', 'd-agent', 'e-agent', 'f-agent', 'g-agent', 'z-source'}
-            return targets.get(sidebar) == main and expected <= live
+            if targets.get(sidebar) != main or not expected <= live:
+                return False
+            board = Path(env['XDG_STATE_HOME']) / 'tmux-agent-workbench/kanban'
+            board.mkdir(parents=True, exist_ok=True)
+            projection = {}
+            for agent in result['agents']:
+                name = agent['target']['session_name']
+                group = 'Group ' + name[0]
+                projection[agent['instance_id']] = dict(title=agent['target']['window_name'],
+                                                        group=group, tags=[group, 'Shared'], history=False)
+            (board / 'sidebar-topics.json').write_text(json.dumps(projection))
+            return True
         except (OSError, ValueError, KeyError):
             return False
 
@@ -148,9 +159,9 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
                                   start_new_session=True)
         wait(lambda: len(screen()) > 6 and agent_label in screen()[0] and ' 2' in screen()[0]
              and sort_icon in screen()[0] and '' in screen()[0]
-             and '' in screen()[0] and '' in screen()[0] and '' in screen()[0]
+             and all(icon in screen()[0] for icon in ('', '', '', '', '+'))
              and 'Priority task' in screen()[1] and 'plain-shell' in screen()[3], 'powerline header')
-        assert 'a-target' in screen()[2] and 'm-shell' in screen()[4], screen()
+        assert 'Group a' in screen()[2] and 'm-shell' in screen()[4], screen()
         assert ('Agents' not in screen()[0] if language == 'zh' else '智能体' not in screen()[0]), screen()
         assert not any('项已隐藏' in line or ' hidden' in line for line in screen()), screen()
         assert not any(line.strip().endswith('Priority task') for line in screen()[6:]), screen()
@@ -158,10 +169,14 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
 
         # The count is a touch target for all pinned tasks, including those
         # that would not fit on a short screen.
-        before_pin = screen()[0].split('', 1)[0]
-        pin_column = sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
-                         for ch in before_pin) + 1
-        os.write(master, f'\x1b[<0;{pin_column};1M\x1b[<0;{pin_column};1m'.encode())
+        def click_pin_count():
+            # Layout maintenance can resize the sidebar between visits.
+            before_pin = screen()[0].split('', 1)[0]
+            pin_column = sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+                             for ch in before_pin) + 1
+            os.write(master, f'\x1b[<0;{pin_column};1M\x1b[<0;{pin_column};1m'.encode())
+
+        click_pin_count()
         output = b''
         deadline = time.monotonic() + 8
         while pinned_menu.encode() not in output and time.monotonic() < deadline:
@@ -216,10 +231,10 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
 
         # Normal scrolling never dislodges the focus cards.
         tmux('send-keys', '-t', sidebar, '-N', '12', 'Down')
-        wait(lambda: screen()[6].strip() != 'b-agent', 'ordinary list did not scroll')
+        wait(lambda: screen()[6].strip() != 'Group b', 'ordinary list did not scroll')
         assert 'Priority task' in screen()[1] and 'plain-shell' in screen()[3], screen()
         tmux('send-keys', '-t', sidebar, 'Home')
-        wait(lambda: screen()[6].strip() == 'b-agent', 'Home did not restore the first unpinned group')
+        wait(lambda: screen()[6].strip() == 'Group b', 'Home did not restore the first unpinned group')
 
         # The selected ordinary agent can be toggled without visiting its pane.
         tmux('select-pane', '-t', sidebar)
@@ -239,7 +254,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', b_window, '@agent_focus') == '', 'unfocus b')
         tmux('send-keys', '-t', sidebar, 'Home')
-        wait(lambda: screen()[6].strip() == 'b-agent', 'ordinary list did not return to top')
+        wait(lambda: screen()[6].strip() == 'Group b', 'ordinary list did not return to top')
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', target_window, '@agent_focus') == '', 'remove with p')
         wait(lambda: 'plain-shell' in screen()[1] and any('Priority task' in line for line in screen()[4:]),
@@ -273,6 +288,29 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         wait(lambda: tmux('list-clients', '-F', '#{session_name}:#{pane_id}') == f'a-target:{target}',
              'activate selected pinned card')
         assert before == tmux('list-panes', '-a', '-F', '#{session_name}:#{window_id}:#{pane_pid}')
+        # More pins than both the numeric shortcuts and the terminal height.
+        tmux('switch-client', '-c', client_name, '-t', 'z-source')
+        tmux('select-pane', '-t', sidebar)
+        for number in range(24):
+            name = f'pin-{number:02}'
+            tmux('new-session', '-d', '-s', name, '-n', name, 'exec sleep 120')
+            tmux('set-option', '-w', '-t', name, '@agent_focus', '1')
+        wait(lambda: '26' in screen()[0], 'all pins counted')
+        assert any('b-agent' in line for line in screen()[1:]), screen()
+        tmux('send-keys', '-t', sidebar, 'P')
+        wait(lambda: 'Priority task' not in screen()[1], 'collapse pins')
+        tmux('send-keys', '-t', sidebar, 'P')
+        wait(lambda: 'Priority task' in screen()[1], 'restore pins')
+        os.write(master, b'\x1b[<65;5;2M')
+        wait(lambda: 'plain-shell' in screen()[1], 'scroll pins independently')
+        click_pin_count()
+        wait(lambda: any('pin-10' in line for line in screen()), 'open all pins from header')
+        tmux('send-keys', '-t', sidebar, 'Escape')
+        wait(lambda: 'plain-shell' in screen()[1], 'restore previous pin scroll')
+        tmux('send-keys', '-t', sidebar, '0', 'End')
+        wait(lambda: any('pin-23' in line for line in screen()), 'last pin in long menu')
+        tmux('send-keys', '-t', sidebar, 'Enter')
+        wait(lambda: tmux('list-clients', '-F', '#{session_name}') == 'pin-23', 'activate pin 26')
         print('PASS focus cards stay pinned, toggle in the sidebar, and focus the original task', flush=True)
     finally:
         os.close(master)

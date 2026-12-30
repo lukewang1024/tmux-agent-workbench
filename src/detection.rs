@@ -16,6 +16,10 @@ use crate::server::ServerIdentity;
 use crate::state_machine::{Observation, StateMachine};
 use crate::tmux::{Pane, Tmux, TmuxError, TmuxSource};
 
+// Bound the tmux command, buffered output and work between opportunities to
+// yield to an interactive IPC request, even with hundreds of attached panes.
+const ACTIVE_CAPTURE_BATCH: usize = 32;
+
 pub struct Detector {
     tmux: Tmux,
     manage_tmux: bool,
@@ -43,6 +47,7 @@ pub struct Detector {
 
 #[derive(Debug, Clone)]
 struct CachedClassification {
+    background_tasks: u64,
     state: BaseState,
     reason_category: Option<String>,
     rule_id: Option<String>,
@@ -208,7 +213,7 @@ impl Detector {
             self.last_surface_attempt = Some(Instant::now());
             if matches!(&probe, Err(TmuxError::Interrupted)) {
                 self.next_foreground_probe = Instant::now();
-                return Ok(self.decorated_snapshots());
+                return Err(TmuxError::Interrupted);
             }
             if let Ok(probe) = probe {
                 self.retry_surface_without_capture = false;
@@ -272,10 +277,15 @@ impl Detector {
         if !quiet && self.surface_query_due() {
             let probe = self.poll_surface();
             if matches!(&probe, Err(TmuxError::Interrupted)) {
-                return Ok(self.decorated_snapshots());
+                return Err(TmuxError::Interrupted);
             }
             if let Ok(probe) = probe {
                 self.remember_surface(&probe);
+                if self.tmux.interactive_waiting() {
+                    // Yield before the process scan. The next pass can use
+                    // these panes and their original inventory timestamp.
+                    return Err(TmuxError::Interrupted);
+                }
                 scanned_panes = Some(probe.panes);
             }
         }
@@ -287,7 +297,7 @@ impl Detector {
                 if scanned_panes.is_none() && self.surface_query_due() {
                     let probe = self.poll_surface();
                     if matches!(&probe, Err(TmuxError::Interrupted)) {
-                        return Ok(self.decorated_snapshots());
+                        return Err(TmuxError::Interrupted);
                     }
                     if let Ok(probe) = probe {
                         self.remember_surface(&probe);
@@ -323,7 +333,7 @@ impl Detector {
                 self.next_process_scan =
                     scheduled_from + Duration::from_millis(config.detection.process_interval_ms);
                 self.machine.prune_tombstones(now_ms);
-                return Ok(self.machine.snapshots());
+                return Ok(self.decorated_snapshots());
             }
             let interval = if scan.is_none() {
                 // A shared-inventory failure does not mean each existing
@@ -365,12 +375,15 @@ impl Detector {
         let mut panes: Vec<_> = self.panes.values().cloned().collect();
         // Screen-only foreground changes should not wait behind slower
         // captures from detached sessions on a heavily monitored host.
-        panes.sort_by_key(|pane| {
+        panes.sort_by_cached_key(|pane| {
             (
                 !self.attached_sessions.contains(&pane.target.session_id),
+                self.next_capture.get(&pane.target.pane_id).copied(),
                 pane.target.pane_id.clone(),
             )
         });
+        let mut active = Vec::new();
+        let mut progressed = false;
         for pane in panes {
             let Some(process) = self.agents.get(&pane.root_pid).cloned() else {
                 continue;
@@ -415,11 +428,70 @@ impl Detector {
                             &pane, &process, config, manifests, now, now_ms,
                         );
                     }
+                } else if self
+                    .observe_decisive_title(&pane, &process, config, manifests, now, now_ms)
+                {
+                    progressed = true;
                 } else {
-                    self.capture(&pane, process, config, manifests, now, now_ms, None);
+                    active.push((pane, process));
                 }
             } else if let Some(instance) = self.pane_instances.get(&pane.target.pane_id) {
                 self.machine.set_visibility(instance, pane.visible, now_ms);
+            }
+        }
+        for group in active.chunks(ACTIVE_CAPTURE_BATCH) {
+            let ids = group
+                .iter()
+                .map(|(pane, _)| pane.target.pane_id.as_str())
+                .collect::<Vec<_>>();
+            let batch = self.tmux.capture_batch(
+                &ids,
+                config.detection.capture_lines.min(40),
+                config.detection.capture_bytes,
+            );
+            match batch {
+                Ok(captures) => {
+                    for ((pane, process), capture) in group.iter().zip(captures) {
+                        self.apply_capture(
+                            pane,
+                            process.clone(),
+                            config,
+                            manifests,
+                            now,
+                            now_ms,
+                            Ok(capture.bottom),
+                            Some(capture.visible),
+                        );
+                    }
+                    progressed = true;
+                }
+                Err(TmuxError::Interrupted) => {
+                    // Preserve the original due times for unobserved panes.
+                    // An interrupted first query alone is not a new sample.
+                    if !progressed {
+                        return Err(TmuxError::Interrupted);
+                    }
+                    break;
+                }
+                Err(TmuxError::Command(_) | TmuxError::InvalidRow(_)) => {
+                    // A pane may have closed after discovery. Isolate failures
+                    // to the actual missing panes, never reuse partial output.
+                    for (pane, process) in group {
+                        if self.tmux.interactive_waiting() {
+                            break;
+                        }
+                        self.capture(pane, process.clone(), config, manifests, now, now_ms, None);
+                        progressed = true;
+                    }
+                }
+                Err(_) => {
+                    // Do not multiply a slow or unavailable server's timeout
+                    // by the number of panes in the failed query.
+                    for (pane, _) in group {
+                        self.capture_failed(&pane.target.pane_id, config, now, now_ms);
+                    }
+                    progressed = true;
+                }
             }
         }
         if was_idle && !self.is_idle() {
@@ -462,11 +534,13 @@ impl Detector {
     }
 
     pub fn wake(&mut self) {
-        self.next_process_scan = Instant::now();
-        self.next_foreground_probe = Instant::now();
+        let now = Instant::now();
+        self.next_process_scan = now;
+        self.next_foreground_probe = now;
         self.last_actions = None;
         for due in self.next_capture.values_mut() {
-            *due = Instant::now();
+            // Repeated wakeups must not move interrupted panes to the back.
+            *due = (*due).min(now);
         }
     }
 
@@ -805,7 +879,36 @@ impl Detector {
                             .is_some_and(|pane| same_directory(&pane.current_path, cwd))
                 })
                 .collect();
-            unique_agent(&candidates)?
+            // Shared Codex backends have no TUI ancestor. For co-located
+            // terminals require a unique matching native thread UUID in the
+            // live TUI title, never the window name or the active pane.
+            if detached.agent == AgentKind::Codex
+                && uuid::Uuid::parse_str(&detached.session_id).is_ok()
+                && candidates.len() > 1
+            {
+                let matching: Vec<_> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|agent| {
+                        !agent.stale
+                            && agent.process.is_some()
+                            && agent
+                                .verified_session_id
+                                .as_ref()
+                                .is_none_or(|id| id == &detached.session_id)
+                            && self
+                                .panes
+                                .get(&agent.target.pane_id)
+                                .and_then(|pane| {
+                                    crate::state_machine::codex_title_identity(&pane.title)
+                                })
+                                .is_some_and(|prefix| detached.session_id.starts_with(prefix))
+                    })
+                    .collect();
+                unique_agent(&matching)?
+            } else {
+                unique_agent(&candidates)?
+            }
         } else {
             return Err("agent thread is associated with multiple panes".into());
         };
@@ -837,6 +940,17 @@ impl Detector {
         // inferred from the currently visible pane content/title.
         let mut agents = self.machine.snapshots();
         for agent in &mut agents {
+            if !agent.exited
+                && !agent.stale
+                && self.pane_instances.get(&agent.target.pane_id) == Some(&agent.instance_id)
+                && let Some(sample) = self.last_classification.get(&agent.target.pane_id)
+                && sample.background_tasks > 0
+            {
+                agent.background_tasks = sample.background_tasks;
+                if matches!(agent.display_state, DisplayState::Idle | DisplayState::Done) {
+                    agent.display_state = DisplayState::Background;
+                }
+            }
             if !agent.exited
                 && let Some(pane) = self.panes.get(&agent.target.pane_id)
                 && pane.target.session_id == agent.target.session_id
@@ -911,6 +1025,7 @@ impl Detector {
                     pane,
                     agent.clone(),
                     CachedClassification {
+                        background_tasks: 0,
                         state: BaseState::Unknown,
                         reason_category: None,
                         rule_id: None,
@@ -925,15 +1040,10 @@ impl Detector {
             let replaced = self
                 .pane_instances
                 .get(&pane.target.pane_id)
-                .and_then(|instance| {
-                    self.machine
-                        .snapshots()
-                        .into_iter()
-                        .find(|snapshot| &snapshot.instance_id == instance)
-                })
-                .and_then(|snapshot| snapshot.process)
-                .is_some_and(|old| old != agent.fingerprint);
+                .and_then(|instance| self.machine.process(instance))
+                .is_some_and(|old| old != &agent.fingerprint);
             if replaced {
+                self.last_classification.remove(&pane.target.pane_id);
                 self.next_capture
                     .insert(pane.target.pane_id.clone(), Instant::now());
             }
@@ -992,21 +1102,34 @@ impl Detector {
                 config.detection.capture_bytes,
             ),
         };
+        self.apply_capture(pane, process, config, manifests, now, now_ms, content, None);
+    }
+
+    fn apply_capture(
+        &mut self,
+        pane: &Pane,
+        process: AgentProcess,
+        config: &Config,
+        manifests: &ManifestSet,
+        now: Instant,
+        now_ms: u64,
+        content: Result<String, TmuxError>,
+        visible: Option<String>,
+    ) {
+        let pane_id = pane.target.pane_id.clone();
         match content {
             Ok(content) => {
                 if let Some(instance) = self.pane_instances.get(&pane_id) {
                     self.machine.mark_capture_success(instance);
                 }
-                let result = manifests.classify_pane(
-                    &self.tmux,
-                    process.kind,
-                    &pane_id,
-                    &content,
-                    &pane.title,
-                );
+                let title = observation_title(&process, &pane.title);
+                let result = manifests.classify_sample(process.kind, &content, title, || {
+                    visible.or_else(|| self.tmux.capture_visible(&pane_id, 16_384).ok())
+                });
                 let cached = if result.skip_state_update {
                     self.last_classification.get(&pane_id).cloned().unwrap_or(
                         CachedClassification {
+                            background_tasks: 0,
                             state: BaseState::Unknown,
                             reason_category: None,
                             rule_id: result.rule_id,
@@ -1016,6 +1139,7 @@ impl Detector {
                     )
                 } else {
                     CachedClassification {
+                        background_tasks: result.background_tasks,
                         state: result.state,
                         reason_category: result.reason_category,
                         rule_id: result.rule_id,
@@ -1029,6 +1153,8 @@ impl Detector {
                     && result.state == BaseState::Idle
                 {
                     100
+                } else if self.last_classification[&pane_id].background_tasks > 0 {
+                    config.detection.idle_capture_interval_ms
                 } else if snapshot.base_state == BaseState::Idle {
                     if config.detection.low_process_churn
                         && self.is_idle()
@@ -1059,26 +1185,24 @@ impl Detector {
                 // agent is stale. Retry the capture after that request finishes.
                 self.next_capture.insert(pane_id, now);
             }
-            Err(_) => {
-                if let Some(instance) = self.pane_instances.get(&pane_id) {
-                    self.machine.mark_capture_failure(
-                        instance,
-                        now_ms,
-                        config.detection.stale_grace_ms,
-                    );
-                }
-                let scheduled_from = if config.detection.low_process_churn {
-                    Instant::now()
-                } else {
-                    now
-                };
-                self.next_capture.insert(
-                    pane_id,
-                    scheduled_from
-                        + Duration::from_millis(config.detection.active_capture_interval_ms),
-                );
-            }
+            Err(_) => self.capture_failed(&pane_id, config, now, now_ms),
         }
+    }
+
+    fn capture_failed(&mut self, pane_id: &str, config: &Config, now: Instant, now_ms: u64) {
+        if let Some(instance) = self.pane_instances.get(pane_id) {
+            self.machine
+                .mark_capture_failure(instance, now_ms, config.detection.stale_grace_ms);
+        }
+        let scheduled_from = if config.detection.low_process_churn {
+            Instant::now()
+        } else {
+            now
+        };
+        self.next_capture.insert(
+            pane_id.to_owned(),
+            scheduled_from + Duration::from_millis(config.detection.active_capture_interval_ms),
+        );
     }
 
     fn observe_decisive_title(
@@ -1091,7 +1215,9 @@ impl Detector {
         now_ms: u64,
     ) -> bool {
         let pane_id = pane.target.pane_id.clone();
-        let title_result = manifests.get(process.kind).classify("", &pane.title);
+        let title_result = manifests
+            .get(process.kind)
+            .classify("", observation_title(process, &pane.title));
         // A busy TUI can make capture-pane hit its short timeout. Pane titles
         // are already present in list-panes, so publish decisive signals
         // without relying on an additional capture.
@@ -1103,6 +1229,7 @@ impl Detector {
             return false;
         }
         let cached = CachedClassification {
+            background_tasks: 0,
             state: title_result.state,
             reason_category: title_result.reason_category,
             rule_id: title_result.rule_id,
@@ -1129,13 +1256,16 @@ impl Detector {
         now_ms: u64,
     ) {
         let pane_id = pane.target.pane_id.clone();
-        let title_result = manifests.get(process.kind).classify("", &pane.title);
+        let title_result = manifests
+            .get(process.kind)
+            .classify("", observation_title(&process, &pane.title));
         let cached = if matches!(title_result.state, BaseState::Working | BaseState::Blocked)
             && !title_needs_capture(process.kind, title_result.state)
             && !self.machine.has_pending_codex_permission(&pane_id)
             && !title_result.skip_state_update
         {
             CachedClassification {
+                background_tasks: 0,
                 state: title_result.state,
                 reason_category: title_result.reason_category,
                 rule_id: title_result.rule_id,
@@ -1147,6 +1277,7 @@ impl Detector {
                 .get(&pane_id)
                 .cloned()
                 .unwrap_or(CachedClassification {
+                    background_tasks: 0,
                     state: BaseState::Unknown,
                     reason_category: None,
                     rule_id: None,
@@ -1429,6 +1560,21 @@ fn attached_sessions(clients: &str) -> HashSet<String> {
         .collect()
 }
 
+pub(crate) fn observation_title<'a>(process: &AgentProcess, title: &'a str) -> &'a str {
+    let wrapper = process.kind != AgentKind::Antigravity
+        || !title.starts_with("Workbench antigravity ")
+        || crate::process::is_antigravity_workbench_wrapper(process);
+    transport_title(process.kind, title, wrapper)
+}
+
+fn transport_title(kind: AgentKind, title: &str, wrapper: bool) -> &str {
+    if kind == AgentKind::Antigravity && title.starts_with("Workbench antigravity ") && !wrapper {
+        ""
+    } else {
+        title
+    }
+}
+
 fn title_needs_capture(kind: AgentKind, state: BaseState) -> bool {
     matches!(
         (kind, state),
@@ -1455,7 +1601,7 @@ fn tmux_numeric_id(value: &str) -> u64 {
 #[allow(dead_code)]
 fn _display_interval(state: DisplayState, config: &Config) -> u64 {
     match state {
-        DisplayState::Idle => config.detection.idle_capture_interval_ms,
+        DisplayState::Background | DisplayState::Idle => config.detection.idle_capture_interval_ms,
         _ => config.detection.active_capture_interval_ms,
     }
 }
@@ -1463,6 +1609,61 @@ fn _display_interval(state: DisplayState, config: &Config) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_acp_title_does_not_mask_native_antigravity_state() {
+        let manifests = ManifestSet::load(std::path::Path::new("/does/not/exist")).unwrap();
+        let manifest = manifests.get(AgentKind::Antigravity);
+        let running = "────────────\n> \n────────────\nesc to cancel  auto · Gemini Neon · high\n";
+        let idle = "────────────\n> \n────────────\n? for shortcuts  auto · Gemini Neon · high\n";
+        for stale in [
+            "Workbench antigravity Idle",
+            "Workbench antigravity Working",
+            "Workbench antigravity Blocked approval",
+        ] {
+            let title = transport_title(AgentKind::Antigravity, stale, false);
+            assert_eq!(manifest.classify(running, title).state, BaseState::Working);
+            assert_eq!(manifest.classify(idle, title).state, BaseState::Idle);
+            let background = "────────────\n> \n────────────\n  ● [19:37:14] /usr/bin/sleep 150 running\n────────────\n? for shortcuts  auto · Gemini Neon · high · 1 task(s) · /tasks\n";
+            let state = manifest.classify(background, title);
+            assert_eq!(state.state, BaseState::Idle);
+            assert_eq!(state.rule_id.as_deref(), Some("agy-idle-background"));
+            assert_eq!(state.background_tasks, 1);
+            let duplicate = background.replace(
+                "────────────\n? for shortcuts",
+                "  ● [19:38:02] /usr/bin/sleep 150 running\n────────────\n? for shortcuts",
+            );
+            assert_eq!(
+                manifest.classify(&duplicate, title).state,
+                BaseState::Unknown
+            );
+            assert_eq!(
+                manifest
+                    .classify(&(background.to_owned() + "later output\n"), title)
+                    .state,
+                BaseState::Unknown
+            );
+            assert_eq!(
+                manifest
+                    .classify(
+                        &background.replace("? for shortcuts", "esc to cancel  "),
+                        title
+                    )
+                    .state,
+                BaseState::Unknown
+            );
+        }
+        let acp = transport_title(
+            AgentKind::Antigravity,
+            "Workbench antigravity Working",
+            true,
+        );
+        assert_eq!(manifest.classify("", acp).state, BaseState::Working);
+        assert_eq!(
+            transport_title(AgentKind::Dsh, "Workbench dsh Idle", false),
+            "Workbench dsh Idle"
+        );
+    }
 
     #[test]
     fn explicit_target_refresh_updates_the_reusable_pane_inventory() {
@@ -1574,11 +1775,66 @@ mod tests {
     }
 
     #[test]
+    fn background_counts_are_live_and_leave_the_composer_idle() {
+        let manifests = ManifestSet::load(std::path::Path::new("/does/not/exist")).unwrap();
+        let mut detector = routing_detector();
+        let pane = detector.panes["%42"].clone();
+        let mut process = detector.agents[&42].clone();
+        process.kind = AgentKind::Antigravity;
+        process.fingerprint.pid = 4321;
+        for count in [2, 1, 0] {
+            let status = if count > 0 {
+                format!(
+                    "  ● [17:53:04] sleep 10 running\n────────────\n? for shortcuts  auto · Gemini Neon · high · {count} task(s) · /tasks"
+                )
+            } else {
+                "? for shortcuts  auto · Gemini Neon · high".into()
+            };
+            let screen = format!("────────────\n> \n────────────\n{status}\n");
+            detector.apply_capture(
+                &pane,
+                process.clone(),
+                &Config::default(),
+                &manifests,
+                Instant::now(),
+                5000 - count * 100,
+                Ok(screen.clone()),
+                Some(screen),
+            );
+            let agent = detector
+                .machine_snapshots()
+                .into_iter()
+                .find(|a| a.kind == AgentKind::Antigravity && !a.exited)
+                .unwrap();
+            assert_eq!(agent.background_tasks, count);
+            assert_eq!(agent.base_state, BaseState::Idle);
+            assert_eq!(
+                agent.display_state,
+                if count > 0 {
+                    DisplayState::Background
+                } else {
+                    DisplayState::Idle
+                }
+            );
+        }
+        let codex = manifests.get(AgentKind::Codex);
+        for count in [1, 2] {
+            let plural = if count == 1 { "" } else { "s" };
+            let screen = format!(
+                "{count} background terminal{plural} running · /ps to view\n› Ask Codex to do anything\ngpt-6"
+            );
+            let state = codex.classify(&screen, "");
+            assert_eq!(state.background_tasks, count, "{state:?}");
+        }
+    }
+
+    #[test]
     fn hookless_idle_resume_reconciles_through_detector_publication() {
         let mut detector = routing_detector();
         let mut pane = detector.panes["%42"].clone();
         pane.title = "codex | Ready | 01a153e9-75cb-7151-99f4-2ab4d...".into();
         let cached = || CachedClassification {
+            background_tasks: 0,
             state: BaseState::Idle,
             reason_category: None,
             rule_id: None,
@@ -1670,6 +1926,27 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_first_batch_does_not_claim_an_observation_or_delay_retry() {
+        let mut detector = routing_detector();
+        let now = Instant::now();
+        detector.last_surface_attempt = Some(now);
+        detector.next_process_scan = now + Duration::from_secs(10);
+        detector.next_capture.insert("%42".into(), now);
+        detector.set_interactive_waiters(Arc::new(AtomicUsize::new(1)));
+        detector.set_sampling_interruptible(true);
+        let directory = tempfile::tempdir().unwrap();
+        let manifests = ManifestSet::load(directory.path()).unwrap();
+        let before = detector.machine_snapshots();
+        assert!(matches!(
+            detector.tick(&Config::default(), &manifests, 1234),
+            Err(TmuxError::Interrupted)
+        ));
+        assert_eq!(detector.machine_snapshots(), before);
+        assert_eq!(detector.next_capture.get("%42"), Some(&now));
+        assert!(!detector.next_capture.contains_key("%43"));
+    }
+
+    #[test]
     fn interrupted_capture_preserves_agent_health_and_is_retried() {
         let mut detector = routing_detector();
         detector.set_interactive_waiters(Arc::new(AtomicUsize::new(1)));
@@ -1700,6 +1977,44 @@ mod tests {
             "preempted sampling must not invalidate an agent"
         );
         assert_eq!(detector.next_capture.get(&pane.target.pane_id), Some(&now));
+    }
+
+    #[test]
+    fn detached_codex_shared_cwd_requires_one_matching_native_title() {
+        let mut detector = routing_detector();
+        let id = uuid::Uuid::new_v4().to_string();
+        let report = DetachedAgentEventReport {
+            version: 1,
+            agent_pid: None,
+            event_id: "native".into(),
+            agent: AgentKind::Codex,
+            session_id: id.clone(),
+            session_label: None,
+            event: crate::model::AgentEventType::Working,
+            occurred_at_unix_ms: 10,
+            reason_category: None,
+            cwd: Some("/tmp".into()),
+        };
+        let title = format!("codex | Ready | Inbox | {}...", &id[..29]);
+        assert!(detector.resolve_agent_event(&report).is_err());
+        for pane in detector.panes.values_mut() {
+            pane.title = title.clone();
+        }
+        assert!(detector.resolve_agent_event(&report).is_err());
+        for (key, pane) in detector.panes.iter_mut() {
+            if key != "%42" {
+                pane.title.clear();
+            }
+        }
+        assert_eq!(
+            detector
+                .resolve_agent_event(&report)
+                .unwrap()
+                .1
+                .target
+                .pane_id,
+            "%42"
+        );
     }
 
     #[test]

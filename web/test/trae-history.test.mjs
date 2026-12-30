@@ -9,6 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { nodeReplyLimit } from '../connector.mjs';
 import { Auth } from '../auth.mjs';
+import { traexFirstPromptReceipt } from '../executor-readback.mjs';
 import { activeTraeRollouts, History } from '../history.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
@@ -178,6 +179,32 @@ for line in sys.stdin:
       WHERE thread_id = ? AND rollout_ordinal = ?`).run(JSON.stringify(item), ordinal + 1000, thread, ordinal),
   };
 }
+
+test('TraeX 0.225 confirms the exact first user prompt only in the active native thread', {
+  skip: process.platform !== 'linux' || !sqlite,
+}, async (t) => {
+  const { session, user, update, add, addSibling, stop } = await fixture(t, '0.225.0');
+  const original = '[Workbench message] {"version":1}\nContinue with the isolated task.';
+  update(1, {
+    ...user('user', original),
+    content: [text('Generated context'), text(original)],
+    sourceContentKinds: ['host.context', 'user.text'],
+  });
+  addSibling(8, user('other', 'Sibling prompt'));
+  const confirm = (text, id = thread, process = session.process) => traexFirstPromptReceipt(process, id, text);
+  assert.deepEqual(await confirm(original.replace('\n', '\r\n')), { thread, ordinal: 1 });
+  assert.equal(await confirm(original.split('\n')[1]), null);
+  assert.equal(await confirm('Generated context'), null);
+  assert.equal(await confirm('Sibling prompt', sibling), null);
+  assert.equal(await confirm(original, thread, { ...session.process,
+    proc_start_ticks: session.process.proc_start_ticks + 1 }), null);
+  update(4, user('host', original));
+  assert.equal(await confirm(original), null);
+  update(4, user('host', 'A later user prompt'));
+  assert.equal(await confirm('A later user prompt'), null);
+  await stop();
+  assert.equal(await confirm(original), null);
+});
 
 test('Trae canonical history reports the bound turn and advances when interrupted', {
   skip: !sqlite || !['linux', 'darwin'].includes(process.platform),

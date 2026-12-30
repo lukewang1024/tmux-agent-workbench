@@ -57,8 +57,9 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
     const block = make('div', 'executor-defaults-profile');
     const source = row.effective.source === 'direction-scene' ? 'executorDefaultsSceneOverride'
       : row.effective.source === 'direction' ? (row.id ? 'executorDefaultsFromDirection' : 'executorDefaultsDirect')
-        : 'executorDefaultsFromGlobal';
+        : row.effective.source === 'machine' ? 'dispatchSource-machine' : 'executorDefaultsFromGlobal';
     block.append(values, make('p', 'sheet-note executor-defaults-source', t(source)));
+    if (row.effective.issue) block.append(make('p', 'sheet-note', row.effective.issue));
     if (evidenceIssue) block.append(make('p', 'sheet-note', evidenceIssue));
     return block;
   }
@@ -170,7 +171,8 @@ export function directionDefaultsForm({ t, nodeName, read, save, close, setPicke
     };
     const { form, heading } = directionDefaultsEditor({
       t, name: sceneName(row), scene: row.id, defaults: defaultsForEditing(defaults), previewRole: role.value,
-      effectiveCLI: row.effective?.profile?.cli, recommendation, previewTier: tier.value,
+      effectiveCLI: ['machine', 'global'].includes(row.effective?.source) ? row.effective.profile.cli : undefined,
+      providers: settings.executorProviders || [], setPicker, recommendation, previewTier: tier.value,
       back() {
         returnToOverview();
         if (pending) void load();

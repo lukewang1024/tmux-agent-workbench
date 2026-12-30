@@ -1,5 +1,12 @@
+import { decisionForm } from './cli-interactions.js?v=WORKBENCH_CACHE_VERSION';
+import { HistoryReplay } from './history-replay.js?v=WORKBENCH_CACHE_VERSION';
+import { refreshScheduler, ViewCache, deadline } from './refresh.js?v=WORKBENCH_CACHE_VERSION';
+import { agentSections, editAgentSection } from './agent-sections.js?v=WORKBENCH_CACHE_VERSION';
+import { mountChangelog } from './changelog.js?v=WORKBENCH_CACHE_VERSION';
 import { menuAction, orderMenuActions } from './menu-order.js?v=WORKBENCH_CACHE_VERSION';
 import { chatMath } from './chat-math.js?v=WORKBENCH_CACHE_VERSION';
+import { codexGoalMatches } from './codex-dialog-match.js?v=WORKBENCH_CACHE_VERSION';
+import { chatQR, renderChatMarkdown } from './chat-qr.js?v=WORKBENCH_CACHE_VERSION';
 import { messageFilterLabels, messageFilterType, readMessageFilter, saveMessageFilter } from './message-filter.js?v=WORKBENCH_CACHE_VERSION';
 import { directionDescendants, directionForest, hasTransferredExecutor } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
 import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_VERSION';
@@ -13,7 +20,8 @@ import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VER
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatSession, sameChatTarget } from './chat-session.js?v=WORKBENCH_CACHE_VERSION';
-import { ChatState, chatFeatures, deliveryUncertain, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
+import { ChatState, chatFeatures, deliveryUncertain, isWorkbenchInbox, normalizeHistoryMessage, storedExecutorDraft, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
+import { forgetExecutorView, protectExecutorView, recoverExecutorViews } from './executor-views.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { mountFavorites } from './favorites.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
@@ -22,7 +30,7 @@ import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
 import { directionDefaultsForm } from './direction-defaults.js?v=WORKBENCH_CACHE_VERSION';
 import { dispatchForm } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
-import { activityStatus, bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { activityStatus, animateChange, bindTextareaEnter, button, glyph, make, systemMessageCard, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
 import { bindMarkdownImage, closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
@@ -31,28 +39,30 @@ import { mountRightPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
 import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
-import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
+import { mountToolDetails, paintMessageThought, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canCreateDirection, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { kanbanAssignee, kanbanBoard, kanbanCard, kanbanTaskDetails, kanbanTaskHref,
   taskAssigneeNode, taskHref, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { modelPickerOption, mountPicker } from './picker.js?v=WORKBENCH_CACHE_VERSION';
-import { mountPinOrder, placePin, sessionPinKey } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
+import { mountPinOrder, sessionPinKey } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
+import { mountPinnedLists } from './pinned-list.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
 import { completionFromHash, findCompletionAgent } from './push-route.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPushSettings } from './push-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountBrandingSettings } from './branding-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
+import { mountMachineCliDefaults } from './machine-cli-defaults.js?v=WORKBENCH_CACHE_VERSION';
 import { mountUsageSettings } from './usage-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer, observeManualScroll } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
-import { changeSelection, matchesSelection, mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
+import { changeSelection, filterSection, matchesSelection, mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTaskList, taskSortOptions } from './task-list.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSideTerminal, TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTooltips } from './tooltips.js?v=WORKBENCH_CACHE_VERSION';
 import { WorkspaceChanges } from './workspace-changes.js?v=WORKBENCH_CACHE_VERSION';
-import { mountWorkspaceLayout, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
+import { fitVisualViewport, mountWorkspaceLayout, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
 import { clearSidebarExpansion, clearWorkspaceViews, parseWorkspacePath, readSidebarExpansion,
   readWorkspaceOptions, readWorkspaceView, writeSidebarExpansion, writeWorkspaceOptions,
   writeWorkspaceView } from './workspace-route.js?v=WORKBENCH_CACHE_VERSION';
@@ -61,6 +71,7 @@ import { mountWorkspaceSearch } from './workspace-search.js?v=WORKBENCH_CACHE_VE
 const { language, messages } = WORKBENCH_LOCALE;
 const autoSizeComposer = CSS.supports('field-sizing', 'content');
 const appVersion = 'WORKBENCH_CACHE_VERSION';
+const sourceRevision = WORKBENCH_SOURCE_REVISION;
 const plurals = new Intl.PluralRules(language);
 const kanbanTime = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
 const messageTime = new Intl.DateTimeFormat(language, { timeStyle: 'short' });
@@ -100,22 +111,85 @@ const appWindowMode = window.matchMedia('(display-mode: standalone), (display-mo
 const isAppWindow = () => appWindowMode.matches || navigator.standalone === true;
 const chatInput = byId('chat-input');
 const chatForm = byId('chat-form');
-const paintChatQuestion = mountChatQuestion(byId('chat-question'), { t, openTerminal: openActiveTerminal, answer: answerChatQuestion });
+const paintChatQuestion = mountChatQuestion(byId('chat-question'), { t, openTerminal: openActiveTerminal, answer: answerChatQuestion,
+  discardReview(id) {
+    const question = chatSession.view?.transcript.question;
+    if (question?.id === id) delete question.review;
+  } });
 const chatScroll = mountScrollableContainer(byId('history'), { fadeBelow: true, followBottom: true });
+const scrollComposer = document.querySelector('.composer-wrap');
+new ResizeObserver(() => {
+  byId('history').style.setProperty('--composer-height', `${scrollComposer.offsetHeight}px`);
+}).observe(scrollComposer);
 const workspace = byId('workspace');
 const agentGroups = byId('groups');
+let closedAgentCount = 0;
+let revealKey = '';
+let filterException = '';
+function clearAgentReveal() { revealKey = filterException = ''; }
+const sidebarSections = agentSections({
+  t, root: agentGroups, onFilter: clearAgentReveal, paint: paintCollection, canWrite: () => canWrite(), mountSectionMenu,
+});
+function mountSectionMenu(row, controls, header, name, isolate, ended) {
+  const menu = itemMenu(row, (anchor, trigger) => {
+    const actions = [];
+    const run = (action) => { mainSheet.close(); action(); };
+    if (!header.disabled) {
+      const expanded = header.getAttribute('aria-expanded') === 'true';
+      actions.push(menuChoice('organize', expanded ? 'collapse-diagram' : 'expand-diagram',
+        t(expanded ? 'collapseSession' : 'expandSession', { session: name }), '', () => run(() => header.click())));
+    }
+    if (isolate) actions.push(menuChoice('organize', 'grouped-sort', t('expandOnlyGroup'), '', () => run(isolate)));
+    if (ended.length) actions.push(menuChoice('close', 'dismiss-records', t('dismissClosedAgents'),
+      t('endedRecordCount', { count: ended.length }), () => confirmDismissClosed(ended, trigger)));
+    actionSheet(name, actions, anchor, trigger);
+  }, controls);
+  menu.setAttribute('aria-label', name + ' · ' + t('moreActions'));
+}
+const agentPins = byId('agent-pins');
+const agentRows = byId('agent-rows');
 const moveSources = new WeakMap();
 const pendingAgentMoves = new Set();
 let agentDrag;
 let highlightedDirection;
-const listContent = workspace.querySelector('.list-content');
 const listScroll = new Map();
-mountScrollableContainer(listContent, { balanceInline: true });
+const agentScrollAreas = [agentGroups, agentPins];
+const taskPins = byId('task-pins');
+const listAreas = {
+  agents: agentScrollAreas, sessions: agentScrollAreas,
+  kanban: [byId('task-rows'), taskPins], favorites: [byId('favorite-rows')],
+};
+for (const [list, pins] of new Set(Object.values(listAreas))) {
+  mountScrollableContainer(list, {
+    balanceInline: true,
+    gutterSource: () => pins && list.hasAttribute('data-pin-scroll') ? pins : list,
+  });
+}
+mountPinnedLists(byId('pinned-visible-rows'), [agentPins, taskPins], revealAgentRow);
+
+// Wait for sticky heights and route scroll restoration. Never move DOM focus
+// or scroll the surrounding workspace, and consume each navigation only once.
+function revealAgentRow(pins) {
+  if (pins !== agentPins || !revealKey || route !== 'agents' || activeKey !== revealKey
+      || !agentGroups.clientHeight) return;
+  const row = agentGroups.querySelector('.record-open[aria-current="true"]')?.closest('.record-row');
+  if (!row) return;
+  const pinned = pins.contains(row);
+  const list = pinned ? pins : agentGroups;
+  const header = pinned ? row.closest('.pinned-records')?.querySelector('.subheading')
+    : row.closest('.group')?.querySelector('.group-header');
+  const area = list.getBoundingClientRect();
+  const top = area.top + (pinned ? 0 : pins.offsetHeight + pins.nextElementSibling.offsetHeight) + (header?.offsetHeight || 0);
+  const bounds = row.getBoundingClientRect();
+  if (bounds.top < top) list.scrollTop += bounds.top - top;
+  else if (bounds.bottom > area.bottom) list.scrollTop += bounds.bottom - area.bottom;
+  revealKey = '';
+}
 const workspaceLayout = mountWorkspaceLayout(workspace);
 const markdownOptions = { html: false, breaks: true, linkify: true };
 const markdown = window.markdownit(markdownOptions);
 const fileMarkdown = window.markdownit(markdownOptions);
-const chatMarkdown = window.markdownit(markdownOptions).use(chatMath, window.katex);
+const chatMarkdown = window.markdownit(markdownOptions).use(chatMath, window.katex).use(chatQR);
 const selectionMarkdown = window.markdownit(markdownOptions).use(chatMath, null);
 fileMarkdown.validateLink = (href) => markdown.validateLink(href) || (/^file:/i.test(href) && Boolean(workspaceLink(href)));
 chatMarkdown.validateLink = fileMarkdown.validateLink;
@@ -141,7 +215,7 @@ const openBrowserSignIn = macChromiumApp
   ? browserSignInLauncher(postAuth, () => checkConnection(), t('browserTabBlocked')) : null;
 const loopback = location.protocol === 'http:' && location.hostname === 'localhost';
 const connectionError = t(loopback ? 'sshTunnelUnavailable' : 'gatewayUnavailable');
-const stateNames = { idle: t('idle'), blocked: t('blocked'), working: t('working'), done: t('done'), unknown: t('unknownStatus') };
+const stateNames = { background: t('background'), idle: t('idle'), blocked: t('blocked'), working: t('working'), done: t('done'), unknown: t('unknownStatus') };
 const nodeStates = { pending: t('pending'), offline: t('offline'), online: t('online') };
 const agentProviders = {
   codex: { name: 'Codex', mark: 'chatgpt.svg' },
@@ -164,14 +238,15 @@ function agentKindName(kind) {
 const labels = { agents: t('agents'), kanban: t('tasks'), sessions: t('sessions'), favorites: t('favorites') };
 const navigationIcon = (name) => name === 'favorites' ? 'priority-sort' : name;
 const agentSortOptions = {
-  grouped: { label: 'groupBySession', icon: 'grouped-sort' },
+  grouped: { label: 'groupByTag', icon: 'grouped-sort' },
   prioritized: { label: 'prioritized', icon: 'priority-sort' },
 };
 
-const states = ['blocked', 'done', 'working', 'idle'];
+const states = ['blocked', 'done', 'working', 'background', 'idle'];
+const agentStates = [...states, 'closed'];
 const sessionStates = [...states, 'unknown'];
-const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', idle: 'accent', unknown: 'muted' };
-const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
+const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', background: 'backgroundTask', idle: 'accent', unknown: 'muted' };
+const stateAnsi = { blocked: 1, done: 4, working: 3, background: 5, idle: 2 };
 
 let signedIn = false;
 let accessRole = 'owner';
@@ -188,7 +263,7 @@ function viewFor(session) {
 }
 
 function applyAccess(session) {
-  if (!session?.authenticated) return;
+  if (session?.authenticated !== true) return;
   accessView = viewFor(session);
   accessRole = session.role || 'owner';
   const nodes = session.nodes?.slice().sort();
@@ -227,7 +302,7 @@ let reconnectWorkspace = false;
 let checkedSession = false;
 let authGeneration = 0;
 let sessionRequests = new AbortController();
-let route = 'login';
+let route = 'startup';
 let scope = 'all';
 let sharedDirections = false;
 let executorPlacements = false;
@@ -241,6 +316,10 @@ let active = null;
 let activeKey = '';
 let refreshing = 0;
 let syncing = false;
+const scheduler = refreshScheduler({
+  workspace: () => { pollCliOperation?.(); return refresh(); }, board: refreshBoard, activity: refreshActivity,
+  enabled: () => signedIn && !disconnected && accessRole === 'owner',
+});
 let installPrompt;
 let enrollment = readEnrollment();
 const historyViews = new Map();
@@ -262,11 +341,14 @@ const expandedTeams = new Set();
 const expandedSessions = new Set();
 const expandedPinnedSessions = new Set();
 const expandedSessionWindows = new Map();
-const pendingPinOrder = new Map();
 const chatState = new ChatState(() => localStorage, refreshUnsentAgents);
 const chatSession = new ChatSession();
+let archivedExecutorDraft;
 const executorViews = new Map();
+let executorRecovery;
+let executorRecoveryAt = 0;
 const chatActivityTrigger = byId('chat-activity');
+const chatTasksTrigger = byId('chat-tasks');
 const chatHeaderTerminal = byId('chat-header-terminal');
 const chatMenu = byId('chat-menu');
 const hiddenMessageTypes = readMessageFilter(() => sessionStorage);
@@ -292,7 +374,7 @@ const speedRequests = new Set();
 const chatSpeed = byId('chat-speed');
 const syncSpeedControl = bindChatSpeed(chatSpeed, changeChatSpeed);
 let displayedDraftQuote;
-const suggestionCache = new Map();
+const suggestionCache = new ViewCache();
 let suggestionIndex = 0;
 let suggestionItems = [];
 let suggestionPreview;
@@ -318,7 +400,7 @@ const favorites = mountFavorites(byId('favorite-rows'), {
   canAccess: () => signedIn && accessRole === 'owner', available: () => !disconnected,
   isActive: () => route === 'favorites',
   openEditor: (form) => showSheet(t('favoriteAddLink'), [form], {
-    anchor: createButton, trigger: createButton, presentation: mobile.matches ? 'bottom' : 'anchored',
+    anchor: createButton, trigger: createButton, adaptive: true,
   }),
   isEditorOpen: (form) => mainSheet.isOpen && mainSheet.invoker === createButton && overlay.contains(form),
   closeEditor: mainSheet.close,
@@ -326,8 +408,9 @@ const favorites = mountFavorites(byId('favorite-rows'), {
   openFavorite: (item, trigger) => rightPanel.openFavorite(item, trigger),
   activeFavorite: () => route === 'favorites' ? rightPanel?.activeFavorite() : undefined,
 });
+const chatLinkTargets = new WeakMap();
 const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast, favorites,
-  target: () => active ? chatTarget() : null,
+  target: chatLinkTarget,
   async resolveFile(target, path) {
     try {
       return await api('/api/file-preview', 'POST', { ...target, path, resolveFavorite: true });
@@ -363,12 +446,17 @@ const workspaceDetail = mountWorkspaceDetail(detailElement, { back, close: close
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
 const brandingSettings = mountBrandingSettings(settingsDialog, { api, t, canEdit: () => accessRole === 'owner' });
+const machineCliDefaults = mountMachineCliDefaults(byId('machine-cli-defaults-section'), {
+  api, t, setPicker, machines: () => machines, canEdit: () => accessRole === 'owner',
+});
 const usageSettings = mountUsageSettings(settingsDialog, {
   api, t, language, canRead: () => signedIn && localAccess, canWrite: () => localAccess && canWrite(),
 });
 const stateFilters = mountStateFilters(byId('state-filter-slot'), {
   showAll: t('showAll'),
   onChange(group, state) {
+    if (group === 'tags') return sidebarSections.change(state);
+    clearAgentReveal();
     if (group === 'machine') {
       // Translate old exclusions only when the user edits the machine filter.
       // Until then, newly discovered machines still follow the old preference.
@@ -443,6 +531,8 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
   },
   mark: ({ kind, route }) => agentTag(kind, route),
 });
+const changelog = mountChangelog(byId('changelog-dialog'), { api, t, revision: sourceRevision, canOpen: () => signedIn });
+byId('changelog-open').addEventListener('click', (event) => { appSettings.close(); changelog.open(event.currentTarget); });
 const appSettings = mountSettings(settingsDialog, {
   canOpen: () => signedIn && !disconnected,
   beforeOpen() {
@@ -451,6 +541,7 @@ const appSettings = mountSettings(settingsDialog, {
   },
   onOpen() {
     configureSettings();
+    machineCliDefaults.refresh();
     brandingSettings.refresh();
     usageSettings.open();
     if (!byId('settings-account').hidden && accessRole === 'owner') loadKeys();
@@ -505,7 +596,13 @@ function status(id, message = '') {
   element.hidden = !message;
 }
 
-function toast(message) { if (signedIn) notifications.feedback(message); }
+function toast(message, urgent = false) { if (signedIn) notifications.feedback(message, urgent === true); }
+
+function closeError(error) {
+  const reason = ['close_queue_changed', 'close_queue_pending'].includes(error.code)
+    ? t('closeQueueChanged') : error.message;
+  return t('closeFailedReason', { reason });
+}
 
 function sessionMarker(key, value) {
   try {
@@ -529,7 +626,7 @@ function readEnrollment() {
   return invite;
 }
 
-async function api(path, method = 'GET', payload = null, signal) {
+async function api(path, method = 'GET', payload = null, signal, workspaceTag) {
   const logout = path === '/api/logout';
   const authenticating = path === '/api/session' || path.startsWith('/api/auth/');
   if (disconnected) throw new Error(connectionError);
@@ -537,7 +634,8 @@ async function api(path, method = 'GET', payload = null, signal) {
     throw new DOMException('', 'AbortError');
   }
   const generation = authGeneration;
-  const timeout = AbortSignal.timeout(path.startsWith('/api/usage') ? 27_000 : 13_000);
+  const timeout = AbortSignal.timeout(path.startsWith('/api/agent-switch') ? (method === 'POST' ? 55_000 : 27_000)
+    : path.startsWith('/api/usage') ? 27_000 : path === '/api/chat-question' ? 50_000 : 13_000);
   const ensureCurrent = () => {
     signal?.throwIfAborted();
     if (!logout && generation !== authGeneration) throw new DOMException('', 'AbortError');
@@ -551,10 +649,15 @@ async function api(path, method = 'GET', payload = null, signal) {
   if (signal) signals.push(signal);
   const response = await fetch(path, {
     method,
-    headers: method === 'GET' ? (path.startsWith('/api/workspace') ? { 'x-workbench-executor-views': '1' } : undefined)
-      : { 'content-type': 'application/json' },
+    headers: {
+      ...(method !== 'GET' && { 'content-type': 'application/json' }),
+      ...(workspaceTag !== undefined && { 'x-workbench-executor-views': '2', 'x-workbench-catalog': '1',
+        ...(/^"[a-f0-9]{64}"$/.test(workspaceTag) && { 'if-none-match': workspaceTag }) }),
+      ...(/^\/api\/(?:kanban|tasks)(?:[/?]|$)/.test(path) && { 'x-workbench-task-states': '2' }),
+    },
     body: method === 'GET' ? undefined : JSON.stringify(payload || {}),
     cache: 'no-store',
+    redirect: path === '/api/session' ? 'error' : 'follow',
     signal: AbortSignal.any(signals),
   }).catch(failed);
   ensureCurrent();
@@ -562,18 +665,24 @@ async function api(path, method = 'GET', payload = null, signal) {
     if (signedIn && !logout) requirePasskey();
     throw Object.assign(new Error(t('passkeyRequired')), { status: 401 });
   }
+  const workspace = workspaceTag !== undefined && {
+    changes: response.headers.get('x-workbench-changes') === '1',
+    tag: response.headers.get('etag'), pending: response.headers.get('x-workbench-catalog-pending') === '1',
+  };
+  if (response.status === 304 && workspaceTag && workspace.tag === workspaceTag) return workspace;
   const data = await response.json().catch(() => {
     ensureCurrent();
     throw Object.assign(new Error(t('requestFailed')), { status: response.status });
   });
   ensureCurrent();
   if (!response.ok) {
-    const error = new Error(data?.error || t('requestFailed'));
+    const error = new Error(data?.code === 'kanban_cancelled_unsupported'
+      ? t('kanbanUpgradeForCancelled') : data?.error || t('requestFailed'));
     error.status = response.status;
     error.code = data?.code;
     throw error;
   }
-  return data;
+  return workspace ? { ...workspace, result: data } : data;
 }
 
 function placeConnectionOverlay() {
@@ -607,15 +716,24 @@ function setDisconnected(value) {
   if (route === 'agents' && supportsChat()) paintComposer();
 }
 
+function showStartupStatus(key) {
+  const element = byId('session-startup-status');
+  const message = t(key);
+  if (element.textContent !== message) element.textContent = message;
+}
+
 function connectionChanged({ reachable, session }) {
+  if (!session && route === 'startup') {
+    showStartupStatus(logoutPending ? 'signOutPending' : 'sessionCheckFailed');
+    byId('session-startup-retry').hidden = false;
+    return;
+  }
   if (disconnected && reachable && signedIn) reconnectWorkspace = true;
   setDisconnected(!reachable);
   if (!session) return;
   const restored = reconnectWorkspace;
   reconnectWorkspace = false;
   const direct = session.loopback === true;
-  const firstCheck = !checkedSession;
-  checkedSession = true;
   if (logoutPending) {
     if (session.authenticated && !direct) {
       void finishLogout();
@@ -623,13 +741,15 @@ function connectionChanged({ reachable, session }) {
     }
     completeLogout();
   }
+  const firstCheck = !checkedSession;
+  checkedSession = true;
   if (signedIn && session.authenticated && accessView !== viewFor(session)) {
     signedOut();
     status('login-error', t('passkeyRequired'));
     return;
   }
   if (signedIn && (!session.authenticated || direct !== directSession)) requirePasskey();
-  applyAccess(session);
+  if (signedIn) applyAccess(session);
   if (!session.authenticated) {
     if (firstCheck) {
       chatState.forget();
@@ -641,8 +761,12 @@ function connectionChanged({ reachable, session }) {
         void pushSettings.clearBrowser();
       }
     }
+    if (route === 'startup') {
+      route = 'login';
+      paint();
+    }
   } else if (!signedIn && (firstCheck || direct || browserSignInRequested)) {
-    signedOn(direct, firstCheck);
+    signedOn(session, firstCheck);
   } else if (restored && signedIn) {
     invalidateComposerFocus();
     refresh(true).then(() => {
@@ -870,7 +994,8 @@ function restoreWorkspaceView() {
   const thread = route === 'agents' ? saved.conversation?.thread : null;
   const sameThread = (item) => !thread || item.thread === thread || item.threadAlias === thread;
   let record = saved.selected && records.find((item) => recordKey(item) === saved.selected && sameThread(item));
-  if (!record && thread) {
+  const archive = !record && saved.opened && route === 'agents' && executorExitHistory(machine, saved.selected);
+  if (!record && !archive && thread) {
     const matches = records.filter((item) => item.node === node && !item.stale && !item.exited && sameThread(item));
     if (matches.length && matches.every((item) => recordKey(item) === recordKey(matches[0]))) record = matches[0];
   }
@@ -879,10 +1004,15 @@ function restoreWorkspaceView() {
   opened = Boolean(key && saved.opened);
   if (route === 'sessions' && key && saved.pane) selectedPane.set(key, saved.pane);
   pendingWorkspaceView = null;
-  paintWorkspace({ revealDirection: Boolean(key && !readSidebarExpansion(accessView)) });
+  paintWorkspace({ revealDirection: Boolean(key && (opened || !readSidebarExpansion(accessView))) });
   const terminal = route === 'agents' && restoreAgentTerminal(saved.agentTerminal);
-  writeHistoryView('replaceState', { ...historyView(Boolean(saved.up)), ...(terminal && { agentTerminal: terminal, panelOpen: true }) });
+  writeHistoryView('replaceState', { ...historyView(Boolean(saved.up)),
+    ...(terminal && { agentTerminal: terminal, panelOpen: true }),
+    ...(archive && { selected: saved.selected, conversation: saved.conversation, opened: true }) });
   paintDetailBack();
+  if (archive) openTerminatedHistory(archive, undefined, {
+    draftKey: node + '/thread/' + (thread || archive.thread), liveSelection: saved.selected,
+  });
   return true;
 }
 
@@ -904,7 +1034,7 @@ function selectWorkspaceLocation(url) {
   for (const [target, saved, valid] of [
     [selectedMachines, options.selectedMachines],
     [legacyHiddenMachines, explicitMachines ? undefined : options.hiddenMachines],
-    [selectedAgentStates, options.selectedAgentStates, states],
+    [selectedAgentStates, options.selectedAgentStates, agentStates],
     [selectedSessionStates, options.selectedSessionStates, sessionStates],
     [selectedTaskStates, options.selectedTaskStates, taskStates],
   ]) {
@@ -985,12 +1115,16 @@ function paint(workspaceOptions) {
   const previous = workspace.dataset.module;
   const taskView = route === 'kanban';
   const favoritesView = route === 'favorites';
-  if (signedIn && previous && route !== previous && !workspace.hidden) listScroll.set(previous, listContent.scrollTop);
+  if (signedIn && listAreas[previous] && route !== previous && !workspace.hidden) {
+    listScroll.set(previous, listAreas[previous].map((area) => area.scrollTop));
+  }
   app.dataset.route = route;
   workspace.dataset.module = route;
   workspace.hidden = !isAgentWorkspace() && !taskView && !favoritesView;
+  byId('session-startup').hidden = route !== 'startup';
   byId('login').hidden = route !== 'login';
   agentGroups.hidden = taskView || favoritesView;
+  if (route !== 'agents') sidebarSections.hide();
   byId('task-rows').hidden = !taskView;
   byId('favorite-rows').hidden = !favoritesView;
   if (favoritesView && previous === 'agents') rightPanel.syncTerminals('', null, []);
@@ -1020,7 +1154,10 @@ function paint(workspaceOptions) {
       }
     }
   }
-  if (route !== previous && !workspace.hidden) listContent.scrollTop = listScroll.get(route) || 0;
+  if (route !== previous && listAreas[route]) {
+    const positions = listScroll.get(route) || [];
+    listAreas[route].forEach((area, index) => { area.scrollTop = positions[index] || 0; });
+  }
   if (route !== previous) favorites.availabilityChanged();
 }
 
@@ -1030,7 +1167,13 @@ function paintHeader() {
   if (toolbar.parentElement !== parent) parent.insertBefore(toolbar, parent === app ? byId('app-body') : parent.firstChild);
   const hidden = !signedIn || (opened && mobile.matches);
   toolbar.hidden = hidden;
-  if (hidden) notifications.hide();
+  const detailNotifications = signedIn && hidden && route === 'agents';
+  const notificationTrigger = byId('notification-trigger');
+  const notificationAnchor = detailNotifications ? chatMenu : byId('kanban-trigger');
+  if (notificationTrigger.parentElement !== notificationAnchor.parentElement) {
+    notifications.hide();
+    notificationAnchor.before(notificationTrigger);
+  } else if (hidden && !detailNotifications) notifications.hide();
   byId('module-label').textContent = labels[route] || '';
   byId('workspace-actions').hidden = !signedIn;
   const favoritesView = route === 'favorites';
@@ -1145,12 +1288,24 @@ function stateToken(state, machine) {
   return 'var(--machine-' + index + '-' + state + ', ' + fallback + ')';
 }
 
+function machineStatus(machine) {
+  if (machine.state !== 'online') return nodeStates[machine.state] || t('unknownStatus');
+  if (machine.snapshotAvailable === false) return t('snapshotUnavailableLabel');
+  if (machine.catalogStale) return t('snapshotDelayed');
+  return '';
+}
+
 function recordState(item, machine) {
   if (item.terminatedAt) return { label: t('agentTerminated'), color: 'var(--muted)' };
-  if (machine.state === 'offline') return { label: t('offline'), color: 'var(--muted)' };
-  if (machine.catalogStale) return { label: t('snapshotDelayed'), color: 'var(--muted)' };
+  if (machine.state !== 'online' || machine.snapshotAvailable === false) {
+    return { label: machineStatus(machine), color: 'var(--muted)' };
+  }
   const label = item.state === 'unknown' && agentProvider(item.kind)?.observationOnly
-    ? t('providerStatusUnavailable') : directionStateName(item.state, item.blockedReason);
+    ? t('providerStatusUnavailable') : directionStateName(item.state, item.blockedReason, item.backgroundTasks);
+  if (item.stale) return { label: t('unknownStatus'), color: 'var(--muted)' };
+  if (machine.catalogStale && states.includes(item.state)) {
+    return { label: t('lastKnownAgentStatus', { status: label }), color: stateToken(item.state, machine), stale: true };
+  }
   return { label, color: stateToken(item.state, machine) };
 }
 
@@ -1162,7 +1317,7 @@ function terminalAgentColor(node, pane) {
 }
 
 function withMachine(item, machine) {
-  const title = item.manualTitle || (item.sessionRecord ? item.title : agentRoleTitle(t, item.title, agentRole(item)));
+  const title = item.organization?.title || item.manualTitle || (item.sessionRecord ? item.title : agentRoleTitle(t, item.title, agentRole(item)));
   return { ...item, title, node: machine.id, host: machine.name };
 }
 
@@ -1172,7 +1327,6 @@ function workspaceRecords(machine, targetRoute) {
 }
 
 function records(machine) {
-  const edit = pendingPinOrder.get(route + '/' + machine.id);
   if (route === 'sessions') {
     const sessions = new Map((machine.sessions || []).map((item) => [item.id, withMachine({ ...item, sessionRecord: true }, machine)]));
     const ids = machine.sidebar?.sessionRows || [...sessions.keys()];
@@ -1180,13 +1334,13 @@ function records(machine) {
       .map((item) => ({ ...item, pinOrderKey: sessionPinKey(item) }));
     return {
       rows: ids.map((id) => sessions.get(id)).filter((session) => session && matchesSelection(selectedSessionStates, session.state || 'unknown')),
-      pinned: (edit ? placePin(pinned, edit) : pinned).filter((session) => matchesSelection(selectedSessionStates, session.state || 'unknown')),
+      pinned: pinned.filter((session) => matchesSelection(selectedSessionStates, session.state || 'unknown')),
     };
   }
   const agents = new Map((machine.agents || []).map((item) => [item.id, withMachine(item, machine)]));
   const ordered = machine.pinnedAgents || [];
-  const pinned = (edit ? placePin(ordered, edit) : ordered)
-    .filter((item) => matchesSelection(selectedAgentStates, item.state)).map((item) => withMachine(item, machine));
+  const pinned = ordered
+    .filter((item) => isRevealedAgent({ agent: item, machine }) || matchesSelection(selectedAgentStates, item.state)).map((item) => withMachine(item, machine));
   const pinsById = new Map(pinned.map((item) => [item.id, item]));
   const pinnedMembers = new Map();
   const rows = [];
@@ -1199,7 +1353,7 @@ function records(machine) {
       continue;
     }
     const agent = agents.get(item.id);
-    const matching = agent && matchesSelection(selectedAgentStates, agent.state);
+    const matching = agent && (isRevealedAgent({ agent, machine }) || matchesSelection(selectedAgentStates, agent.state));
     if (!item.worker) {
       const pin = pinsById.get(item.id);
       if (pin && item.team) pin.team = item.team;
@@ -1283,6 +1437,14 @@ function paintWorkspace({ revealDirection = false } = {}) {
   active = selected === null || (route === 'sessions' && !opened) ? null : current || inbox;
   activeKey = recordKey(active);
   if (inbox) selection.set('agents', activeKey);
+  if (route !== 'agents' || (revealKey || filterException) !== activeKey) clearAgentReveal();
+  if (route === 'agents' && activeKey && (revealDirection || inbox)) {
+    revealKey = activeKey;
+    // Only bypass a filter that was already hiding this destination on open.
+    // An ordinary row must still disappear when its last draft is cleared.
+    filterException = matchesMachine(active.node) && matchesSelection(selectedAgentStates, active.state)
+      && (!onlyUnsent || matchesUnsent(active)) && sidebarSections.matches(active) ? '' : activeKey;
+  }
   if (previous !== conversationKey()) terminalView.close();
   if (!active || (opened && selection.has(route) && selection.get(route) !== activeKey)) opened = false;
   workspace.dataset.mobileView = opened ? 'detail' : 'list';
@@ -1307,7 +1469,8 @@ function paintStateFilters() {
   const sessionView = route === 'sessions';
   const nodes = scopedMachines().filter((machine) => machine.snapshotAvailable);
   const selected = sessionView ? selectedSessionStates : selectedAgentStates;
-  const entries = (sessionView ? sessionStates : states).map((state) => {
+  const entries = (sessionView ? sessionStates : agentStates).map((state) => {
+    if (state === 'closed') return { state, name: t('agentTerminated'), count: closedAgentCount, color: 'var(--muted)', selected: selected.has(state) };
     const count = nodes.reduce((sum, machine) => sum + (sessionView
       ? (machine.sessions?.filter((item) => (item.state || 'unknown') === state).length ?? 0)
       : (machine.sidebar?.stats?.find((item) => item.state === state)?.count
@@ -1332,6 +1495,7 @@ function paintStateFilters() {
       selected: onlyUnsent,
     }] });
   }
+  if (route === 'agents' && sidebarSections.group) filters.push(sidebarSections.group);
   stateFilters.render(filters);
 }
 
@@ -1352,7 +1516,7 @@ function onHold(row, activate, mouseMenu, setPressed) {
   row.addEventListener('pointerdown', (event) => {
     stop();
     held = false;
-    if (event.pointerType === 'mouse' || !event.isPrimary || event.target.closest('input, .row-action')) return;
+    if (row.hasAttribute('data-row-drag') || event.pointerType === 'mouse' || !event.isPrimary || event.target.closest('input, .row-action')) return;
     start = event;
     setPressed?.(true);
     timer = setTimeout(() => run(event), 480);
@@ -1448,11 +1612,6 @@ const closeLabels = {
   window: ['closeWindow', 'confirmWindowClose'],
   session: ['closeSession', 'confirmSessionClose'],
 };
-const closeRoleLabels = {
-  [AgentRole.Owner]: ['closeOwner', 'askCloseOwner'],
-  [AgentRole.Executor]: ['closeExecutor', 'askCloseExecutor'],
-};
-
 async function closeWorkspaceRecord(payload) {
   const agent = payload.scope === 'agent';
   const currentAgent = agent && route === 'agents' && active?.node === payload.node
@@ -1528,7 +1687,8 @@ async function showAgentClose(title, machine, payload, action, question) {
   const submit = button(label, 'secondary danger', () => {
     if (review.executorCount) return chooseExecutorDisposition(target, label, review, payload, options);
     submit.disabled = true;
-    return closeWorkspaceRecord({ ...payload, agentConfirmation: review.token });
+    return closeWorkspaceRecord({ ...payload, agentConfirmation: review.token,
+      ...(review.canForce && { forceCloseHeld: true }) });
   });
   submit.disabled = true;
   showSheet(heading, [target, details, sheetActions(cancel, submit)], options);
@@ -1537,14 +1697,29 @@ async function showAgentClose(title, machine, payload, action, question) {
   catch (error) {
     if (pending.isConnected && mainSheet.isOpen) {
       pending.classList.remove('close-agent-loading');
-      pending.textContent = error.message;
+      pending.textContent = closeError(error);
+      toast(pending.textContent, true);
     }
     return;
   }
   if (!pending.isConnected || !mainSheet.isOpen) return;
-  const warnings = { working: 'closeAgentWorking', blocked: 'closeAgentBlocked', idle: null, done: null };
+  const warnings = { background: 'closeAgentWorking', working: 'closeAgentWorking', blocked: 'closeAgentBlocked', idle: null, done: null };
   const risk = Object.hasOwn(warnings, review.state) ? warnings[review.state] : 'closeAgentChecking';
   const copy = [make('p', 'sheet-copy', t(risk || 'confirmAgentClose'))];
+  if (review.queueCount) {
+    const heading = make('p', 'sheet-copy', t(review.held ? 'closeHeldCount' : 'closePendingCount', { count: review.queueCount }));
+    const list = make('ul', 'sheet-copy close-agent-tasks');
+    for (const item of review.previews) {
+      list.append(make('li', '', item.text || t('chatIssueAttachment')));
+    }
+    copy.unshift(heading, list, make('p', 'sheet-copy', t(review.canForce ? 'closeKeepHeld' : 'closeResolveQueue')));
+    if (!review.canForce) {
+      details.replaceChildren(...copy);
+      submit.remove();
+      return;
+    }
+    submit.textContent = t('forceCloseHeld');
+  }
   if (review.taskCount === undefined) copy.push(make('p', 'sheet-copy', t('closeAgentTasksUnavailable')));
   if (review.taskCount > 0) {
     const heading = make('p', 'sheet-copy', t('closeAgentUnfinishedTasks', { count: review.taskCount }));
@@ -1615,17 +1790,178 @@ function confirmClose(title, machine, payload, { direction = false, plan = null 
   cancel.focus();
 }
 
-function closeChoice(title, machine, payload, allowed, { exited = false, direction = false, role } = {}) {
-  const [action, question] = payload.scope === 'agent' ? (closeRoleLabels[role] || ['closeAgent', 'askCloseAgent'])
-    : closeLabels[payload.scope];
-  const row = choice(t(action),
+const browserDraftReasons = {
+  draft: 'executorCloseBrowserDraft',
+  unsaved: 'executorForceUnsavedBrowserDraft',
+  viewing: 'executorCloseBrowserViewing',
+  busy: 'executorCloseBrowserBusy',
+  unverified: 'executorCloseBrowserUnverified',
+  terminal: 'executorCloseTerminalViewing',
+};
+
+const executorCompanionLabels = {
+  'botmux-mcp': 'BotMux MCP',
+  'playwright-mcp': 'Playwright MCP',
+  'codex-code-mode': 'Codex Code Mode',
+};
+
+const executorForceReasons = {
+  executor_force_other_processes: 'executorForceOtherProcesses',
+  executor_force_queued: 'executorForceQueued',
+  executor_force_subagent: 'executorForceSubagent',
+};
+
+async function showProtectedExecutorClose(title, machine, payload, item) {
+  const options = { anchor: mainSheet.anchor, trigger: mainSheet.invoker };
+  const target = make('p', 'sheet-target', title + ' · ' + machine);
+  const details = make('div', 'close-agent-review');
+  const status = make('p', 'sheet-copy', t('checkingAgentClose'));
+  status.setAttribute('role', 'status');
+  details.append(status);
+  const cancel = button(t('cancel'), 'secondary', closeSheet);
+  showSheet(t('askCloseAgent'), [target, details, sheetActions(cancel)], options);
+  cancel.focus();
+  const keys = executorDraftKeys({ ...item, node: payload.node });
+  const currentView = () => {
+    const view = chatSession.view;
+    return view?.executorView && view.target.agent === item.id && view.target.pane === item.pane.key ? view : null;
+  };
+  const localBlocker = () => {
+    const view = currentView();
+    const evidence = view ? executorDraftEvidence(view) : localExecutorDraft(keys);
+    if (evidence === 'busy' || (view && (chatSession.busyFor(view) || composerImages.pending(view.key)))
+        || keys.some((key) => chatState.deliveries(key).some(({ state }) => state !== 'failed'))) return 'busy';
+    if (evidence === 'draft' || evidence === 'unsaved') return evidence;
+    if (keys.some((key) => chatState.draftVersion(key) || chatState.settings(key).pending)) return 'unsaved';
+  };
+  const retry = () => button(t('executorCloseReviewAgain'), 'secondary',
+    () => showProtectedExecutorClose(title, machine, payload, item));
+  let preview;
+  let localReason;
+  try {
+    const registration = currentView()?.executorView;
+    if (registration) await Promise.all([registration.job, registration.reporting]);
+    localReason = localBlocker();
+    if (localReason === 'draft' && registration?.ready && !registration.closed) {
+      await sendExecutorView({ ...registration.input, hold: true, report: true, evidence: 'draft' });
+    }
+    preview = await api('/api/executor-close-review', 'POST', {
+      ...payload, view: registration?.input.view, forceReview: true, ...(localReason === 'draft' && { savedBrowserDraft: true }),
+    });
+  } catch (error) {
+    if (status.isConnected) {
+      status.textContent = error.message;
+      cancel.parentElement.append(retry());
+    }
+    return;
+  }
+  if (!status.isConnected || !mainSheet.isOpen) return;
+  const reasons = preview.blockers.filter((reason) => !(preview.force && reason === 'draft'));
+  if (localReason && !(preview.force && localReason === 'draft')) reasons.push(localReason);
+  status.textContent = reasons.length ? '' : t('executorCloseReviewClear');
+  if (reasons.length) {
+    const list = make('ul', 'sheet-copy close-agent-tasks');
+    for (const reason of new Set(reasons)) list.append(make('li', '', t(browserDraftReasons[reason])));
+    details.append(list);
+    cancel.parentElement.append(retry());
+    return;
+  }
+  const close = async (submit, forceConfirmation) => {
+    submit.disabled = true;
+    const view = currentView();
+    const registration = view?.executorView;
+    if (registration) {
+      registration.paused = true;
+      paintComposer();
+    }
+    let requested = false;
+    try {
+      if (registration) await Promise.all([registration.job, registration.reporting]);
+      const reason = localBlocker();
+      if (reason && !(forceConfirmation && reason === 'draft' && localReason === 'draft')) {
+        throw new Error(t(browserDraftReasons[reason]));
+      }
+      if (registration && !registration.closed) {
+        await sendExecutorView({ ...registration.input, hold: true, report: true, evidence: reason === 'draft' ? 'draft' : 'paused' });
+      }
+      const result = await api('/api/close', 'POST', { ...payload, inactiveOnly: true, forceConfirmation });
+      requested = true;
+      if (details.isConnected && mainSheet.isOpen) closeSheet();
+      if (result.status === 'waiting-exit') toast(t('executorCloseWaitingExit'));
+      await refresh(true);
+    } catch (error) {
+      status.textContent = error.message;
+      submit.replaceWith(retry());
+    } finally {
+      if (!requested && registration && !registration.closed && chatSession.view === view) {
+        registration.paused = false;
+        registration.reportAt = 0;
+        guardExecutorView(view);
+        paintComposer();
+      }
+    }
+  };
+  if (preview.forceIssue) {
+    const label = executorForceReasons[preview.forceIssueCode];
+    status.textContent = label ? t(label) : preview.forceIssue;
+    cancel.parentElement.append(retry());
+    return;
+  }
+  if (preview.force) {
+    const { confirmation, processes, otherPaneCount, thread, terminal, goalPending, tasks, browserDrafts } = preview.force;
+    status.textContent = t(thread === 'unloaded' ? 'executorCloseUnverified' : 'executorForceAvailable');
+    cancel.parentElement.append(button(t('forceQuitExecutor'), 'secondary danger', () => {
+      const keep = button(t('cancel'), 'secondary', closeSheet);
+      const submit = button(t('forceQuitExecutor'), 'secondary danger', () => close(submit, confirmation));
+      const names = make('ul', 'sheet-copy close-agent-tasks');
+      for (const { kind, name } of processes) {
+        names.append(make('li', '', kind === 'work'
+          ? t('executorForceChildProcess', { name }) : executorCompanionLabels[kind] || kind));
+      }
+      status.textContent = '';
+      const impact = [make('p', 'sheet-copy', t('executorForceConsequences'))];
+      impact.push(make('p', 'sheet-copy', t('executorForceLocalQueue')));
+      if (processes.length) impact.push(names);
+      if (thread === 'unloaded') impact.push(make('p', 'sheet-copy', t('executorForceThreadUnloaded')));
+      if (thread === 'active') impact.push(make('p', 'sheet-copy', t('executorForceRunningTurn')));
+      if (goalPending) impact.push(make('p', 'sheet-copy', t('executorForceGoal')));
+      if (tasks.length) {
+        impact.push(make('p', 'sheet-copy', t('executorForceTasks')));
+        const cards = make('ul', 'sheet-copy close-agent-tasks');
+        for (const task of tasks) {
+          cards.append(make('li', '', '#' + task.task + ' ' + task.title + ' · ' + taskStateLabel(t, task.state)));
+        }
+        impact.push(cards);
+      }
+      if (terminal === 'draft') impact.push(make('p', 'sheet-copy', t('executorForceTerminalDraft')));
+      else if (terminal === 'obscured') impact.push(make('p', 'sheet-copy', t('executorForceUnverifiedTerminalDraft')));
+      if (browserDrafts || localReason === 'draft') impact.push(make('p', 'sheet-copy', t('executorForceSavedBrowserDraft')));
+      if (otherPaneCount) impact.push(make('p', 'sheet-copy', t('executorForceOtherPanes', { count: otherPaneCount })));
+      details.replaceChildren(...impact, status);
+      showSheet(t('askForceQuitExecutor'), [target, details, sheetActions(keep, submit)], options);
+      keep.focus();
+    }));
+    return;
+  }
+  if (!preview.review) {
+    status.textContent = t('executorForceUnavailable');
+    cancel.parentElement.append(retry());
+    return;
+  }
+  const submit = button(t('closeAgent'), 'secondary danger', () => close(submit));
+  cancel.parentElement.append(submit);
+}
+
+function closeChoice(title, machine, payload, allowed, { exited = false, direction = false, protectedExecutor } = {}) {
+  const [action, question] = payload.scope === 'agent' ? ['closeAgent', 'askCloseAgent'] : closeLabels[payload.scope];
+  const row = menuChoice('close', 'close', t(action),
     allowed ? '' : t(exited ? 'agentExited' : 'closeIdleOnly'),
-    () => payload.scope === 'agent' ? showAgentClose(title, machine, payload, action, question)
+    () => protectedExecutor ? showProtectedExecutorClose(title, machine, payload, protectedExecutor)
+      : payload.scope === 'agent' ? showAgentClose(title, machine, payload, action, question)
       : confirmClose(title, machine, payload, { direction }));
-  row.prepend(glyph('close'));
   row.classList.add('danger');
   row.disabled = !allowed;
-  return menuAction(row, 'close');
+  return row;
 }
 
 function moveDestinations(item, machine) {
@@ -1718,6 +2054,39 @@ async function dismissTerminated(item, machine, cascade) {
   }
 }
 
+function confirmDismissClosed(entries, trigger) {
+  const byNode = new Map();
+  for (const { agent, machine } of entries) {
+    if (!byNode.has(machine.id)) byNode.set(machine.id, []);
+    byNode.get(machine.id).push({ id: agent.thread || agent.rosterThread || agent.id, at: agent.terminatedAt });
+  }
+  const heading = t('dismissClosedAgents');
+  const submit = button(heading, 'primary', async () => {
+    submit.disabled = true;
+    let dismissed = 0, skipped = 0;
+    try {
+      for (const [node, list] of byNode) {
+        for (let start = 0; start < list.length; start += 200) {
+          const records = list.slice(start, start + 200);
+          const result = await api('/api/direction-roster/dismiss-ended', 'POST', { node, records });
+          dismissed += result.dismissed;
+          skipped += result.skipped;
+        }
+      }
+      if (submit.isConnected) closeSheet();
+      toast(skipped ? t('dismissEndedRecordsPartial', { dismissed, skipped })
+        : dismissed ? t('dismissEndedRecordsDone', { count: dismissed }) : t('dismissEndedRecordsEmpty'));
+    } catch (error) {
+      submit.disabled = false;
+      toast(error.message);
+    } finally {
+      await refresh(true);
+    }
+  });
+  showSheet(heading, [make('p', 'sheet-copy', t('dismissClosedConfirm', { count: entries.length })),
+    sheetActions(button(t('cancel'), 'secondary', closeSheet), submit)], { trigger, adaptive: true });
+}
+
 async function dismissEndedRecords(item, machine) {
   closeSheet();
   try {
@@ -1735,14 +2104,20 @@ async function dismissEndedRecords(item, machine) {
 
 function applyMessageFilter(element, row) {
   element.dataset.messageFilterType = messageFilterType(row);
+  const wasHidden = element.hidden;
   element.hidden = hiddenMessageTypes.has(element.dataset.messageFilterType);
+  return wasHidden !== element.hidden;
 }
 
 function refreshMessageFilter() {
   for (const element of document.querySelectorAll('[data-message-filter-type]')) {
     element.hidden = hiddenMessageTypes.has(element.dataset.messageFilterType);
   }
-  if (chatSession.transcript) syncTurnTimings(chatSession.transcript);
+  const target = chatSession.transcript;
+  if (target) {
+    syncTurnTimings(target);
+    syncMessageFolds(target);
+  }
   for (const input of document.querySelectorAll('[data-message-filter-option]')) {
     input.setAttribute('aria-checked', String(!hiddenMessageTypes.has(input.dataset.messageFilterOption)));
   }
@@ -1775,8 +2150,6 @@ function bindMessageFilter(trigger) {
 }
 
 function messageFilterOptions() {
-  const options = make('div', 'filter-section message-filter-options');
-  const header = make('div', 'filter-section-header');
   const showAll = button(t('showAll'), 'filter-reset', () => {
     hiddenMessageTypes.clear();
     saveMessageFilter(() => sessionStorage, hiddenMessageTypes);
@@ -1786,8 +2159,8 @@ function messageFilterOptions() {
   showAll.hidden = hiddenMessageTypes.size === 0;
   const resetSlot = make('span', 'message-filter-reset-slot');
   resetSlot.append(showAll);
-  header.append(make('div', 'subheading', t('messageFilterShow')), resetSlot);
-  options.append(header);
+  const options = filterSection(t('messageFilterShow'), resetSlot);
+  options.classList.add('message-filter-options');
   for (const [type, label] of Object.entries(messageFilterLabels)) {
     const input = button('', 'sheet-row filter-option message-filter-option', () => {
       if (hiddenMessageTypes.has(type)) hiddenMessageTypes.delete(type);
@@ -1804,7 +2177,34 @@ function messageFilterOptions() {
   return options;
 }
 
-function openTerminatedHistory(item, trigger) {
+function executorExitHistory(machine, selected, title) {
+  if (!selected || machine?.state !== 'online' || !machine.snapshotAvailable || machine.catalogStale) return null;
+  const exit = machine.executorExits?.find(({ agent, pane }) => [machine.id, agent, pane].join('/') === selected);
+  if (!exit) return null;
+  const ended = machine.terminatedAgents?.find(({ id }) => id === exit.agent);
+  return ended ? withMachine(ended, machine) : { node: machine.id, thread: exit.thread, task: exit.task,
+    title: title || t('archivedAgent') };
+}
+
+function paintArchivedExecutorDraft() {
+  const recovery = archivedExecutorDraft;
+  if (!recovery?.region.isConnected) return;
+  const draft = chatState.draftVersion(recovery.key);
+  recovery.region.hidden = !draft;
+  if (recovery.draft === draft) return;
+  recovery.draft = draft;
+  const text = draft ? quotedPrompt(draft.text, draft.quote) : '';
+  recovery.text.value = text;
+  recovery.text.hidden = !text;
+  recovery.images.replaceChildren(...(draft?.images || []).map(({ mime, content }) => {
+    const image = make('img', 'chat-image');
+    image.alt = t('attachImages');
+    image.src = 'data:' + mime + ';base64,' + content;
+    return bindMarkdownImage(image, t);
+  }));
+}
+
+function openTerminatedHistory(item, trigger, { draftKey = conversationKey(item), liveSelection } = {}) {
   const transcript = make('div', 'archived-transcript');
   const status = make('p', 'sheet-copy');
   status.setAttribute('role', 'status');
@@ -1821,7 +2221,19 @@ function openTerminatedHistory(item, trigger) {
   filter.append(glyph('filter'));
   paintMessageFilterTrigger(filter);
   bindMessageFilter(filter);
-  showSheet(item.title, [make('p', 'sheet-copy', t('terminatedHistory')), filter, status, older, transcript], { trigger, wide: true });
+  const draft = canWrite() && item.thread && draftKey && make('section', 'archived-executor-draft');
+  if (draft) {
+    draft.setAttribute('aria-label', t('executorClosedDraft'));
+    const text = make('textarea');
+    text.readOnly = true;
+    text.setAttribute('aria-label', t('executorClosedDraft'));
+    const images = make('div');
+    draft.append(make('p', 'sheet-copy', t('executorClosedDraft')), text, images);
+    archivedExecutorDraft = { region: draft, key: draftKey, text, images, liveSelection };
+  }
+  showSheet(item.title, [make('p', 'sheet-copy', t('terminatedHistory')), ...(draft ? [draft] : []),
+    filter, status, older, transcript], { trigger, wide: true });
+  paintArchivedExecutorDraft();
   void load();
 
   async function load() {
@@ -1838,7 +2250,7 @@ function openTerminatedHistory(item, trigger) {
       if (!transcript.isConnected) return;
       const rows = page.messages.map((message) => {
         const record = normalizeHistoryMessage(message);
-        const { role, text, time, images, id, tools, skills } = record;
+        const { role, text, time, images, id, thought, tools, skills } = record;
         const skillLinks = skills && historySkillLinks(skills, id, context, trigger);
         if (role === 'skill') return skillLinks;
         const notice = workbenchMessage(record, null, [], t);
@@ -1853,8 +2265,9 @@ function openTerminatedHistory(item, trigger) {
         const clock = messageClock(time);
         if (clock) heading.append(' · ', clock);
         const content = make('div', 'markdown');
-        renderMarkdownContent(content, chatMarkdown.render(text || ''), t);
+        renderChatMarkdown(content, chatMarkdown, text || '', t);
         row.append(heading, content);
+        if (thought) paintMessageThought(row, record, content, t);
         for (let index = 0; Number.isSafeInteger(images) && index < Math.min(images, 32); index++) {
           const image = make('img', 'chat-image');
           image.alt = t('attachImages');
@@ -1945,17 +2358,123 @@ function agentRenameReason(item, machine) {
   return '';
 }
 
-function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTerminal = true, includeFilter = false } = {}) {
+let pollCliOperation;
+function showCliPanel(item, trigger) {
+  const target = chatTarget(item);
+  const title = agentKindName(item.kind) + ' · ' + t('cliControls');
+  const panel = make('div', 'cli-fields');
+  const status = make('p', 'sheet-note', t('cliChecking'));
+  panel.append(status);
+  showSheet(title, [panel], { trigger, adaptive: true });
+  const current = () => panel.isConnected && byId('overlay').open && accessRole === 'owner' && !disconnected;
+  const call = (operation, fields = {}) => api('/api/cli-lifecycle', 'POST', { ...target, operation, ...fields });
+  const failed = () => { if (current()) panel.replaceChildren(make('p', 'sheet-note', t('cliUnavailable'))); };
+  const render = (info) => {
+    if (!current()) return;
+    const capabilities = info.capabilities;
+    const badges = make('div', 'cli-badges');
+    for (const key of ['images', 'queue', 'stop', 'steering', 'questions', 'model', 'permission', 'speed', 'commands', 'resume']) {
+      if (capabilities[key]) badges.append(make('span', '', t('cliFeature_' + key)));
+    }
+    const version = make('strong', '', info.command + ' ' + (info.version || t('cliUnknown')));
+    const detail = make('p', 'sheet-note', t('cliScope', { host: item.host || item.node, transport: capabilities.transport }));
+    const parts = [version, detail, badges, make('small', 'sheet-note', t('cliScopeNote'))];
+    if (info.auth) parts.push(make('p', '', t('cliAccount_' + info.auth)));
+    if (info.startupUpdate) parts.push(make('p', 'sheet-note', t('cliStartupUpdate')));
+    if (info.updateOnIdle) parts.push(make('p', 'sheet-note', t('cliIdleUpdate')));
+    if (info.busy) parts.push(make('p', 'sheet-note', t('cliRunning')));
+    const run = async (operation) => {
+      if (!current()) return;
+      const message = make('p', 'sheet-note', t('cliRunning'));
+      panel.replaceChildren(version, detail, message);
+      try {
+        const { job } = await call(operation, { ticket: info.ticket });
+        let loading = false;
+        const poll = async () => {
+          if (!current()) { if (pollCliOperation === poll) pollCliOperation = undefined; return; }
+          if (loading) return;
+          loading = true;
+          try {
+            const result = await call('poll', { job });
+            if (!current() || pollCliOperation !== poll) return;
+            if (['authorization', 'device'].includes(result.phase) && !panel.querySelector('a')) {
+              const device = result.phase === 'device';
+              const link = make('a', 'primary', t(info.command === 'codex' ? 'cliOpenLogin' : 'cliBrowserLogin'));
+              const url = new URL(info.command === 'codex' ? 'https://auth.openai.com/codex/device' : result.link);
+              const trusted = { traex: info.traexLoginHosts || [], codex: ['auth.openai.com'], agy: ['accounts.google.com'],
+                claude: ['claude.ai', 'platform.claude.com', 'console.anthropic.com'] };
+              if (url.protocol !== 'https:' || url.username || url.password || url.port
+                  || !trusted[info.command]?.includes(url.hostname)) throw new Error();
+              link.href = url.href;
+              link.target = '_blank';
+              link.rel = 'noopener noreferrer';
+              const cancel = button(t('cancel'), 'secondary', () => {
+                pollCliOperation = undefined;
+                panel.replaceChildren(message);
+                call('cancel', { job }).then(() => { if (current()) closeSheet(); }, failed);
+              });
+              if (device) {
+                panel.replaceChildren(version, detail, ...(result.code ? [make('p', '', t('cliDeviceNotice')), make('code', '', result.code)] : []), link, cancel);
+              } else {
+                const field = make('input', 'text-field');
+                field.type = 'password';
+                field.autocomplete = 'off';
+                field.maxLength = 2048;
+                field.placeholder = t('cliAuthorization');
+                field.setAttribute('aria-label', field.placeholder);
+                const submit = button(t('cliSubmitCode'), 'primary', async () => {
+                  if (!current() || submit.disabled || pollCliOperation !== poll) return;
+                  const answer = field.value.trim();
+                  if (!/^[A-Za-z0-9._~+#/=:-]{4,2048}$/.test(answer)) return field.focus();
+                  field.value = '';
+                  submit.disabled = true;
+                  panel.replaceChildren(version, detail, message, cancel);
+                  try { await call('authorize', { job, answer }); } catch { failed(); }
+                });
+                panel.replaceChildren(version, detail, link, make('p', '', t('cliCodeHelp')), field, sheetActions(cancel, submit));
+              }
+            }
+            if (['finished', 'failed'].includes(result.phase)) {
+              pollCliOperation = undefined;
+              panel.replaceChildren(make('p', '', t(result.phase === 'finished' ? 'cliFinished' : 'cliUnavailable')),
+                button(t('cliRecheck'), 'secondary', () => call('inspect').then(render, failed)));
+            }
+          } catch { if (pollCliOperation === poll) { pollCliOperation = undefined; failed(); } }
+          finally { loading = false; }
+        };
+        if (current()) { pollCliOperation = poll; void poll(); }
+      } catch { failed(); }
+    };
+    for (const operation of ['login', 'update']) {
+      if (!info[operation]) continue;
+      const codex = info.command === 'codex';
+      const sso = info.command === 'traex';
+      parts.push(button(t(operation === 'login' ? (codex ? 'cliLogin' : sso ? 'cliSso' : 'cliSignIn') : 'cliUpdate'), 'secondary', () => {
+        panel.replaceChildren(version, detail, make('p', '', t(operation === 'login' ? (codex ? 'cliLoginConfirm' : sso ? 'cliSsoConfirm' : 'cliSignInConfirm') : 'cliUpdateConfirm')),
+          sheetActions(button(t('cancel'), 'secondary', () => render(info)),
+            button(t('pickerConfirm'), 'primary', () => run(operation))));
+      }));
+    }
+    panel.replaceChildren(...parts);
+  };
+  call('inspect').then(render, failed);
+}
+
+function showRecordMenu(item, machine, pinned, anchor, trigger,
+  { includeTerminal = true, includeSideTerminal = false, includeFilter = false, listMenu = false } = {}) {
   const session = item.sessionRecord;
-  const title = item.manualTitle || (item.worker?.direction ? item.worker.title : item.worker?.name || item.title);
+  const title = item.organization?.title || item.manualTitle || (item.worker?.direction ? item.worker.title : item.worker?.name || item.title);
   const actions = [];
-  if (!session && item.direction && agentRole(item)) {
+  if (item.chat && !session && !item.terminatedAt && !item.exited && !item.stale && item.pane?.key
+      && machine.state === 'online' && accessRole === 'owner' && item.chatFeatures?.cliLifecycle) {
+    actions.push(menuChoice('access', 'settings', t('cliControls'), agentKindName(item.kind), () => showCliPanel(item, trigger)));
+  }
+  if (!session && !item.terminatedAt && !item.exited && item.direction && agentRole(item)) {
     const reason = agentRenameReason(item, machine);
     const label = t('renameAgent');
-    const rename = menuAction(choice(label, reason && t(reason), () => {
+    const rename = menuChoice('rename', 'edit', label, reason && t(reason), () => {
       if (!reason) showAgentRename(item, machine, title, trigger);
-    }), 'rename');
-    rename.prepend(glyph('edit'));
+    });
     if (reason) {
       const detail = rename.querySelector('small');
       detail.id = 'agent-rename-reason';
@@ -1967,30 +2486,37 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
     }
     actions.push(rename);
   }
+  if (!session && item.organization?.key && accessRole === 'owner') {
+    const suggested = item.organization.automaticGroup;
+    const hint = suggested && suggested !== item.organization.group ? t('suggestedFolder', { folder: suggested }) : '';
+    actions.push(menuChoice('organize', 'grouped-sort', t('organizeAgent'), hint, () => editAgentSection({
+      info: item.organization, t, showSheet, trigger, close: mainSheet.close,
+      async save(value) {
+        await api('/api/agents/organization', 'POST', value);
+        await refresh(true);
+      },
+    })));
+  }
   let dismissRecords;
   if (canWrite() && sharedDirections && !session && item.direction && isDirectionOwner(item)) {
     const ended = machine.endedDirectionCounts?.[item.id];
     if (Number.isSafeInteger(ended) && ended > 0) {
-      dismissRecords = choice(t('dismissEndedRecords'), t('endedRecordCount', { count: ended }),
+      dismissRecords = menuChoice('close', 'dismiss-records', t('dismissEndedRecords'), t('endedRecordCount', { count: ended }),
         () => dismissEndedRecords(item, machine));
-      menuAction(dismissRecords, 'close');
-      dismissRecords.prepend(glyph('dismiss-records'));
     }
   }
   if (item.terminatedAt) {
     if (canWrite()) {
       const count = item.expert ? stoppedDescendantCount(item, machine) : 0;
-      actions.push(menuAction(choice(t('dismissTerminatedAgent'), '', () => dismissTerminated(item, machine, count)), 'close'));
+      actions.push(menuChoice('close', 'dismiss-records', t('dismissTerminatedAgent'), '',
+        () => dismissTerminated(item, machine, count)));
       if (dismissRecords) actions.push(dismissRecords);
     }
     if (actions.length) actionSheet(title, actions, anchor, trigger);
     return;
   }
   if (canWrite() && session && item.pane && machine.state === 'online') {
-    const create = choice(t('newTerminal'), '', () => shellSheet(item, trigger));
-    menuAction(create, 'add');
-    create.prepend(glyph('plus'));
-    actions.push(create);
+    actions.push(menuChoice('add', 'plus', t('newTerminal'), '', () => shellSheet(item, trigger)));
   }
   const closeKey = item.closeKey || item.pane?.key;
   if (canWrite() && session && closeKey && machine.state === 'online' && typeof item.canClose === 'boolean') {
@@ -2003,72 +2529,353 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
       ? { node: machine.id, scope: 'agent', agent: owner.id, pane: owner.pane.key }
       : { node: machine.id, scope: 'session', session: item.id, pane: closeKey };
     actions.push(closeChoice(title, machine.name, payload, directionOnly ? owner.canClose : item.canClose,
-      { direction: Boolean(owner), role: directionOnly ? AgentRole.Owner : undefined }));
+      { direction: Boolean(owner) }));
   }
   if (!session && item.pane && !item.exited) {
     const direction = canWrite() && !item.stale && item.direction && isDirectionOwner(item)
       && subdirectionLocation({ node: machine.id, session: item.pane.session, direction: item.direction },
         { agent: item.id, pane: item.pane.key });
     if (direction) {
-      const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(direction, trigger));
-      menuAction(add, 'add');
-      add.prepend(glyph('plus'));
-      actions.push(add);
+      actions.push(menuChoice('add', 'plus', t('addSubdirection'), '', () => showSubdirectionForm(direction, trigger)));
       if (accessRole === 'owner') {
-        const defaults = menuAction(choice(t('executorDefaults'), '', () => showDirectionExecutorDefaults(direction, trigger)), 'organize');
-        defaults.prepend(glyph('settings'));
-        actions.push(defaults);
+        actions.push(menuChoice('organize', 'settings', t('executorDefaults'), '',
+          () => showDirectionExecutorDefaults(direction, trigger)));
       }
     }
     if (includeTerminal) {
       const agentTerminal = item.kind !== 'shell';
-      const terminal = choice(t(agentTerminal ? 'agentTerminal' : 'openTerminal'), '', () =>
+      const terminal = menuChoice(agentTerminal ? 'agentTerminal' : 'access', 'terminal',
+        t(agentTerminal ? 'agentTerminal' : 'openTerminal'), '', () =>
         openPaneTerminal(machine.id, item.pane, { takeInput: item.state === 'blocked', title, trigger, agentTerminal }));
-      menuAction(terminal, agentTerminal ? 'agentTerminal' : 'access');
-      terminal.prepend(glyph('terminal'));
       terminal.disabled = disconnected || machine.state !== 'online';
       actions.push(terminal);
     }
+  }
+  if (includeSideTerminal && item.chat && item.pane && !item.exited) {
+    const sideTerminal = menuChoice('access', 'terminal', t('sideShellOpen'), '', () => openSideTerminal(item, trigger));
+    const pending = sideTerminalPending.get(activeKey);
+    if (pending) {
+      sideTerminal.disabled = true;
+      pending.button = sideTerminal;
+    }
+    actions.push(sideTerminal);
   }
   if (canWrite() && machine.sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction)) {
     const target = session ? item.id : item.pane.window;
     const assistant = !session && machine.pinnedAgents?.some((card) => card.pane?.window === target && card.assistant);
     const payload = { node: machine.id, scope: session ? 'session' : 'agent', target, pane: item.pane.key, pinned: !pinned };
-    const pin = choice(t(pinned ? 'unpin' : 'pin'), assistant ? t('assistantPinned') : '', async () => {
+    const pin = menuChoice('pin', 'pin', t(pinned ? 'unpin' : 'pin'), assistant ? t('assistantPinned') : '', async () => {
       if (workspaceChanges.pinPending(payload)) return;
       closeSheet();
       await changeWorkspace('pin', payload);
     });
-    menuAction(pin, 'pin');
-    pin.prepend(glyph('pin'));
     pin.disabled = Boolean(assistant) || workspaceChanges.pinPending(payload);
     actions.push(pin);
   }
   let closeAgent;
   if (canWrite() && !session && item.pane && item.kind !== 'shell') {
+    if (listMenu && accessRole === 'owner' && !item.exited && !item.stale && !item.pane.teamPane
+        && !item.pane.directionSubowner && item.direction && agentProvider(item.kind)) {
+      const switchAgent = menuChoice('organize', 'sessions', t('codingAgentSwitch'), '',
+        () => showCodingAgentSwitch(item, machine, trigger));
+      switchAgent.disabled = disconnected || machine.state !== 'online';
+      actions.push(switchAgent);
+    }
     if (moveDestinations(item, machine).length) {
-      const move = choice(t('moveAgent'), '', () => showMoveDestinations(item, machine, title, anchor, trigger));
-      menuAction(move, 'organize');
-      move.prepend(glyph('sessions'));
+      const move = menuChoice('organize', 'sessions', t('moveAgent'), '',
+        () => showMoveDestinations(item, machine, title, anchor, trigger));
       move.disabled = pendingAgentMoves.has(recordKey(item));
       actions.push(move);
     }
     const payload = { node: machine.id, scope: 'agent', agent: item.id, pane: item.pane.key, window: item.pane.window };
-    closeAgent = closeChoice(title, machine.name, payload, item.canClose, { exited: item.exited, role: agentRole(item) });
+    const protectedExecutor = item.executorDraftReview && accessRole === 'owner'
+      && directionAssignments.some((entry) => entry.executorNode === machine.id && entry.task
+        && entry.executorThread === (item.taskThread || item.thread));
+    closeAgent = closeChoice(title, machine.name, payload, item.canClose, { exited: item.exited,
+      ...(protectedExecutor && { protectedExecutor: item }) });
   }
   if (includeFilter) {
-    const filter = choice(hiddenMessageTypes.size ? `${t('messageFilterButton')} (${hiddenMessageTypes.size})` : t('messageFilterButton'), '', () => {
+    const label = hiddenMessageTypes.size ? `${t('messageFilterButton')} (${hiddenMessageTypes.size})` : t('messageFilterButton');
+    const filter = menuChoice('filter', 'filter', label, '', () => {
       closeSheet();
       byId('message-filter-options').replaceChildren(messageFilterOptions());
       messageFilterSheet.open({ anchor: trigger, trigger, menu: true, adaptive: true });
     });
-    menuAction(filter, 'filter');
-    filter.prepend(glyph('filter'));
     actions.push(filter);
   }
   if (dismissRecords) actions.push(dismissRecords);
   if (closeAgent) actions.push(closeAgent);
   if (actions.length) actionSheet(title, actions, anchor, trigger);
+}
+
+async function showCodingAgentSwitch(item, machine, trigger) {
+  const identity = { node: machine.id, agent: item.id, pane: item.pane.key };
+  const summaryKey = codingAgentHandoffKey(identity) + '/before-switch';
+  const form = make('form', 'workspace-form');
+  const context = make('p', 'sheet-copy', t('codingAgentSwitchContext', { node: machine.name }));
+  const picker = make('button', 'picker-button');
+  const modelInput = make('input');
+  modelInput.type = 'text';
+  modelInput.maxLength = 128;
+  modelInput.placeholder = t('codingAgentSwitchModelPlaceholder');
+  const modelLabel = make('label', '', t('codingAgentSwitchModel'));
+  modelLabel.append(modelInput);
+  modelLabel.hidden = true;
+  const currentLabel = agentKindName(item.kind) || t('codingAgentSwitchTarget');
+  const pickerSettings = { selectFirst: false, wrap: true };
+  setPicker(picker, t('codingAgentSwitchTarget'), [], '', null, { ...pickerSettings, placeholder: currentLabel });
+  const summary = make('textarea', 'scrollable');
+  summary.rows = 4;
+  summary.value = chatState.draft(summaryKey);
+  summary.setAttribute('aria-describedby', 'agent-switch-summary-hint');
+  const label = make('label', '', t('codingAgentSwitchSummary'));
+  label.append(summary);
+  const hint = make('p', 'sheet-note', t('codingAgentSwitchSummaryHint'));
+  hint.id = 'agent-switch-summary-hint';
+  const writeSummary = () => {
+    chatState.saveDraft(summaryKey, summary.value);
+    template.disabled = Boolean(summary.value.trim());
+  };
+  const template = button(t('codingAgentSwitchTemplate'), 'plain', () => {
+    summary.value = t('codingAgentSwitchTemplateText');
+    writeSummary();
+    summary.focus();
+    summary.setSelectionRange(0, 0);
+  });
+  template.disabled = Boolean(summary.value.trim());
+  summary.addEventListener('input', writeSummary);
+  const handoff = make('div', 'coding-agent-handoff');
+  handoff.hidden = true;
+  handoff.append(label, hint, template);
+  const reviewDetails = make('div', 'sheet-copy');
+  reviewDetails.hidden = true;
+  const feedback = make('p', 'sheet-note', t('codingAgentSwitchLoading'));
+  feedback.setAttribute('role', 'status');
+  const unavailable = make('details', 'sheet-note');
+  const reasons = make('ul');
+  unavailable.hidden = true;
+  unavailable.append(make('summary', '', t('codingAgentSwitchUnavailable')), reasons);
+  const setup = button(t('codingAgentSwitchSetup'), 'secondary', () => {
+    if (setupPane) openPaneTerminal(machine.id, setupPane, { takeInput: true, title: t('codingAgentSwitchSetup'), trigger });
+  });
+  setup.hidden = true;
+  const apply = make('button', 'primary', t('codingAgentSwitchConfirm'));
+  apply.type = 'submit';
+  apply.disabled = true;
+  form.append(context, picker, modelLabel, unavailable, reviewDetails, handoff, feedback, setup, sheetActions(apply));
+  let review;
+  let provider;
+  let requestId;
+  let profileReview;
+  let setupPane;
+  let blocked = true;
+  let recovering = false;
+  modelInput.addEventListener('input', () => {
+    requestId = undefined;
+    profileReview = undefined;
+  });
+  const visible = () => mainSheet.isOpen && form.isConnected;
+  showSheet(t('codingAgentSwitch'), [form], { trigger });
+  try {
+    const options = await api(pathWith('/api/agent-switch', identity));
+    if (!visible()) return;
+    if (options.handoffProtocol !== 1) {
+      feedback.textContent = t('codingAgentSwitchLegacy');
+      return;
+    }
+    review = options.review;
+    blocked = Boolean(options.reason);
+    const tasks = options.tasks;
+    if (!blocked && (tasks?.tasks?.length || options.sourceWorking || options.sourcePermission || options.permissionCheckOnConfirm)) {
+      if (options.sourcePermission) {
+        const labels = { manual: 'permission_manual', yolo: 'permission_yolo', automatic: 'permission_autoShort',
+          'read-only': 'readOnlyPermission', plan: 'permission_plan' };
+        const permission = t(labels[options.sourcePermission] || 'permissionStatusUnavailable');
+        reviewDetails.append(make('p', '', t('codingAgentSwitchPermission', { permission })));
+      } else if (options.permissionCheckOnConfirm) {
+        reviewDetails.append(make('p', '', t('codingAgentSwitchPermissionCheck')));
+      }
+      if (tasks?.tasks?.length) reviewDetails.append(make('p', '', t('codingAgentSwitchTasks',
+        { tasks: tasks.tasks.map((id) => '#' + id).join(', ') })));
+      if (tasks?.pending) reviewDetails.append(make('p', '', t('codingAgentSwitchQueued', { count: tasks.pending })));
+      if (tasks?.uncertain) reviewDetails.append(make('p', '', t('codingAgentSwitchHeld', { count: tasks.uncertain })));
+      if (options.sourceWorking) reviewDetails.append(make('p', '', t('codingAgentSwitchDrain')));
+      reviewDetails.hidden = false;
+    }
+    const targets = (options.targets || []).filter(({ id }) => id !== options.current || id === 'codex');
+    const available = targets.filter(({ available }) => available === true);
+    const excluded = targets.filter(({ available, reason }) => available !== true && reason);
+    unavailable.hidden = excluded.length === 0;
+    unavailable.open = available.length === 0;
+    reasons.replaceChildren(...excluded.map(({ label, reason }) => make('li', '', label + ' · ' + reason)));
+    setPicker(picker, t('codingAgentSwitchTarget'), available.map((target) => ({
+      value: target.id, label: target.id === 'codex' && options.current === 'codex'
+        ? t('codingAgentSwitchNewCodex') : target.label,
+      info: target.loginOnFirstSend ? t('codingAgentSwitchCheckOnSend') : '',
+    })), '', (value) => {
+      if (provider !== value) {
+        requestId = undefined;
+        profileReview = undefined;
+        setupPane = undefined;
+        setup.hidden = true;
+      }
+      provider = value;
+      modelLabel.hidden = value !== 'codex';
+      handoff.hidden = blocked || !provider;
+      apply.disabled = blocked || !provider;
+    }, { ...pickerSettings, placeholder: options.currentLabel
+      || options.targets?.find(({ id }) => id === options.current)?.label || currentLabel });
+    picker.disabled = blocked || available.length === 0;
+    feedback.textContent = options.reason || (options.tasks
+      ? (available.length ? '' : t('codingAgentSwitchNoTarget')) : t('codingAgentSwitchLegacy'));
+  } catch (error) {
+    if (visible()) feedback.textContent = error.code === 'agent_switch_unsupported'
+      ? t('codingAgentSwitchUnsupported') : error.message;
+  }
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!visible() || apply.disabled || !provider || !review) return;
+    const generation = authGeneration;
+    const written = summary.value;
+    const note = written.trim();
+    const model = provider === 'codex' ? modelInput.value.trim() : '';
+    const attempt = 'workbench.agent-switch/' + [identity.node, identity.pane, provider, model, review].join('/');
+    if (!requestId) {
+      try { requestId = sessionStorage.getItem(attempt); } catch {}
+      if (!requestId) requestId = crypto.randomUUID();
+      try { sessionStorage.setItem(attempt, requestId); } catch {}
+    }
+    apply.disabled = picker.disabled = template.disabled = summary.readOnly = modelInput.disabled = true;
+    feedback.textContent = t('codingAgentSwitchStarting');
+    try {
+      const request = { ...identity, provider, review, requestId, ...(profileReview && { profileReview }),
+        ...(model && { model }) };
+      let result = await api('/api/agent-switch', 'POST', request);
+      while (result.waitingForSource && visible() && generation === authGeneration) {
+        feedback.textContent = t('codingAgentSwitchWaiting');
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        if (!visible() || generation !== authGeneration) return;
+        result = await api('/api/agent-switch', 'POST', request);
+      }
+      if (result.profileReview) {
+        profileReview = result.profileReview;
+        if (visible()) {
+          const { cli, model, effort, speed } = result.profile;
+          feedback.textContent = t('codingAgentSwitchProfile', {
+            profile: [agentKindName(cli) || cli, model, effort, speed].filter(Boolean).join(' · '),
+          });
+        }
+        return;
+      }
+      if (result.transferPending) {
+        recovering = true;
+        apply.textContent = t('codingAgentSwitchRetry');
+      }
+      if (!result.paneId) {
+        if (visible()) {
+          feedback.textContent = result.reason || t('requestFailed');
+          setupPane = result.pane;
+          setup.hidden = !setupPane;
+        }
+        return;
+      }
+      try { sessionStorage.removeItem(attempt); } catch {}
+      if (generation !== authGeneration) return;
+      if (note && result.paneKey) {
+        const handoffKey = codingAgentHandoffKey({ node: machine.id, pane: result.paneKey });
+        if (!chatState.draftVersion(handoffKey)) {
+          chatState.saveDraft(handoffKey, note);
+          if (written === chatState.draft(summaryKey)) chatState.clearDraft(summaryKey);
+        }
+      }
+      await refresh(true);
+      if (generation !== authGeneration) return;
+      const latest = machines.find(({ id }) => id === machine.id);
+      const agent = latest?.agents?.find(({ pane, stale, exited }) => result.paneKey
+        && pane?.key === result.paneKey && pane.pane === result.paneId && !stale && !exited);
+      const replacement = agent && withMachine(agent, latest);
+      if (replacement && supportsChat(replacement)) useCodingAgentHandoff(replacement);
+      if (!visible()) return;
+      if (result.previousSession || result.handoff) {
+        const messages = result.previousSession ? [t('codingAgentSwitchPrevious', { session: result.previousSession })] : [];
+        if (result.transfer?.tasks?.length) messages.push(t('codingAgentSwitchMoved', {
+          tasks: result.transfer.tasks.map((id) => '#' + id).join(', '),
+        }));
+        if (result.transfer?.heldNotices) messages.push(t('codingAgentSwitchHeld', { count: result.transfer.heldNotices }));
+        if (result.handoff?.state === 'unconfirmed') messages.push(t('codingAgentSwitchHandoffUnconfirmed', { id: result.handoff.messageId }));
+        if (messages.length) toast(messages.join(' '));
+      }
+      if (replacement && supportsChat(replacement)) {
+        closeSheet();
+        if (!disconnected) openRecord(replacement, { target: 'agents', focusComposer: false });
+      } else if (note) {
+        showCodingAgentHandoff(note, { trigger, open: result.pane && (() => {
+          closeSheet();
+          openPaneTerminal(machine.id, result.pane, { title: t('codingAgentSwitch'), trigger });
+        }) });
+      } else {
+        closeSheet();
+        if (result.pane && !disconnected) openPaneTerminal(machine.id, result.pane, { title: t('codingAgentSwitch'), trigger });
+      }
+    } catch (error) {
+      if (visible()) feedback.textContent = error.message;
+    } finally {
+      picker.disabled = recovering;
+      apply.disabled = blocked || !provider;
+      summary.readOnly = false;
+      modelInput.disabled = recovering;
+      template.disabled = Boolean(summary.value.trim());
+    }
+  });
+}
+
+function codingAgentHandoffKey({ node, pane }) { return `${node}/agent-handoff/${pane}`; }
+
+function emptyHandoffDestination(key) {
+  if (chatState.draftVersion(key) || chatState.deliveries(key).length || chatState.settings(key).pending
+      || (chatInput.dataset.thread === key && chatInput.value)) return false;
+  try { return storedExecutorDraft(localStorage, [key]) === 'clear'; }
+  catch { return false; }
+}
+
+function useCodingAgentHandoff(item) {
+  const key = conversationKey(item);
+  const handoffKey = codingAgentHandoffKey(chatTarget(item));
+  const note = chatState.draft(handoffKey);
+  if (!note || !emptyHandoffDestination(key)) return false;
+  chatState.saveDraft(key, note);
+  chatState.clearDraft(handoffKey);
+  if (chatInput.dataset.thread === key) chatInput.value = note;
+  if (chatSession.view?.key === key) paintComposer();
+  return true;
+}
+
+function showCodingAgentHandoff(note, { trigger, open, use } = {}) {
+  const summary = make('textarea', 'scrollable');
+  summary.rows = 6;
+  summary.readOnly = true;
+  summary.value = note;
+  summary.setAttribute('aria-label', t('codingAgentSwitchReviewSummary'));
+  const hint = make('p', 'sheet-note', t('codingAgentSwitchSummaryReady'));
+  hint.setAttribute('role', 'status');
+  const copy = button(t('codingAgentSwitchCopySummary'), 'secondary', async () => {
+    try {
+      await navigator.clipboard.writeText(note);
+      hint.textContent = t('codingAgentSwitchSummaryCopied');
+    } catch {
+      summary.focus();
+      summary.select();
+    }
+  });
+  const actions = sheetActions(copy);
+  if (open) actions.append(button(t('agentTerminal'), 'primary', open));
+  if (use) actions.append(button(t('codingAgentSwitchUseSummary'), 'primary', () => {
+    if (use()) closeSheet();
+    else hint.textContent = t('codingAgentSwitchKeepDraft');
+  }));
+  const body = make('div', 'workspace-form');
+  body.append(hint, summary, actions);
+  showSheet(t('codingAgentSwitchReviewSummary'), [body], { trigger });
 }
 
 function agentTag(kind, fallback = 'terminal') {
@@ -2157,32 +2964,45 @@ agentGroups.addEventListener('drop', (event) => {
   moveAgent(item, machine, target.destination);
 });
 
+const pinFolders = new WeakMap();
+function canDropPin(item, machine) {
+  return route === 'agents' && accessRole === 'owner' && machine.sidebar && item.organization?.key
+    && !item.organization.history && !item.fixedPin && !item.assistant && !item.stale && !item.exited
+    && item.pane?.window && !item.pane.linked && !item.pane.teamPane && !item.pane.launchPending;
+}
+
 const pinOrder = mountPinOrder(agentGroups, {
+  onPin(row, neighbor, before) {
+    const source = pinFolders.get(row);
+    if (!source || !canDropPin(source.item, source.machine)) return paintCollection();
+    const { item, machine } = source;
+    changeWorkspace('pin', { node: machine.id, scope: 'agent', target: item.pane.window,
+      pane: item.pane.key, pinned: true, ...(neighbor && { relative: neighbor.dataset.pinKey, before }) });
+  },
+  onFolder(row, group, neighbor, before) {
+    const source = pinFolders.get(row);
+    const peer = neighbor && pinFolders.get(neighbor)?.item;
+    if (!source || !canDropPin(source.item, source.machine) || (neighbor && !peer)) return paintCollection();
+    const { item, machine } = source;
+    const pinned = Boolean(row.dataset.pinKey);
+    const placement = { node: machine.id, agent: item.id, pane: item.pane.key, window: item.pane.window };
+    changeWorkspace('folder', { node: machine.id, key: item.organization.key, group,
+      [pinned ? 'unpin' : 'arrange']: placement,
+      ...(peer && { relative: { key: peer.organization.key, agent: peer.id, pane: peer.pane.key }, before }) },
+    { confirmed() { if (pinned) toast(t('unpinnedToFolder', { folder: group })); } });
+  },
   onMenu: showPinMoveMenu,
   onCancel() { if (isAgentWorkspace()) paintCollection(); },
   async onMove(row, neighbor, before) {
     const node = row.dataset.pinNode;
     const rack = row.closest('.pinned-records').dataset.pinnedFor;
     const key = route + '/' + node;
-    if (!isAgentWorkspace() || !canWrite() || (rack !== key && (route !== 'agents' || rack !== 'agents/all'))
-        || pendingPinOrder.has(key)) {
+    if (!isAgentWorkspace() || !canWrite() || (rack !== key && (route !== 'agents' || rack !== 'agents/all'))) {
       if (isAgentWorkspace()) paintCollection();
       return;
     }
-    const scope = route === 'sessions' ? 'session' : 'agent';
-    const edit = { node, source: row.dataset.pinKey, target: neighbor.dataset.pinKey, before };
-    pendingPinOrder.set(key, edit);
-    paintCollection();
-    try {
-      await api('/api/pinned-' + scope + '-order', 'POST', edit);
-      await refresh(true);
-    } catch (error) {
-      toast(error.message);
-      refresh();
-    } finally {
-      if (pendingPinOrder.get(key) === edit) pendingPinOrder.delete(key);
-      if (isAgentWorkspace()) paintCollection();
-    }
+    changeWorkspace('order', { node, scope: route === 'sessions' ? 'session' : 'agent',
+      source: row.dataset.pinKey, target: neighbor.dataset.pinKey, before });
   },
 });
 
@@ -2220,12 +3040,19 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     toggleSession,
     toggleTeam,
     mountMenu: (container, actions) =>
-      itemMenu(container, (anchor, trigger) => showRecordMenu(item, machine, pinned, anchor, trigger), actions),
+      itemMenu(container, (anchor, trigger) => showRecordMenu(item, machine, pinned, anchor, trigger, { listMenu: true }), actions),
   });
-  if (reorderable) {
-    row.dataset.pinKey = item.pinOrderKey;
+  const folderSource = !item.sessionRecord && machine.state === 'online' && canDropPin(item, machine);
+  if (reorderable || (!pinnedSection && !pinnedMember && folderSource)) {
+    if (reorderable) row.dataset.pinKey = item.pinOrderKey;
+    row.dataset.rowDrag = '';
+    row.querySelector('.record-open').setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
     row.dataset.pinNode = machine.id;
-    pinOrder.bindGrip(row.querySelector('.pin-grip'));
+    if (folderSource) {
+      pinFolders.set(row, { item, machine });
+      row.dataset.folderSource = machine.id;
+    }
+    pinOrder.bindGrip(row);
   }
   if (!item.sessionRecord && !item.terminatedAt) {
     if (isDirectionOwner(item, item.pane)) {
@@ -2235,7 +3062,7 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
         row.dataset.moveSession = session.id;
       }
     }
-    if (moveDestinations(item, machine).length) {
+    if (!folderSource && moveDestinations(item, machine).length) {
       const source = row.querySelector('.agent-row');
       source.draggable = true;
       moveSources.set(source, { item, machine });
@@ -2250,20 +3077,26 @@ function appendDirectionRows(container) {
   return rows;
 }
 
+function isRevealedAgent({ agent, machine }) {
+  return Boolean((revealKey || filterException) && machine.id === active?.node
+    && agent.id === active.id && agent.pane?.key === active.pane?.key);
+}
+
 function buildDirectionForest(machinesToPaint) {
-  const scoped = machinesToPaint.map((machine) => {
-    const edit = pendingPinOrder.get('agents/' + machine.id);
-    return edit ? { ...machine, pinnedAgents: placePin(machine.pinnedAgents || [], edit) } : machine;
-  });
   const sort = commonSidebarSort(machinesToPaint.filter(({ sidebar }) => sidebar));
-  const forest = directionForest(scoped, directionAssignments, (state) => !matchesSelection(selectedAgentStates, state), sort);
-  if (!onlyUnsent) return forest;
+  const forest = directionForest(machinesToPaint, directionAssignments, () => false, sort);
+  // Session membership does not make one Agent the parent of another.
 
   // List matching Agents directly so a draft is visible even under a collapsed Owner.
   const matches = [];
   function collect(entries) {
     for (const entry of entries) {
-      if (matchesUnsent({ ...entry.agent, node: entry.machine.id })) matches.push({ ...entry, children: [], ownedChildren: [] });
+      if (!entry.dismissed && entry.agent.terminatedAt) closedAgentCount++;
+      const matchesFilters = matchesSelection(selectedAgentStates, entry.agent.terminatedAt ? 'closed' : entry.agent.state)
+        && (!onlyUnsent || matchesUnsent({ ...entry.agent, node: entry.machine.id }));
+      if (!entry.dismissed && (matchesFilters || isRevealedAgent(entry))) {
+        matches.push({ ...entry, children: [], ownedChildren: [] });
+      }
       collect(entry.children);
     }
   }
@@ -2271,7 +3104,14 @@ function buildDirectionForest(machinesToPaint) {
   return matches;
 }
 
-function paintDirectionForest(groups, pinnedScroll, forest, rackId = 'agents/all') {
+function pinnedRack(id, machineName) {
+  const rack = make('div', 'pinned-records');
+  rack.dataset.pinnedFor = id;
+  rack.append(make('h3', 'subheading', [t('pinned'), machineName].filter(Boolean).join(' · ')));
+  return rack;
+}
+
+function paintDirectionForest(groups, pins, forest, rackId = 'agents/all', machineName) {
   const tree = make('div', 'direction-forest');
   const pinnedRoots = forest.filter(({ pin }) => pin !== undefined);
   const pinCounts = new Map();
@@ -2282,7 +3122,7 @@ function paintDirectionForest(groups, pinnedScroll, forest, rackId = 'agents/all
     const { machine, agent, pin, children, ownedChildren = children } = entry;
     const key = machine.id + '/' + agent.id;
     const reorderable = !entry.dismissed && !agent.terminatedAt && pinnedSection && canWrite() && machine.state === 'online'
-      && Boolean(agent.pinOrderKey) && pinCounts.get(machine.id) > 1;
+      && Boolean(agent.pinOrderKey) && (pinCounts.get(machine.id) > 1 || canDropPin(agent, machine));
     if (!entry.dismissed) {
       const item = withMachine({
         ...agent,
@@ -2302,21 +3142,21 @@ function paintDirectionForest(groups, pinnedScroll, forest, rackId = 'agents/all
       container.append(branch);
     }
   }
-  if (pinnedRoots.length) {
-    const rack = make('div', 'pinned-records scrollable');
-    rack.dataset.pinnedFor = rackId;
-    rack.append(make('h4', 'subheading', t('pinned')));
-    for (const entry of pinnedRoots) append(rack, entry, 0, true);
-    tree.append(rack);
+  const rack = pinnedRoots.length ? pinnedRack(rackId, machineName) : null;
+  if (rack) {
+    if (!sidebarSections.group || sidebarSections.pinHeader(rack, pinnedRoots.length, onlyUnsent)) {
+      for (const entry of pinnedRoots) append(rack, entry, 0, true);
+    }
+    pins.append(rack);
   }
-  for (const entry of forest) if (entry.pin === undefined) append(tree, entry, 0);
+  if (sidebarSections.group) sidebarSections.render(tree, forest, append, onlyUnsent);
+  else for (const entry of forest) if (entry.pin === undefined) append(tree, entry, 0);
   if (!forest.length) {
     const message = !machines.length ? 'loadingWorkspace' : onlyUnsent ? 'noMatchingUnsentAgents' : 'noMatchingAgents';
     tree.append(make('div', 'empty', t(message)));
   }
   groups.append(tree);
-  const rack = tree.querySelector('.pinned-records');
-  if (rack && pinnedScroll.has(rackId)) rack.scrollTop = pinnedScroll.get(rackId);
+  return rack;
 }
 
 function paintCollection() {
@@ -2328,30 +3168,55 @@ function paintCollection() {
   }
   if (pinOrder.active) return;
   pinOrder.cancel();
-  const groups = agentGroups;
-  const restoreFocus = preserveRecordListFocus(groups, dismissRecordMenu, byId('list-heading'));
-  const pinnedScroll = new Map();
-  for (const rack of groups.querySelectorAll('.pinned-records')) {
-    if (rack.scrollTop) pinnedScroll.set(rack.dataset.pinnedFor, rack.scrollTop);
-  }
-  groups.replaceChildren();
-  const scoped = scopedMachines();
-  if (!scoped.length) {
-    groups.append(make('div', 'empty', t(machines.length ? 'noMatchingMachines' : 'loadingWorkspace')));
+  const restoreFocus = preserveRecordListFocus(agentGroups, dismissRecordMenu, byId('list-heading'));
+  const pinnedScroll = agentPins.scrollTop;
+  const pins = document.createDocumentFragment();
+  const groups = document.createDocumentFragment();
+  function render() {
+    agentPins.hidden = !pins.childElementCount;
+    agentPins.replaceChildren(pins);
+    agentRows.replaceChildren(groups);
+    agentPins.scrollTop = pinnedScroll;
     restoreFocus();
+  }
+  closedAgentCount = 0;
+  const scoped = scopedMachines();
+  // A direct link can target a filtered machine. Include only that record.
+  if (route === 'agents' && filterException && active && !matchesMachine(active.node)) {
+    const machine = machines.find(({ id }) => id === active.node);
+    if (machine) {
+      const target = (agent) => isRevealedAgent({ machine, agent });
+      scoped.push({ ...machine, agents: machine.agents?.filter(target), pinnedAgents: machine.pinnedAgents?.filter(target),
+        terminatedAgents: machine.terminatedAgents?.filter(target) });
+    }
+  }
+  if (!scoped.length) {
+    sidebarSections.hide();
+    paintStateFilters();
+    groups.append(make('div', 'empty', t(machines.length ? 'noMatchingMachines' : 'loadingWorkspace')));
+    render();
     return;
   }
-  const useForest = route === 'agents' && (sharedDirections || agentTreeLayout() === 'unified' || onlyUnsent);
-  const forest = useForest ? buildDirectionForest(scoped) : [];
+  const useForest = route === 'agents' && (sharedDirections || agentTreeLayout() === 'unified' || onlyUnsent
+    || scoped.some((machine) => machine.terminatedAgents?.length || machine.agents?.some((agent) => agent.organization)));
+  const entries = useForest ? buildDirectionForest(scoped) : [];
+  const forest = sidebarSections.prepare(entries, accessView, useForest && scoped.some((machine) =>
+    [...machine.agents || [], ...machine.pinnedAgents || [], ...machine.terminatedAgents || []].some((agent) => agent.organization)),
+    onlyUnsent, selectedAgentStates.has('closed'), (revealKey || filterException) && entries.find(isRevealedAgent), Boolean(revealKey));
+  if (route === 'agents') paintStateFilters();
   if (route === 'agents' && agentTreeLayout() === 'unified') {
-    paintDirectionForest(groups, pinnedScroll, forest);
-    restoreFocus();
+    if (forest.length || scoped.some(({ state, snapshotAvailable }) => state === 'online' && snapshotAvailable !== false)) {
+      paintDirectionForest(groups, pins, forest);
+    }
+    render();
     return;
   }
 
   let teamCountWidth = 2;
   for (const machine of scoped) {
     const group = make('section', 'group');
+    const hasSnapshot = machine.state === 'online' && machine.snapshotAvailable !== false;
+    group.toggleAttribute('data-snapshot-unavailable', !hasSnapshot);
     const header = make('div', 'group-header');
     const { rows, pinned, pinnedMembers } = records(machine);
     for (const { team } of [...rows, ...pinned]) {
@@ -2360,32 +3225,31 @@ function paintCollection() {
     const heading = make('h3');
     const name = make('span', 'group-name', machine.name);
     name.dataset.tooltipOverflow = '';
-    const count = make('span', 'group-count', nodeStates[machine.state]);
+    const count = make('span', 'group-count');
+    const pinTitle = scoped.length > 1 ? machine.name : undefined;
+    let rack;
     heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), name, count);
     function appendGroup() {
-      if (machine.state === 'online' && machine.catalogStale) {
-        count.textContent = t('snapshotDelayed');
-      } else if (machine.state === 'online' && machine.snapshotAvailable) {
+      if (hasSnapshot) {
         count.textContent = route === 'agents'
-          ? t('agentCount', { count: group.querySelectorAll('.record-row').length })
+          ? t('agentCount', { count: !sidebarSections.group ? group.querySelectorAll('.record-row').length + (rack?.querySelectorAll('.record-row').length || 0) : forest.filter((entry) => entry.machine.id === machine.id).length })
           : t('sessionCount', { count: machine.sessions?.length || 0 });
       }
       groups.append(group);
     }
     header.append(heading);
     if (useForest) {
+      group.dataset.folderNode = machine.id;
       group.append(header);
-      paintDirectionForest(group, pinnedScroll, forest.filter((root) => root.machine.id === machine.id), route + '/' + machine.id);
+      rack = paintDirectionForest(group, pins, forest.filter((root) => root.machine.id === machine.id), route + '/' + machine.id, pinTitle);
       appendGroup();
       continue;
     }
     const pinnedSessions = new Set(route === 'sessions' ? pinned.map((item) => item.id) : []);
-    const rack = pinned.length ? make('div', 'pinned-records scrollable') : null;
-    if (rack) {
+    if (pinned.length) {
+      rack = pinnedRack(route + '/' + machine.id, pinTitle);
       const canReorder = canWrite() && machine.state === 'online'
         && pinned.filter((item) => item.pinOrderKey).length > 1;
-      rack.dataset.pinnedFor = route + '/' + machine.id;
-      rack.append(make('h4', 'subheading', t('pinned')));
       for (const item of pinned) {
         const reorderable = canReorder && Boolean(item.pinOrderKey);
         const entries = item.team?.direction ? appendDirectionRows(rack) : rack;
@@ -2401,14 +3265,12 @@ function paintCollection() {
           entries.append(memberRow);
         }
       }
-      header.append(rack);
+      pins.append(rack);
     }
     group.append(header);
     if (!rows.length && !pinned.length) {
-      const message = machine.state === 'pending' ? 'waitingForPairing' : machine.state === 'offline' ? 'nodeReconnect'
-        : !machine.snapshotAvailable ? 'snapshotUnavailable' : route === 'sessions'
-          ? (machine.sessions?.length ? 'noMatchingSessions' : 'noSessions')
-          : machine.agents?.length ? 'noMatchingAgents' : 'noAgents';
+      const message = route === 'sessions' ? (machine.sessions?.length ? 'noMatchingSessions' : 'noSessions')
+        : machine.agents?.length ? 'noMatchingAgents' : 'noAgents';
       group.append(make('div', 'empty', t(message)));
     }
     let directionRows;
@@ -2423,10 +3285,9 @@ function paintCollection() {
       if (route === 'sessions' && expandedSessions.has(recordKey(item))) group.append(renderSessionTree(item));
     }
     appendGroup();
-    if (rack && pinnedScroll.has(rack.dataset.pinnedFor)) rack.scrollTop = pinnedScroll.get(rack.dataset.pinnedFor);
   }
-  groups.style.setProperty('--team-count-width', teamCountWidth + 'ch');
-  restoreFocus();
+  agentGroups.style.setProperty('--team-count-width', teamCountWidth + 'ch');
+  render();
 }
 
 function openRecord(item, { target = route, node = scope, confirmationContext, focusComposer = true } = {}) {
@@ -2440,6 +3301,7 @@ function openRecord(item, { target = route, node = scope, confirmationContext, f
     } else if (mobile.matches) focus('detail-name');
   };
   if (!changesWorkspace && opened && key === activeKey && !confirmationContext) {
+    if (route === 'agents') paintWorkspace({ revealDirection: true });
     focusDetail();
     acknowledgeOpened(item, selectedPane.get(key) || item.pane?.key);
     return;
@@ -2568,27 +3430,35 @@ function conversationSwitcher() {
   if (!machine || !pane) return null;
   const direction = active.direction || pane.direction;
   const chats = directionConversations(machine, pane.session, direction);
-  const member = chats?.members.find((item) => item.pane.key === pane.key);
+  // Terminal-only panes remain accessible through Sessions. The shared
+  // direction inventory also powers terminal operations, so filter here.
+  const conversations = chats?.members.filter((item) => item.chat && !item.agent?.terminatedAt);
+  const member = conversations?.find((item) => item.pane.key === pane.key);
   if (member) {
     const parent = executorOwner(machine.id, member.agent, pane);
     const ownerTitle = parent && liveDirectionOwner(machines.find(({ id }) => id === parent.node), parent)?.title;
-    return { ...chats, name: ownerTitle || chats.name || active.session, pane: pane.key, machine, session: pane.session, direction,
+    return { ...chats, members: conversations, name: member.agent?.organization?.group || ownerTitle || chats.name || active.session, pane: pane.key, machine, session: pane.session, direction,
       parent };
   }
   if (direction) return null;
   const session = machine.sessions?.find(({ id }) => id === pane.session);
   if (!sessionPane(session, pane.key)) return null;
   const agents = new Map((machine.agents || [])
-    .filter((agent) => agent.pane?.session === session.id && !agent.stale && !agent.exited)
+    .filter((agent) => agent.pane?.session === session.id && !agent.stale && !agent.exited
+      && !agent.terminatedAt && (agent.chat ?? agent.structured))
     .map((agent) => [agent.pane.key, agent]));
-  const members = session.windows.filter((window) => window.panes.length).map((window) => {
+  if (!agents.has(pane.key)) return null;
+  const members = session.windows.flatMap((window) => {
     const target = window.panes.find((item) => item.key === pane.key)
-      || window.panes.find((item) => agents.get(item.key)?.chat)
-      || window.panes.find((item) => agents.has(item.key)) || window.panes[0];
+      || window.panes.find((item) => agents.has(item.key));
+    if (!target) return [];
     const agent = agents.get(target.key);
-    return { pane: target, agent, title: sessionWindowTitle(window), chat: Boolean(agent?.chat) };
+    return [{ pane: target, agent, title: agent.organization?.title || sessionWindowTitle(window), chat: true }];
   });
-  return { members, name: session.title, pane: pane.key, machine, session: session.id };
+  const name = agents.get(pane.key)?.organization?.group || session.title;
+  const titles = members.map((item) => item.title);
+  for (const item of members) item.repeatedTitle = titles.indexOf(item.title) !== titles.lastIndexOf(item.title);
+  return { members, name, pane: pane.key, machine, session: session.id };
 }
 
 function liveDirectionOwner(machine, { session, direction } = {}) {
@@ -2633,7 +3503,7 @@ function paintConversationContext() {
   const show = (chats?.members.length || 0) > 1 || Boolean(switcherDirection(chats));
   trigger.hidden = !show;
   trigger.disabled = disconnected;
-  byId('detail-context').textContent = [active.host, show ? '/' : active.session || active.branch]
+  byId('detail-context').textContent = [active.host, show ? '/' : active.organization?.group || active.session || active.branch]
     .filter(Boolean).join(show ? ' ' : ' / ');
   if (show) {
     trigger.querySelector('span').textContent = chats.name;
@@ -2669,22 +3539,18 @@ function showConversationSwitcher() {
     const nextRows = members.map((item) => {
       const key = item.pane.key;
       const current = key === pane;
-      const agent = item.agent || machine.agents?.find((agent) => agent.stale && !agent.exited
-        && agent.pane?.key === key && agent.pane.session === item.pane.session);
-      const state = agent && recordState(agent, machine);
+      const agent = item.agent;
+      const state = recordState(agent, machine);
       const record = { ...agent, pane: item.pane, node: machine.id, host: machine.name };
-      const draftKey = agent && unsentKey(record);
-      const metadata = [
-        agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane,
-        !item.chat && t(agent ? 'agentTerminal' : 'openTerminal'),
-      ].filter(Boolean).join(' · ');
-      const fingerprint = JSON.stringify([item.title, item.role, record.kind, record.host, record.confirmationCount,
+      const draftKey = unsentKey(record);
+      const metadata = item.repeatedTitle ? item.pane.pane : '';
+      const fingerprint = JSON.stringify([item.title, record.organization, record.kind, record.host, record.confirmationCount,
         metadata, state, draftKey]);
       const entry = rows.get(key);
       if (entry?.fingerprint === fingerprint) return entry.row;
       const row = agentListItem(record, {
-        t, key, current, state, metadata, title: item.title, nested: item.role === AgentRole.Executor, menuChoice: true,
-        showHost: true, icon: agentTag(record.kind),
+        t, key, current, state, metadata, title: item.title, nested: false, menuChoice: true,
+        showHost: true, kindName: agentKindName(record.kind), icon: agentTag(record.kind),
         unsentKey: draftKey, unsent: showUnsentBadge(draftKey),
         open() {
           closeSheet();
@@ -2792,47 +3658,114 @@ function showSubdirectionForm(selection, trigger, preferred = selection.target.n
   anchoredSheet(trigger, t('addSubdirection'), form);
 }
 
-// A view is registered before enabling its editor. Keep its registration
-// when navigating away with a draft, a paste in progress, or an unconfirmed
-// send. Reloads and disconnected browsers cannot attest to having no draft.
+// The server treats a view as active for 45 seconds, including across a
+// restart. Stop editing before the persisted server heartbeat can lapse.
+const executorEditingLease = 30_000;
 function executorViewReady(view = chatSession.view) {
-  return !view?.executorView || view.executorView.ready;
+  const registration = view?.executorView;
+  return !registration || (registration.ready && !registration.paused
+    && registration.leaseUntil > Date.now() && registration.monotonicUntil > performance.now());
+}
+
+function executorDraftKeys(agent) {
+  return [...new Set([recordKey(agent), ...[agent.thread, agent.threadAlias, agent.taskThread]
+    .filter(Boolean).map((thread) => agent.node + '/thread/' + thread)])];
+}
+
+function localExecutorDraft(keys) {
+  try { return storedExecutorDraft(localStorage, keys); } catch { return 'unknown'; }
+}
+
+function executorDraftEvidence(view) {
+  if (chatInput.dataset.thread === view.key && composingPrompt) return 'unsaved';
+  if (chatState.deliveries(view.key).some(({ state }) => state === 'sending')
+      || chatSession.busyFor(view) || composerImages.pending(view.key)) return 'busy';
+  const editing = chatInput.dataset.thread === view.key && chatInput.value !== chatState.draft(view.key);
+  if (editing || chatState.hasUnpersistedInput(view.key)) return 'unsaved';
+  const saved = localExecutorDraft(view.executorView.keys);
+  if (saved === 'draft') return saved;
+  if (chatState.draftVersion(view.key) || chatState.settings(view.key).pending) return 'unsaved';
+  return saved;
+}
+
+function sendExecutorView(input) {
+  return api('/api/executor-view', 'POST', input);
+}
+
+function recoverBrowserExecutorViews(force = false) {
+  if (executorRecovery || (!force && Date.now() < executorRecoveryAt)) return executorRecovery;
+  executorRecoveryAt = Date.now() + 10_000;
+  const agents = machines.find(({ id }) => id === 'local')?.agents || [];
+  const targets = new Map(agents.filter((agent) => agent.executorDraftReview && !agent.stale && !agent.exited)
+    .map((agent) => [agent.id + '/' + agent.pane.key, executorDraftKeys({ ...agent, node: 'local' })]));
+  if (!targets.size) return;
+  executorRecovery = recoverExecutorViews(localExecutorDraft, sendExecutorView, targets)
+    .finally(() => { executorRecovery = null; });
+  return executorRecovery;
 }
 
 function releaseExecutorView(view, leavingPage = false) {
   const registration = view?.executorView;
-  if (!registration || (chatInput.dataset.thread === view.key && (composingPrompt || chatInput.value))
-      || chatState.draftVersion(view.key)
-      || chatState.deliveries(view.key).length || composerImages.pending(view.key)) return;
+  if (!registration) return;
   if (leavingPage && !registration.ready) return;
   executorViews.delete(registration.key);
-  const input = { ...registration.input, hold: false };
+  const evidence = executorDraftEvidence(view);
+  registration.witness.blockRecovery(['unsaved', 'unknown', 'busy'].includes(evidence));
+  const clear = evidence === 'clear';
+  const input = { ...registration.input, hold: !clear, evidence, ...(clear ? {} : { report: true }) };
+  registration.ready = false;
+  registration.closed = true;
   if (leavingPage) {
-    registration.ready = false;
     chatInput.readOnly = true;
     void fetch('/api/executor-view', { method: 'POST', keepalive: true,
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) }).catch(() => {});
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) })
+      .then((response) => { if (response.ok && clear) forgetExecutorView(input); }).catch(() => {})
+      .finally(() => registration.witness.release());
     return;
   }
-  void Promise.resolve(registration.job).then(() => api('/api/executor-view', 'POST', input))
-    .catch(() => {});
+  void Promise.resolve(registration.job).then(() => sendExecutorView(input))
+    .then(() => {
+      if (clear) {
+        forgetExecutorView(input);
+        void recoverBrowserExecutorViews(true);
+      }
+    }).catch(() => {})
+    .finally(() => registration.witness.release());
 }
 
 function guardExecutorView(view) {
-  if (!view || !active?.executorViewGuard || active.node !== 'local') return;
+  if (!view || !canWrite() || !active?.executorViewGuard || active.node !== 'local') return;
   const key = JSON.stringify([view.target.agent, view.target.pane]);
+  const keys = executorDraftKeys(active);
   let registration = executorViews.get(key);
   if (!registration) {
-    const input = { ...view.target, view: crypto.randomUUID(), hold: true };
-    registration = { input, key, ready: false, retryAt: 0 };
+    const input = { ...view.target, view: crypto.randomUUID(), protocol: 2 };
+    registration = { input, key, keys, witness: protectExecutorView(input, keys), ready: false, retryAt: 0 };
     executorViews.set(key, registration);
+  } else {
+    registration.input.thread ||= active.thread;
+    if (keys.some((entry) => !registration.keys.includes(entry))) {
+      registration.keys = [...new Set([...registration.keys, ...keys])];
+      registration.witness.addKeys(keys);
+    }
   }
   view.executorView = registration;
-  if (!registration.ready && !registration.job && Date.now() >= registration.retryAt) {
-    const { input } = registration;
-    registration.job = api('/api/executor-view', 'POST', input).then(() => {
-      registration.ready = true;
-      if (chatSession.view?.executorView === registration) paintComposer();
+  if (!registration.ready && !registration.paused && !registration.job && Date.now() >= registration.retryAt) {
+    let requestedAt;
+    let started;
+    registration.job = registration.witness.ready.then(() => {
+      if (registration.closed || registration.paused) return;
+      requestedAt = Date.now();
+      started = performance.now();
+      const raw = executorDraftEvidence(view);
+      return sendExecutorView({ ...registration.input, hold: true, evidence: raw === 'clear' ? 'open' : raw });
+    }).then(() => {
+      if (!registration.closed && requestedAt !== undefined) {
+        registration.ready = true;
+        registration.leaseUntil = requestedAt + executorEditingLease;
+        registration.monotonicUntil = started + executorEditingLease;
+        if (chatSession.view?.executorView === registration) paintComposer();
+      }
     }).catch((error) => {
       registration.retryAt = Date.now() + 3000;
       if (chatSession.view?.executorView === registration) {
@@ -2842,6 +3775,43 @@ function guardExecutorView(view) {
       }
     }).finally(() => { registration.job = null; });
   }
+}
+
+function reportExecutorView(view) {
+  const registration = view?.executorView;
+  if (!registration?.ready || registration.paused) return;
+  const raw = executorDraftEvidence(view);
+  registration.witness.blockRecovery(['unsaved', 'unknown', 'busy'].includes(raw));
+  if (registration.reporting || disconnected || (document.hidden && raw === 'clear')) return;
+  const evidence = raw === 'clear' ? 'open' : raw;
+  const requestedAt = Date.now();
+  const wasReady = executorViewReady(view);
+  if (wasReady && registration.evidence === evidence && registration.reportAt > requestedAt) return;
+  const started = performance.now();
+  registration.reporting = sendExecutorView({ ...registration.input, hold: true, report: true, evidence })
+    .then(({ missing }) => {
+      if (registration.closed || registration.paused) return;
+      if (missing) {
+        registration.ready = false;
+        if (chatSession.view === view) { guardExecutorView(view); paintComposer(); }
+      } else {
+        registration.leaseUntil = requestedAt + executorEditingLease;
+        registration.monotonicUntil = started + executorEditingLease;
+        const cleared = evidence === 'open' && registration.evidence !== 'open';
+        registration.evidence = evidence;
+        registration.reportAt = requestedAt + 15_000;
+        if (cleared) void recoverBrowserExecutorViews(true);
+        if (!wasReady && chatSession.view === view) paintComposer();
+      }
+    }).catch((error) => {
+      registration.reportAt = Date.now() + 5_000;
+      if (error.code !== 'executor_closing' && error.code !== 'executor_exited') return;
+      registration.ready = false;
+      registration.retryAt = Date.now() + 2000;
+      if (chatSession.view === view) paintComposer();
+      void refresh(true);
+    })
+    .finally(() => { registration.reporting = null; });
 }
 
 function syncChatView() {
@@ -2858,6 +3828,7 @@ function syncChatView() {
   guardExecutorView(view);
   composingPrompt = false;
   if (!view) paintChatIssues();
+  if (previous) delete previous.commandResult;
   byId('command-result').hidden = true;
   hideSuggestions();
   paintChatGoal();
@@ -2872,6 +3843,15 @@ function syncChatView() {
 }
 
 window.addEventListener('pagehide', () => releaseExecutorView(chatSession.view, true));
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted && chatSession.view) {
+    guardExecutorView(chatSession.view);
+    paintComposer();
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && chatSession.view?.executorView) paintComposer();
+});
 window.addEventListener('pageshow', (event) => {
   if (event.persisted && chatSession.view) {
     guardExecutorView(chatSession.view);
@@ -2936,6 +3916,7 @@ function paintDetail() {
   paintComposer();
   refreshChatStatus();
   if (newChat) {
+    animateChange(byId('detail-name'), { opacity: .55, transform: 'translateY(3px)' });
     const history = active.thread ? 'readingHistory' : terminalConversation() ? 'terminalConversationHistory' : 'noMessages';
     byId('messages').replaceChildren(make('p', active.thread ? 'day' : 'empty', t(history)));
     byId('history-progress').hidden = true;
@@ -3073,10 +4054,27 @@ function checksComposerReadiness() {
   return machines.some((node) => node.id === active?.node && node.chatInputReadiness);
 }
 
+function antigravityQueueMode(features) {
+  const inputBlock = activeChatStatus()?.inputBlock;
+  if (features.queueWhenIdle !== true || !active.thread || (inputBlock && inputBlock !== 'agy_terminal_approval')) return;
+  const approval = inputBlock === 'agy_terminal_approval' || active.blockedReason === 'agy_terminal_approval';
+  if (approval || active.state === 'unknown') return 'unavailable';
+  if (active.state === 'blocked') return;
+  if (active.state === 'working' || chatQueue.count > 0) {
+    if (features.queueNeedsOwner) return 'unavailable';
+    return features.queueFenced || features.queueWithManualHold ? 'antigravity-fenced' : 'antigravity';
+  }
+}
+
 const chatInputBlocks = {
+  codex_update: { label: 'codexUpdateManual', error: 'codex_update_required' },
   goal_resume: { label: 'agentGoalResume', error: 'codex_goal_resume_required' },
+  codex_interaction: { label: 'agentCodexInteraction', error: 'codex_interaction_required' },
   preview_focus: { label: 'agentCodexPreviewFocus', error: 'codex_preview_focused' },
   trae_sign_in: { label: 'agentTraeSignIn', error: 'trae_sign_in_required' },
+  agy_terminal_approval: { label: 'agyTerminalApproval', error: 'agy_terminal_approval' },
+  agy_resume_permission: { label: 'agyResumePermission', error: 'agy_resume_permission' },
+  agy_resume_mismatch: { label: 'agyResumeMismatch', error: 'agy_resume_mismatch' },
 };
 const chatInputBlockErrors = Object.values(chatInputBlocks).map(({ error }) => error);
 const terminalModeLabels = new Map([
@@ -3085,13 +4083,199 @@ const terminalModeLabels = new Map([
 ]);
 
 function antigravityStopRequiresTurn(features, status) {
-  return active.kind === 'antigravity'
+  return ['antigravity', 'pi'].includes(active.kind)
     && (features.interruptRequiresTurn === true || status?.interruptTurnId !== undefined);
+}
+
+const codexUpdatePhases = {
+  available: 'codexUpdateAvailable', manual: 'codexUpdateManual', checking: 'codexUpdateChecking',
+  installing: 'codexUpdateInstalling', installed: 'codexUpdateInstalled', failed: 'codexUpdateFailed',
+  unconfirmed: 'codexUpdateUnconfirmed', stale: 'codexUpdateStale', busy: 'codexUpdateBusy', cancelled: 'codexUpdateCancelled',
+};
+const codexUpdateStartPhases = ['available', 'failed', 'cancelled', 'busy'];
+
+function paintCodexUpdate(view) {
+  const update = active?.kind === 'codex' && view?.status?.codexUpdate;
+  const phase = update && Object.hasOwn(codexUpdatePhases, update.phase) && update.phase;
+  const card = byId('codex-update');
+  card.hidden = !phase;
+  const host = active?.host || active?.node;
+  for (const [id, value] of [
+    ['codex-update-target', phase ? t('codexUpdateTarget', { ...update, host }) : ''],
+    ['codex-update-status', phase ? view.codexUpdateError || t(codexUpdatePhases[phase], { ...update, host }) : ''],
+  ]) {
+    const element = byId(id);
+    if (element.textContent !== value) element.textContent = value;
+  }
+  if (!phase) return false;
+  const terminal = byId('codex-update-terminal');
+  terminal.disabled = disconnected;
+  terminal.textContent = t(['available', 'manual', 'cancelled'].includes(phase) && canWrite()
+    ? 'codexUpdateSkipInTerminal' : 'agentTerminal');
+  const start = byId('codex-update-start');
+  const cancel = byId('codex-update-cancel');
+  start.hidden = accessRole !== 'owner' || !update.ticket || !codexUpdateStartPhases.includes(phase);
+  cancel.hidden = accessRole !== 'owner' || !update.ticket || phase !== 'checking';
+  start.textContent = t(['failed', 'busy'].includes(phase) ? 'codexUpdateRetry' : 'codexUpdateStart');
+  start.disabled = cancel.disabled = disconnected || Boolean(view.codexUpdateRequest || view.status.error);
+  return true;
+}
+
+async function changeCodexUpdate(action) {
+  const view = chatSession.view;
+  const update = view?.status?.codexUpdate;
+  if (accessRole !== 'owner' || disconnected || !update?.ticket || view.codexUpdateRequest || view.status.error
+      || !(action === 'cancel' ? update.phase === 'checking' : codexUpdateStartPhases.includes(update.phase))) return;
+  const { node, pane, agent } = view.target;
+  view.codexUpdateRequest = true;
+  delete view.codexUpdateError;
+  paintCodexUpdate(view);
+  try {
+    const result = await api('/api/codex-update', 'POST', { node, pane, agent, ticket: update.ticket, action });
+    if (chatSession.view === view) view.status.codexUpdate = result;
+  } catch (error) {
+    if (chatSession.view === view && error.name !== 'AbortError') {
+      view.codexUpdateError = t(error.code === 'codex_update_changed' ? 'codexUpdateStale'
+        : error.code === 'codex_update_unsupported' ? 'codexUpdateManual' : 'codexUpdateOutcomeUnknown');
+    }
+  } finally {
+    view.codexUpdateRequest = false;
+    if (chatSession.view === view) {
+      paintCodexUpdate(view);
+      refreshChatStatus(true);
+    }
+  }
+}
+
+function paintDecision(host, view, card) {
+  if (host.dataset.version === card.key && !host.hidden) return true;
+  const current = () => view === chatSession.view && view.status?.decision?.key === card.key
+    && !view.status.error && !disconnected && accessRole === 'owner' && !active.pane.inMode;
+  async function submit(payload) {
+    if (!current() || view.decisionBusy) return toast(t('pickerChanged'));
+    view.decisionBusy = true;
+    host.inert = true;
+    try {
+      const result = await api('/api/acp-decision', 'POST', { ...view.target, key: card.key, turn: card.turn, ...payload });
+      if (!result?.answered) throw new Error();
+      if (current()) delete view.status.decision;
+    } catch (error) {
+      if (view === chatSession.view) toast(t(error.code === 'picker_changed' ? 'pickerChanged' : 'pickerUnknown'));
+    } finally {
+      view.decisionBusy = false;
+      host.inert = false;
+      if (view === chatSession.view) refreshChatStatus(true);
+    }
+  }
+  const title = t(card.kind === 'permission' ? 'cliPermission' : 'pickerChoice');
+  const heading = make('h2', '', title);
+  heading.id = 'chat-picker-heading';
+  const form = decisionForm(card, t, (payload, trigger) => {
+    if (payload.action === 'answer' && card.kind === 'permission') {
+      showSheet(title, [make('p', '', card.title), make('pre', 'cli-detail', card.detail),
+        make('strong', '', card.options[payload.index]),
+        sheetActions(button(t('cancel'), 'secondary', () => closeSheet()), button(t('pickerConfirm'), 'primary', () => {
+          closeSheet();
+          void submit(payload);
+        }))], { trigger, adaptive: true });
+    } else void submit(payload);
+  });
+  host.replaceChildren(heading, form);
+  host.dataset.version = card.key;
+  host.hidden = false;
+  return true;
+}
+
+function paintPicker(view) {
+  const host = systemMessageCard(byId('chat-picker'), 'attention');
+  if (view?.status?.decision && !view.status.error && !disconnected && accessRole === 'owner' && !active.pane.inMode) {
+    return paintDecision(host, view, view.status.decision);
+  }
+  const card = view?.status?.picker;
+  if (!card || view.transcript.question || disconnected || view.status.error || active?.pane.inMode) {
+    host.hidden = true;
+    host.replaceChildren();
+    delete host.dataset.version;
+    return false;
+  }
+  const writable = accessRole === 'owner' && !view.pickerBusy && !chatSession.busy;
+  const version = JSON.stringify([view.key, card.key, writable, language]);
+  if (!host.hidden && host.dataset.version === version) return true;
+  host.dataset.version = version;
+  host.hidden = false;
+  const title = t(card.kind === 'permission' ? 'cliPermission' : card.kind === 'trust' ? 'pickerTrust' : card.kind === 'update' ? 'pickerUpdate' : 'pickerChoice');
+  const heading = make('h2', '', title);
+  heading.id = 'chat-picker-heading';
+  const label = card.options[card.selected];
+  const actions = make('div', 'codex-update-actions');
+  const act = async (action, index) => {
+    if (view !== chatSession.view || view.pickerBusy || accessRole !== 'owner' || disconnected
+        || view.status?.error || view.status?.picker?.key !== card.key) return toast(t('pickerChanged'));
+    view.pickerBusy = true;
+    paintPicker(view);
+    try {
+      const result = await api('/api/choose-picker', 'POST', { ...view.target, action, index, key: card.key, issued: view.status.picker.issued });
+      if (view === chatSession.view && !result.changed) toast(t('pickerUnknown'));
+    } catch (error) {
+      if (view === chatSession.view) toast(t(error.code === 'picker_changed' ? 'pickerChanged' : 'pickerUnknown'));
+    } finally {
+      view.pickerBusy = false;
+      if (view === chatSession.view) {
+        delete view.status.picker;
+        paintPicker(view);
+        refreshChatStatus(true);
+      }
+    }
+  };
+  const confirm = (event) => {
+    if (!['trust', 'permission'].includes(card.kind)) return act('confirm');
+    showSheet(title, [make('p', 'sheet-note', card.cwd),
+      ...(card.kind === 'permission' ? [make('pre', 'cli-detail', card.context)] : []), make('strong', '', label),
+      sheetActions(button(t('cancel'), 'secondary', () => closeSheet()), button(t('pickerConfirm'), 'primary', () => {
+        closeSheet();
+        void act('confirm');
+      }))], { trigger: event.currentTarget, adaptive: true });
+  };
+  const choices = card.options.map((option, index) => {
+    const item = button(option, 'picker-button', () => act('select', index));
+    item.setAttribute('aria-pressed', String(index === card.selected));
+    if (card.descriptions?.[index] && card.kind !== 'update') item.append(make('small', '', card.descriptions[index]));
+    item.disabled = !writable || index === card.selected;
+    return item;
+  });
+  if (writable) {
+    if (card.cancel) actions.append(button(t('cancel'), 'secondary', () => act('cancel')));
+    if (card.toggle && card.kind === 'choice') actions.append(button(t('pickerToggle'), 'secondary', () => act('toggle')));
+    if (card.kind !== 'update' || /^Skip(?: until next version)?$/i.test(label)) {
+      actions.append(button(t('pickerUse', { label }), 'primary', confirm));
+    }
+  }
+  host.replaceChildren(heading, make('p', '', card.prompt ?? card.context), ...choices, actions);
+  return true;
+}
+
+// Use the same live capabilities for the visible action and the POST target.
+function deliveryRoute(view, features, images, pending) {
+  const status = view.status || {};
+  const turn = status.steerReady && status.steerTurnId
+    ? { state: 'running', id: status.steerTurnId } : view.transcript.turn;
+  const deferAgy = antigravityQueueMode(features);
+  if (deferAgy === 'antigravity-fenced' && features.nativeSteering && active.state === 'working'
+      && !images.length && !pending) return { nativeAgy: true };
+  if (deferAgy) return { deferAgy, steerIfBusy: deferAgy === 'antigravity-fenced' && features.queueSteering
+    && active.state === 'working' && !images.length && !pending };
+  if (active.state !== 'working' || !active.thread || status.error || status.inputBlock
+      || turn?.state !== 'running' || !turn.id || images.length || pending) return {};
+  if (status.steerReady === true && !status.terminalDraft) return { steerTurnId: turn.id };
+  if (status.queueReady === true) return { queueTurnId: turn.id };
+  return {};
 }
 
 function paintComposer() {
   const view = chatSession.view;
-  if (!view) return;
+  byId('chat-agent-handoff').hidden = !view || !chatState.draft(codingAgentHandoffKey(view.target));
+  if (!view) { paintCodexUpdate(); paintPicker(); return; }
+  if (disconnected && view.commandResult?.interactive) paintCommandDialog(view, null);
   const { key } = view;
   chatInput.readOnly = !executorViewReady(view);
   const submitting = chatSession.busy;
@@ -3103,7 +4287,10 @@ function paintComposer() {
   paintDraftQuote(key);
   const features = activeFeatures();
   const question = view.transcript.question;
-  paintChatQuestion(question, { enabled: canWrite() && !disconnected && !submitting && !active.pane.inMode, connected: !disconnected });
+  paintChatQuestion(question, { enabled: canWrite() && !disconnected && !submitting && !active.pane.inMode, connected: !disconnected },
+    view.transcript.questionNotice);
+  const hasCodexUpdate = paintCodexUpdate(view);
+  const hasPicker = paintPicker(view);
   const { inputBlock, inputReady, interruptReady, interruptTurnId, queueReady, terminalDraft,
     error: statusError } = view.status || {};
   const trae = active.kind === 'trae';
@@ -3115,50 +4302,63 @@ function paintComposer() {
   const hasDraft = Boolean(chatInput.value.trim() || draftImages.length);
   const traeTurn = view.transcript.turn;
   const pending = chatState.settings(key).pending;
-  const queueableTrae = trae && active.state === 'working' && queueReady === true
-    && traeTurn?.state === 'running' && Boolean(traeTurn.id) && !draftImages.length && !pending;
-  const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'working'] : ['idle'] : ['idle', 'done', 'unknown'];
-  const ready = !question && !inputBlock && !terminalInMode
-    && (queueableTrae && !statusError || writableStates.includes(active.state)
-      && (!checksReadiness || (inputReady === true && !statusError)));
+  const { steerTurnId, queueTurnId, deferAgy: agyQueue, steerIfBusy, nativeAgy } = deliveryRoute(view, features, draftImages, pending);
+  const steering = Boolean(steerTurnId || nativeAgy);
+  const runningAction = steering || Boolean(queueTurnId);
+  const queueableAgy = agyQueue && (!draftImages.length || features.queueImages);
+  const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'background', 'working'] : ['idle', 'background'] : ['idle', 'done', 'background', 'unknown'];
+  const ready = !hasPicker && !question && !view.transcript.questionMayStillBeActive && !terminalInMode
+    && (queueableAgy || !inputBlock && (runningAction && !statusError || !agyQueue && writableStates.includes(active.state)
+      && (!checksReadiness || (inputReady === true && !statusError))));
   if (stopRequests.get(key)?.delivered && (!(trae || agy) || stopRequests.get(key).finished)
-      && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
+      && ['idle', 'done', 'background'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
   const pendingStop = request && !request.finished;
   const state = question || inputBlock ? 'blocked' : request?.finished && active.state === 'working' ? 'idle' : active.state;
   const working = state === 'working';
   const sendButton = byId('send');
   const changingSpeed = speedRequests.has(key);
-  const sendLabel = t(queueableTrae ? 'traeQueueNext' : 'send');
+  const sendLabel = t(agyQueue === 'unavailable' ? 'send'
+    : steerIfBusy || runningAction && steering ? 'steerTurn'
+    : queueableAgy || runningAction ? 'traeQueueNext' : 'send');
+  sendButton.classList.toggle('steer-turn', Boolean(steerIfBusy || runningAction && steering));
   sendButton.setAttribute('aria-label', sendLabel);
   sendButton.dataset.tooltip = sendLabel;
   sendButton.disabled = !ready || pendingStop || (request && !request.delivered)
     || submitting || changingSpeed || disconnected || chatInput.readOnly || composerImages.pending(key);
+  const followUp = byId('send-follow-up');
+  followUp.hidden = !(steering && view.status?.followUpReady && hasDraft);
+  followUp.disabled = sendButton.disabled;
+  followUp.onclick = () => { if (chatSession.view === view) void send(chatInput.value, null, steerTurnId); };
   composerImages.paint(imageContext());
   paintChatIssues();
-  const label = pendingStop ? t('stoppingTurn') : stateNames[state] || stateNames.unknown;
+  const label = pendingStop ? t('stoppingTurn') : directionStateName(state, inputBlock || active.blockedReason, active.backgroundTasks);
   const display = byId('chat-status');
   if (display.textContent !== label) display.textContent = label;
   const blocked = state === 'blocked';
   const failed = chatState.deliveries(key).findLast((entry) => entry.state === 'failed');
   const traeSignIn = trae
     && (inputBlock === 'trae_sign_in' || (blocked && active.blockedReason === 'authentication'));
+  const blockReason = inputBlock || active.blockedReason;
   const explanation = traeSignIn ? chatInputBlocks.trae_sign_in
-    : Object.hasOwn(chatInputBlocks, inputBlock) ? chatInputBlocks[inputBlock] : null;
+    : Object.hasOwn(chatInputBlocks, blockReason) ? chatInputBlocks[blockReason] : null;
   const alreadyExplained = explanation && failed?.errorCode === explanation.error;
   const unreadableCodexInput = active.kind === 'codex' && checksReadiness && inputReady === false
     && !blocked && !statusError && !failed && writableStates.includes(active.state) && hasDraft;
   const canStopTrae = !statusError && interruptReady === true && traeTurn?.state === 'running' && Boolean(traeTurn.id);
-  const waitingForTrae = trae && working && hasDraft && !queueableTrae && !pendingStop && !statusError && !disconnected;
+  const waitingForTrae = working && hasDraft && !runningAction && !agyQueue && !features.sendWhileWorking && !pendingStop && !statusError && !disconnected;
   const traeDraftInTerminal = trae && terminalDraft && hasDraft && !working && !blocked && !statusError;
-  byId('chat-blocked').hidden = Boolean(question)
-    || !(terminalInMode || (blocked && !alreadyExplained) || unreadableCodexInput || waitingForTrae || traeDraftInTerminal);
-  if (terminalInMode || blocked || unreadableCodexInput || waitingForTrae || traeDraftInTerminal) {
+  const agyAttachmentWaiting = agyQueue && !features.queueImages && draftImages.length > 0;
+  byId('chat-blocked').hidden = hasPicker || Boolean(question) || (hasCodexUpdate && inputBlock === 'codex_update' && !terminalInMode)
+    || !(terminalInMode || (blocked && !alreadyExplained) || unreadableCodexInput || waitingForTrae || traeDraftInTerminal || agyAttachmentWaiting);
+  if (terminalInMode || blocked || unreadableCodexInput || waitingForTrae || traeDraftInTerminal || agyAttachmentWaiting) {
     const message = byId('chat-blocked-message');
     const text = t(terminalInMode ? terminalModeLabel || 'agentTerminalMode'
       : unreadableCodexInput ? 'agentCodexInputUnavailable'
+      : waitingForTrae && !trae ? 'pickerWait'
       : waitingForTrae ? canStopTrae ? 'traeWaitOrStop' : 'traeWaitOrTerminal'
       : traeDraftInTerminal ? 'traeDraftInTerminal'
+      : agyAttachmentWaiting ? 'agyQueueTextOnly'
       : explanation?.label || ({ hook_review: 'agentHookReview', authentication: 'agentAuthentication',
         account_ineligible: 'agentAccountIneligible', acp_unavailable: 'agentAcpUnavailable' })[active.blockedReason] || 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
@@ -3214,13 +4414,15 @@ function paintComposer() {
     queued?.permission && t('queuedSetting', { value: permissionProfileLabel(queued.permission, queued.permissionLabelKey) }),
   ].filter(Boolean).join('\n');
   permissions.setAttribute('aria-label', t('permission') + ' · ' + permissions.dataset.tooltip.replace('\n', ' · '));
-  byId('chat-next-turn').hidden = !(features.model && queued?.model || features.permission && queued?.permission);
+  byId('chat-next-turn').hidden = state === 'done'
+    || !(features.model && queued?.model || features.permission && queued?.permission);
   const composerLabel = byId('composer-label');
   composerLabel.style.setProperty('--state-color', stateToken(pendingStop ? 'working' : state, { id: active.node }));
   composerLabel.toggleAttribute('data-working', working && !pendingStop);
   paintChatGoal(activeChatStatus()?.goal);
   if (mainSheet.isOpen && settingsEditor?.form.isConnected) settingsEditor.update?.();
   resizeComposer();
+  reportExecutorView(view);
 }
 
 function modelStatusLabel({ model, label, effort, speed }) {
@@ -3289,6 +4491,17 @@ function showChatGoal({ currentTarget }) {
   showSheet(byId('chat-goal-status').textContent, [detail], { trigger: currentTarget, adaptive: true });
 }
 
+function paintCommandDialog(view, dialog) {
+  if (!view?.commandResult || byId('command-result').hidden) return;
+  if (dialog) view.commandResult.interactive = true;
+  if (!view.commandResult.interactive) return;
+  const matches = dialog?.kind === 'replace_goal' && typeof dialog.text === 'string'
+    && typeof dialog.objective === 'string' && view.commandResult.expectedGoal
+    && codexGoalMatches(dialog.objective, view.commandResult.expectedGoal);
+  byId('command-result-text').textContent = matches
+    ? dialog.text : t('agentCodexDialogUnavailable');
+}
+
 function refreshChatStatus(force = false) {
   const checkReadiness = checksComposerReadiness();
   const view = chatSession.view;
@@ -3305,27 +4518,45 @@ function refreshChatStatus(force = false) {
     .then((settings) => {
       if (!current()) return;
       delete observed.error;
-      if (Object.hasOwn(settings, 'inputBlock')) observed.inputBlock = settings.inputBlock;
+      if (settings.codexUpdate?.phase !== observed.codexUpdate?.phase || settings.codexUpdate?.ticket !== observed.codexUpdate?.ticket) {
+        delete view.codexUpdateError;
+      }
+      observed.codexUpdate = settings.codexUpdate ?? null;
+      observed.picker = settings.picker ?? null;
+      observed.decision = settings.decision ?? null;
+      observed.steerTurnId = settings.steerTurnId;
+      observed.followUpReady = settings.followUpReady;
+      if (typeof settings.inputReady === 'boolean') {
+        observed.inputReady = settings.inputReady;
+        observed.inputBlock = settings.inputBlock ?? null;
+      } else if (Object.hasOwn(settings, 'inputBlock')) observed.inputBlock = settings.inputBlock;
+      if (view.commandResult) paintCommandDialog(view, settings.terminalDialog ?? null);
       if (Object.hasOwn(settings, 'goal')) observed.goal = settings.goal;
       observed.modelWritable = settings.modelWritable;
       observed.permissionWritable = settings.permissionWritable;
       observed.settingsReady = settings.settingsReady;
       if (Array.isArray(settings.speedModes)) observed.speedModes = settings.speedModes;
-      if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
       observed.interruptReady = settings.interruptReady;
       observed.interruptTurnId = settings.interruptTurnId;
       observed.queueReady = settings.queueReady;
+      observed.steerReady = settings.steerReady;
       observed.terminalDraft = settings.terminalDraft;
       const request = stopRequests.get(key);
       if (request?.agy) observeAntigravityStop(key, request, settings.interruptResult, observed);
-      if (features.model || features.permission || features.speed) chatState.observeSettings(key, settings);
+      if (features.model || features.permission || features.speed) {
+        observed.profileChange = chatState.restoredProfile(key, target, settings);
+        chatState.observeSettings(key, settings);
+      }
     })
     .catch((error) => {
-      if (current() && error.name !== 'AbortError') observed.error = error.message || t('requestFailed');
+      if (current() && error.name !== 'AbortError') {
+        observed.error = error.message || t('requestFailed');
+        paintCommandDialog(view, null);
+      }
     })
     .finally(() => {
       observed.loading = false;
-      observed.until = Date.now() + (checkReadiness && observed.inputReady !== true ? 1_000 : 5_000);
+      observed.until = deadline(checkReadiness && observed.inputReady !== true ? 'readiness' : 'status');
       if (current()) {
         if (observed.error) chatReadIssues.set(key, { target, error: observed.error });
         else chatReadIssues.delete(key);
@@ -3467,6 +4698,13 @@ async function showChatSettings() {
       return;
     }
     if (!isCurrent()) return;
+    const route = status.lastRoute;
+    const evidence = Object.hasOwn(status, 'lastRoute') && make('p', 'sheet-note model-route',
+      route ? t('lastModelRoute', { provider: route.provider, served: route.served,
+        time: new Date(route.time).toLocaleString() }) + (route.requested !== route.served
+        ? ' · ' + t('requestedModelRoute', { requested: route.requested }) : '') : t('unknownModelRoute'));
+    loading.querySelector('.model-route')?.remove();
+    if (evidence) loading.prepend(evidence);
     const { models, model, effort } = status;
     chatState.observeSettings(key, status);
     paintComposer();
@@ -3509,11 +4747,12 @@ async function showChatSettings() {
     setPicker(modelPicker, t('model'), modelOptions, queued?.model || model || observed?.model, updateEfforts);
     updateEfforts(modelPicker.value, queued?.effort ?? effort ?? observed?.effort);
     form.append(modelLabel, effortLabel);
+    if (evidence) form.append(evidence);
     if (status.modelScope === 'native-default') form.append(make('p', 'sheet-note', t('agyModelDefault')));
     form.append(availability, error, sheetActions(submit));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      if (submit.disabled || !currentSettingsForm(view, form)) return;
+      if (submit.disabled || !currentSettingsForm(view, form) || !executorViewReady(view)) return;
       const selected = models.find(({ id }) => id === modelPicker.value);
       const thinking = effortPicker.value || null;
       if (!settingsReady()) {
@@ -3561,7 +4800,7 @@ function currentSettingsForm(view, form) {
 function settingsReady() {
   const status = activeChatStatus();
   return Boolean(chatSession.view) && !status?.inputBlock && status?.settingsReady !== false
-    && ['idle', 'done'].includes(active.state) && !active.pane.inMode && !chatSession.busy;
+    && ['idle', 'done', 'background'].includes(active.state) && !active.pane.inMode && !chatSession.busy;
 }
 
 function hasChatTarget(operation) {
@@ -3584,6 +4823,7 @@ function finishChatOperation(operation) {
   if (!chatSession.finish(operation)) return;
   paintComposer();
   paintOutgoing();
+  reportExecutorView(chatSession.view);
 }
 
 function chatTarget(item = active) {
@@ -3595,26 +4835,101 @@ function chatQuery(target, kind) {
   return { ...query, ...(thread ? { thread } : {}), ...(kind ? { kind } : {}) };
 }
 
-async function answerChatQuestion(question, answers) {
+function questionAttemptKey(target) {
+  return 'workbench-agy-question:' + JSON.stringify([target.node, target.agent, target.thread, target.pane]);
+}
+
+function saveQuestionAttempt(target, attempt) {
+  try {
+    const key = questionAttemptKey(target);
+    if (attempt) sessionStorage.setItem(key, JSON.stringify(attempt));
+    else sessionStorage.removeItem(key);
+  } catch {}
+}
+
+function recordedQuestionAttempt(query) {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(questionAttemptKey(query)));
+    if (/^[0-9a-f]{64}$/u.test(value?.id || '') && /^[0-9a-f]{64}$/u.test(value?.receipt || '')) return value;
+  } catch {}
+}
+
+function reconcileQuestionResult(target, query, page) {
+  const attempt = page.questionAttempt || target.questionLocalAttempt || recordedQuestionAttempt(query);
+  if (!attempt) return;
+  if (attempt.receipt && page.questionReceipt?.id === attempt.id && page.questionReceipt.digest === attempt.receipt) {
+    target.questionNotice = 'agyQuestionConfirmed';
+    target.questionMayStillBeActive = false;
+    target.answeredQuestion = attempt.id;
+    target.questionLocalAttempt = null;
+    saveQuestionAttempt(query, null);
+    return;
+  }
+  if (page.question && page.question.id !== attempt.id) {
+    target.questionNotice = null;
+    target.questionMayStillBeActive = false;
+    target.questionLocalAttempt = null;
+    saveQuestionAttempt(query, null);
+    return;
+  }
+  target.questionNotice = 'agyQuestionUnconfirmed';
+  target.questionMayStillBeActive = !page.questionReceipt && Boolean(page.questionAttempt || page.question?.id === attempt.id);
+  return attempt.id;
+}
+
+async function answerChatQuestion(question, answer, revision, receipt) {
   const view = chatSession.view;
-  if (!canWrite() || disconnected || view?.transcript.question?.id !== question) throw new Error(t('chatSendTargetChanged'));
+  const matches = () => view?.transcript.question?.id === question && view.transcript.question.revision === revision;
+  if (!canWrite() || disconnected || !matches()) throw new Error(t('chatSendTargetChanged'));
   const operation = chatSession.begin(view);
   if (!operation) throw new Error(t('chatSendTargetChanged'));
+  const { transcript } = view;
+  transcript.questionReadVersion = (transcript.questionReadVersion || 0) + 1;
+  transcript.questionAnswering = true;
+  let refresh = false;
+  let attempted = false;
   try {
     paintComposer();
     const release = rightPanel.releaseInput(operation.target);
     if (release && !await release) throw new Error(t('chatTerminalReleaseUnconfirmed'));
-    if (!chatSession.isCurrent(operation) || view.transcript.question?.id !== question) throw new Error(t('chatSendTargetChanged'));
-    await api('/api/chat-question', 'POST', { ...operation.target, question, answers });
+    if (!chatSession.isCurrent(operation) || !matches()) throw new Error(t('chatSendTargetChanged'));
+    if (receipt) {
+      transcript.questionLocalAttempt = { id: question, receipt };
+      saveQuestionAttempt(operation.target, transcript.questionLocalAttempt);
+      attempted = true;
+    }
+    const reply = await api('/api/chat-question', 'POST', { ...operation.target, question,
+      ...(revision ? { revision, action: answer } : { answers: answer }) });
     if (chatSession.isCurrent(operation)) {
-      view.transcript.answeredQuestion = question;
-      view.transcript.question = null;
-      loadHistory();
+      transcript.question = revision ? reply.question : null;
+      if (reply.review && transcript.question) transcript.question.review = reply.review;
+      if (attempted) reconcileQuestionResult(transcript, operation.target, { questionReceipt: reply.receipt });
+      if (!revision && !transcript.question) transcript.answeredQuestion = question;
+      refresh = true;
     }
   } catch (error) {
-    if (chatSession.isCurrent(operation) && error.code === 'trae_question_changed') loadHistory();
+    const unconfirmed = attempted && (error.code === 'agy_question_unconfirmed' || !error.status || error.status >= 500);
+    if (attempted && !unconfirmed) {
+      transcript.questionLocalAttempt = null;
+      saveQuestionAttempt(operation.target, null);
+    }
+    if (unconfirmed && chatSession.isCurrent(operation)) {
+      transcript.question = null;
+      transcript.questionNotice = 'agyQuestionUnconfirmed';
+      transcript.questionMayStillBeActive = true;
+    }
+    refresh = unconfirmed || ['trae_question_changed', 'agy_question_changed'].includes(error.code);
     throw error;
-  } finally { finishChatOperation(operation); }
+  } finally {
+    transcript.questionAnswering = false;
+    transcript.questionReadVersion++;
+    finishChatOperation(operation);
+    if (refresh && transcript === chatSession.transcript) {
+      void Promise.resolve(transcript.loading).then(() => {
+        if (transcript === chatSession.transcript) loadHistory();
+      });
+    }
+  }
 }
 
 function suggestionToken() {
@@ -3667,23 +4982,16 @@ function updateSuggestions() {
   const list = byId('chat-suggestions');
   const view = chatSession.view;
   const key = suggestionCacheKey(view, token.kind);
-  let data = suggestionCache.get(key);
-  if (!data || data.until <= Date.now()) {
+  const data = suggestionCache.request(key, async () => {
     const { target } = view;
-    data = { until: Infinity };
-    suggestionCache.set(key, data);
-    if (suggestionCache.size > 64) suggestionCache.delete(suggestionCache.keys().next().value);
-    const request = token.kind === 'commands' ? api('/api/chat-commands', 'POST', target)
-      : api(pathWith('/api/chat-capabilities', chatQuery(target, token.kind)));
-    data.job = request.then(({ suggestions }) => { data.options = suggestions; }, (error) => { data.error = error.message; })
-      .finally(() => {
-        data.job = null;
-        data.until = Date.now() + (data.error ? 2000 : 30_000);
-        const current = chatSession.view;
-        if (current && suggestionCache.get(key) === data && document.activeElement === chatInput
-            && suggestionCacheKey(current, token.kind) === key && suggestionToken()?.kind === token.kind) updateSuggestions();
-      });
-  }
+    const result = await (token.kind === 'commands' ? api('/api/chat-commands', 'POST', target)
+      : api(pathWith('/api/chat-capabilities', chatQuery(target, token.kind))));
+    return result.suggestions;
+  }, () => {
+    const current = chatSession.view;
+    if (current && document.activeElement === chatInput && suggestionCacheKey(current, token.kind) === key
+        && suggestionToken()?.kind === token.kind) updateSuggestions();
+  });
   const query = token.prefix.toLowerCase();
   suggestionItems = (data.options || []).filter(({ name, label }) =>
     !query || name.toLowerCase().includes(query) || label.toLowerCase().includes(query));
@@ -3736,7 +5044,7 @@ async function runSlash(text, view) {
   try {
     await suggestionCache.get(suggestionCacheKey(view, 'commands'))?.job;
     if (!chatSession.isCurrent(operation)) return;
-    const { output, queued } = await api('/api/chat-command', 'POST', { ...operation.target, text: command });
+    const { output, queued, terminalDialog, terminalDialogVersion } = await api('/api/chat-command', 'POST', { ...operation.target, text: command });
     if (!chatSession.owns(operation)) return;
     const current = chatSession.isCurrent(operation);
     if ((current || hasChatTarget(operation)) && chatState.draftVersion(operation.key) === draftVersion
@@ -3745,8 +5053,14 @@ async function runSlash(text, view) {
       if (current && chatInput.value === text) chatInput.value = '';
     }
     if (!current) return;
-    byId('command-result-text').textContent = output || t(queued ? 'commandQueued' : 'commandSent');
+    view.commandResult = { interactive: false, expectedGoal: /^\/goal\s+(.+)$/iu.exec(command)?.[1] };
+    // Older paired nodes can return a foreground picker mixed with transcript.
+    const unreadableLegacyGoal = !terminalDialog && terminalDialogVersion !== 1 && !queued && /^\/goal\s+\S/iu.test(command);
+    byId('command-result-text').textContent = unreadableLegacyGoal
+      ? t('agentCodexDialogUnavailable') : output || t(queued ? 'commandQueued' : 'commandSent');
     byId('command-result').hidden = false;
+    if (terminalDialog) paintCommandDialog(view, terminalDialog);
+    else if (unreadableLegacyGoal) view.commandResult.interactive = true;
     refresh(true);
     if (/^\/(?:model|reasoning|permissions|fast|ultrafast|goal)\b/i.test(command)) refreshChatStatus(true);
   } catch (error) {
@@ -3823,7 +5137,7 @@ async function showPermissionSettings() {
     form.append(picker, description, error, sheetActions(terminal, submit));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      if (submit.disabled || !currentSettingsForm(view, form)) return;
+      if (submit.disabled || !currentSettingsForm(view, form) || !executorViewReady(view)) return;
       const permission = picker.value;
       if (!settingsReady()) {
         chatState.queueSettings(key, { permission, permissionLabelKey: profiles.find(({ id }) => id === permission)?.labelKey });
@@ -3870,17 +5184,28 @@ function loadHistory(older = false) {
   const { node, agent, thread } = view.target;
   const query = { node, agent, thread, includeSkills: '1' };
   if (older) query.before = target.before;
+  else {
+    const attempt = target.questionLocalAttempt || recordedQuestionAttempt(view.target);
+    if (attempt) query.questionReceipt = attempt.id;
+  }
   target.loading = readHistory(target, query, older);
   return target.loading;
 }
 
 async function readHistory(target, query, older) {
   if (older) byId('history-progress').hidden = false;
+  const questionReadVersion = target.questionReadVersion;
   let pageLoaded = false;
   try {
-    const page = await api(pathWith('/api/history', query));
-    if (target !== chatSession.transcript) return;
+    const current = () => target === chatSession.transcript;
+    const snapshot = await api(pathWith('/api/history', query));
+    if (!current()) return;
+    target.replay ??= new HistoryReplay();
+    const page = older ? snapshot : await target.replay.recover(snapshot,
+      (before) => api(pathWith('/api/history', { ...query, before })), current);
+    if (!page || !current()) return;
     const { before } = page;
+    if (page.gapBefore) target.before = page.gapBefore;
     const recentBefore = Number.isSafeInteger(before) && before > 0 ? before : null;
     const firstMessageTime = page.messages[0]?.time;
     const recentChanged = !older && (!target.loaded || recentBefore !== target.recentBefore
@@ -3893,9 +5218,18 @@ async function readHistory(target, query, older) {
     if (!older) {
       target.recentBefore = recentBefore;
       target.firstMessageTime = firstMessageTime;
-      const question = page.question && page.question.id !== target.answeredQuestion ? page.question : null;
-      const changed = target.question?.id !== question?.id;
-      target.question = question;
+      let changed = false;
+      if (!target.questionAnswering && target.questionReadVersion === questionReadVersion) {
+        const previousNotice = target.questionNotice;
+        const previousActive = target.questionMayStillBeActive;
+        const watching = reconcileQuestionResult(target, chatSession.view.target, page);
+        const question = page.question && page.question.id !== target.answeredQuestion && page.question.id !== watching ? page.question : null;
+        changed = target.question?.id !== question?.id || target.question?.revision !== question?.revision
+          || previousNotice !== target.questionNotice || previousActive !== target.questionMayStillBeActive;
+        if (!changed && question && target.question?.review) question.review = target.question.review;
+        if (question) target.questionNotice = null;
+        target.question = question;
+      }
       if (observeChatTurn(target, page.turn) || changed) paintComposer();
     }
     const previous = target.loaded;
@@ -3903,12 +5237,29 @@ async function readHistory(target, query, older) {
     if (older) target.before = Number.isSafeInteger(before) && before > 0 && before < target.before ? before : null;
     target.loaded = true;
     const added = messages.filter(({ id }) => !target.rows.has(id)).sort((left, right) => left.id - right.id);
+    let foldVisibilityChanged = false;
     for (const message of messages) {
-      const { id, role, tools } = message;
+      const { id, role, thought, thoughtText, tools } = message;
       const element = target.elements.get(id);
-      if (element) applyMessageFilter(element, message);
-      if (element && !target.workbench.has(id) && (role === 'assistant' || role === 'user')) {
-        target.rows.get(id).tools = tools;
+      const previousRow = target.rows.get(id);
+      if (element && role === 'assistant' && previousRow && previousRow.text !== message.text && !target.workbench.has(id)) {
+        const body = element.querySelector(':scope > .message-content');
+        if (body) {
+          body.replaceWith(messageContent(message.text, false));
+          target.folds.delete(id);
+          previousRow.text = message.text;
+          foldVisibilityChanged = true;
+        }
+      }
+      if (element && role === 'assistant' && previousRow && (previousRow.thought !== thought || previousRow.thoughtText !== thoughtText)) {
+        paintMessageThought(element, message, element.querySelector(':scope > .message-content'), t);
+        previousRow.thought = thought;
+        previousRow.thoughtText = thoughtText;
+      }
+      if (element && applyMessageFilter(element, message) && element.matches('article.message')) foldVisibilityChanged = true;
+      if (element && previousRow && (tools?.length || previousRow.tools?.length)
+          && !target.workbench.has(id) && (role === 'assistant' || role === 'user')) {
+        previousRow.tools = tools;
         paintMessageTools(element, tools, t, language, toolDetails, query);
       }
     }
@@ -3918,8 +5269,12 @@ async function readHistory(target, query, older) {
       if (message.role === 'user' && (!target.lastUser || message.id > target.lastUser.id)) target.lastUser = message;
     }
     const deliveriesChanged = (added.length || !previous) && renderHistory(target, added, older);
-    if (!added.length && previous) syncTurnTimings(target);
+    if (!added.length && previous) {
+      syncTurnTimings(target);
+      if (foldVisibilityChanged) syncMessageFolds(target);
+    }
     if (recentChanged || deliveriesChanged || added.some(({ role }) => role === 'user')) paintOutgoing();
+    if (!older) target.replay.commit(query.thread, page);
     pageLoaded = true;
   } catch (error) {
     if (target !== chatSession.transcript || !signedIn) return;
@@ -3990,8 +5345,10 @@ async function jumpToPreviousMessage() {
   }
 }
 
-function directionStateName(state, blockedReason) {
+function directionStateName(state, blockedReason, count) {
+  if (state === 'background' && count > 0) return t(count === 1 ? 'backgroundTask' : 'backgroundTasks', { count });
   if (state === 'blocked' && blockedReason === 'hook_review') return t('blockedHookReview');
+  if (state === 'blocked' && blockedReason === 'agy_terminal_approval') return t('agyApprovalWaiting');
   return Object.hasOwn(stateNames, state) ? stateNames[state] : stateNames.unknown;
 }
 
@@ -4140,7 +5497,7 @@ function messageMenu(event, region, { select, reply, copy, selectText, time }) {
 
 function bindChatPress(region, actions = {}) {
   const openMenu = (event) => {
-    if (event.target.closest('.message-fold-toggle')) return false;
+    if (event.target.closest('.message-fold-toggle, .message-thought > summary, .chat-client-link')) return false;
     if (!chatSession.transcript?.selected && linkActions.open(event)) return true;
     return Boolean(actions.select && messageMenu(event, region, actions));
   };
@@ -4192,7 +5549,8 @@ function paintChatHeaderActions() {
   const focused = document.activeElement;
   if (chatHeaderTerminal.hidden === Boolean(terminal) && mainSheet.isMenu && mainSheet.invoker === chatMenu) closeSheet();
   chatHeaderTerminal.hidden = !terminal;
-  chatHeaderTerminal.disabled = false;
+  chatHeaderTerminal.disabled = disconnected || !active?.pane?.key
+    || machines.find(({ id }) => id === active?.node)?.state !== 'online';
   const filterAvailable = Boolean(active?.thread && supportsChat());
   chatMenu.hidden = !showActions;
   if ((!showActions || !filterAvailable) && messageFilterSheet.invoker === chatMenu) messageFilterSheet.close();
@@ -4208,18 +5566,22 @@ function chatActivityContext() {
   const machine = available && machines.find(({ id }) => id === active.node);
   const queue = available && activeFeatures().queue && active.thread ? (active.kind || 'codex') : null;
   const tasks = Boolean(available && supportsChat() && (localAccess || sharedDirections));
+  const owner = Boolean(available && agentRole(active) === AgentRole.Owner);
   const blocked = machine?.state === 'online' && machine.snapshotAvailable !== false
     ? blockedDirectionExecutors(machine, active) : [];
   const target = confirmations || queue || tasks || blocked.length ? chatTarget() : null;
-  return { confirmations, queue, tasks, blocked, target,
-    key: target && JSON.stringify([target, active.confirmationThread, queue, tasks]) };
+  return { confirmations, queue, tasks, owner, blocked, target,
+    key: target && JSON.stringify([target, active.confirmationThread, queue, tasks, owner]) };
 }
 
-function paintChatActivity({ confirmations, queue, blocked, target, key } = chatActivityContext()) {
+function paintChatActivity({ confirmations, queue, tasks, owner, blocked, target, key } = chatActivityContext()) {
+  chatTasksTrigger.hidden = !(target && tasks);
+  chatTasksTrigger.disabled = disconnected;
   const board = confirmations && confirmationBoards.get(JSON.stringify([target, active.confirmationThread]));
   const pending = confirmations ? active.confirmationCount || 0 : 0;
   const queued = queue ? chatQueue.count || 0 : 0;
-  const count = pending + queued + blocked.length;
+  const unsent = queue ? chatQueue.unsentCount : 0;
+  const count = pending + queued + blocked.length + unsent;
   const label = count ? t('chatActivityCount', { count }) : t('chatActivity');
   chatActivityTrigger.hidden = !target;
   chatActivityTrigger.disabled = disconnected;
@@ -4231,17 +5593,18 @@ function paintChatActivity({ confirmations, queue, blocked, target, key } = chat
 
   if (!openChatActivity) return;
   if (openChatActivity.key !== key || !openChatActivity.panel.isConnected) {
-    if (mainSheet.isOpen && mainSheet.invoker === chatActivityTrigger) mainSheet.close();
+    if (mainSheet.isOpen && [chatActivityTrigger, chatTasksTrigger].includes(mainSheet.invoker)) mainSheet.close();
     closeChatActivity();
     return;
   }
-  for (const [badge, total] of [[openChatActivity.confirmationBadge, board?.pendingCount ?? pending],
+  if (openChatActivity.unsentBadge) chatQueue.unsent.parentElement.hidden = !unsent;
+  for (const [badge, total] of [[openChatActivity.unsentBadge, unsent], [openChatActivity.confirmationBadge, board?.pendingCount ?? pending],
     [openChatActivity.queueBadge, queued]]) {
     if (!badge) continue;
     badge.textContent = total || '';
     badge.hidden = !total;
   }
-  paintBlockedExecutors(openChatActivity, blocked, target);
+  if (openChatActivity.blockedList) paintBlockedExecutors(openChatActivity, blocked, target);
 }
 
 function paintBlockedExecutors(activity, members, target) {
@@ -4254,7 +5617,7 @@ function paintBlockedExecutors(activity, members, target) {
   activity.blockedFingerprint = fingerprint;
   blockedList.replaceChildren(...members.map(({ title, pane, role, agent, repeatedTitle }) => {
     const label = [agent?.manualTitle || agentRoleTitle(t, title, role), repeatedTitle && pane.pane].filter(Boolean).join(' · ');
-    const row = choice(label, directionStateName(agent.state, agent.blockedReason), () => {
+    const row = choice(label, directionStateName(agent.state, agent.blockedReason, agent.backgroundTasks), () => {
       const { blocked } = chatActivityContext();
       const latest = blocked.find((member) => member.pane.key === pane.key);
       if (!latest) return;
@@ -4300,10 +5663,8 @@ function confirmationTaskButton(task, returnConfirmationId) {
       control.disabled = true;
       try {
         initialTask = await api('/api/kanban/' + task.id);
-        const { owner, executor } = initialTask;
-        const isExecutor = executor?.thread === thread && taskAssigneeNode(owner, executor) === node;
-        const isOwner = direction && owner?.direction === direction && taskAssigneeNode(owner) === node;
-        if (!isExecutor && !isOwner) initialTask = null;
+        const { assignee } = initialTask;
+        if (assignee?.thread !== thread || (assignee.node ?? 'local') !== node) initialTask = null;
       } catch (error) {
         if (revision === viewRevision && control.isConnected) toast(error.status === 404 ? t('confirmationTaskUnavailable') : error.message);
         return;
@@ -4322,7 +5683,7 @@ function confirmationTaskButton(task, returnConfirmationId) {
 
 function showConfirmationRequest(context, message) {
   clearConfirmationContext();
-  const card = make('aside', 'confirmation-context-card workbench-message');
+  const card = systemMessageCard(make('aside', 'confirmation-context-card workbench-message'), 'attention');
   card.tabIndex = -1;
   const title = make('h3', 'confirmation-context-title', context.title);
   title.id = 'confirmation-context-title';
@@ -4494,10 +5855,11 @@ function clearActivityAccess() {
   chatQueue.reset();
 }
 
-function mountActivityTasks(activity, target, current) {
+function mountActivityTasks(activity, target, current, trigger = chatActivityTrigger, standalone = false) {
   const key = JSON.stringify(target);
   const panel = make('div', 'chat-activity-tasks');
-  const badge = chatActivitySection(activity, 'agentTasks', 'kanban', panel);
+  const badge = standalone ? make('span') : chatActivitySection(activity, 'agentTasks', 'kanban', panel);
+  if (standalone) activity.append(panel);
   badge.hidden = true;
   const loading = () => panel.replaceChildren(activityStatus(t('kanbanLoading'), { loading: true }));
   loading();
@@ -4510,7 +5872,7 @@ function mountActivityTasks(activity, target, current) {
     openTask(task) {
       if (!current()) return;
       closeSheet();
-      showKanbanTask(task, chatActivityTrigger, { scoped: true });
+      showKanbanTask(task, trigger, { scoped: true });
     },
   };
   function render(tasks) {
@@ -4566,7 +5928,7 @@ function mountActivityTasks(activity, target, current) {
 }
 
 function showChatActivity(confirmationId) {
-  const { confirmations, queue, tasks, target, key } = chatActivityContext();
+  const { confirmations, queue, tasks, owner, target, key } = chatActivityContext();
   if (!target || disconnected) return;
   closeChatActivity();
   let board;
@@ -4579,18 +5941,20 @@ function showChatActivity(confirmationId) {
     }
   }
   const panel = make('div', 'chat-activity-panel');
-  const blockedList = make('div', 'chat-activity-blocked');
-  const blockedBadge = chatActivitySection(panel, 'workbenchAttention', 'bell', blockedList);
-  const confirmationBadge = board && chatActivitySection(panel, 'confirmations', 'select', board.panel);
-  const queueBadge = queue && chatActivitySection(panel, 'chatQueue', 'queue', chatQueue.panel);
   const current = () => openChatActivity?.panel === panel && panel.isConnected && !disconnected
     && mainSheet.isOpen && mainSheet.invoker === chatActivityTrigger && chatActivityContext().key === key;
-  const activityTasks = tasks ? mountActivityTasks(panel, target, current) : null;
+  const activityTasks = null;
+  const blockedList = owner ? make('div', 'chat-activity-blocked') : null;
+  const blockedBadge = blockedList && chatActivitySection(panel, 'workbenchAttention', 'bell', blockedList);
+  const confirmationBadge = board && chatActivitySection(panel, 'confirmations', 'select', board.panel);
+  const unsentBadge = queue === 'antigravity' && chatActivitySection(panel, 'agyUnsent', 'bell', chatQueue.unsent);
+  if (unsentBadge) chatQueue.unsent.parentElement.hidden = !chatQueue.unsentCount;
+  const queueBadge = queue && chatActivitySection(panel, 'chatQueue', 'queue', chatQueue.panel);
   showSheet(t('chatActivity'), [panel], {
     anchor: chatActivityTrigger, trigger: chatActivityTrigger, adaptive: true,
   });
   openChatActivity = {
-    key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge, board, queue, tasks: activityTasks, current,
+    key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge, unsentBadge, board, queue, tasks: activityTasks, current,
     refresh(reopen = false) {
       if (!current()) return;
       board?.refresh(reopen);
@@ -4604,6 +5968,19 @@ function showChatActivity(confirmationId) {
     chatQueue.paint();
     chatQueue.refresh(true);
   }
+}
+
+function showChatTasks() {
+  const { tasks, owner, target, key } = chatActivityContext();
+  if (!tasks || !target || disconnected) return;
+  closeChatActivity();
+  const panel = make('div', 'chat-activity-panel');
+  const current = () => openChatActivity?.panel === panel && panel.isConnected && !disconnected
+    && mainSheet.isOpen && mainSheet.invoker === chatTasksTrigger && chatActivityContext().key === key;
+  const activityTasks = mountActivityTasks(panel, target, current, chatTasksTrigger, true);
+  showSheet(t('agentTasks'), [panel], { anchor: chatTasksTrigger, trigger: chatTasksTrigger, adaptive: true });
+  openChatActivity = { key, panel, tasks: activityTasks, current, refresh() { if (current()) activityTasks.load(); } };
+  openChatActivity.refresh();
 }
 
 const quoteLabels = { assistant: 'quotedAgent', user: 'quotedUser', report: 'quotedReport', assignment: 'quotedAssignment',
@@ -4675,7 +6052,14 @@ function workbenchNoticeText({ kind, question, headerLength }, text) {
   return text;
 }
 
+const cardVariants = new Map([
+  ['task', 'standard'], ['assignment', 'standard'], ['report', 'standard'],
+  ['inbox', 'standard'], ['handoff', 'standard'], ['managerTicket', 'standard'],
+  ['confirmation', 'standard'], ['turnInterrupted', 'warning'],
+]);
+
 function paintWorkbenchMessage(element, notice, row, pick, linkSender = true) {
+  systemMessageCard(element, cardVariants.get(row.workbench?.kind || notice.kind) || 'compact');
   element.classList.add('workbench-message', 'workbench-' + notice.kind);
   element.setAttribute('aria-label', workbenchNoticeStyle(notice).label);
   element.append(notice.kind === 'task' ? kanbanNoticeHeading(notice, pick)
@@ -4697,8 +6081,13 @@ function paintWorkbenchHistoryCard(element, notice, row, { pick, linkSender } = 
     element.append(body);
   } else if (notice.runId) {
     const run = make('details', 'hook-prompt-run');
-    run.append(make('summary', '', t('workbenchCodexHookRun')), make('code', '', notice.runId));
-    element.append(make('div', 'message-content hook-prompt-body', row.text), run);
+    run.append(make('summary', '', t('expandMessage')),
+      make('div', 'message-content hook-prompt-body', row.text),
+      make('small', 'workbench-field-label', t('workbenchCodexHookRun')), make('code', '', notice.runId));
+    run.addEventListener('toggle', () => {
+      run.firstElementChild.textContent = t(run.open ? 'collapseMessage' : 'expandMessage');
+    });
+    element.append(run);
   } else {
     element.append(messageContent(workbenchNoticeText(notice, row.text), false));
   }
@@ -4728,6 +6117,7 @@ function taskDetail(task, heading, split = false) {
     readTask: (id) => api('/api/kanban/' + id),
     adjustStatus: accessRole === 'owner' ? showTaskStatusEditor : null,
     routeTask: accessRole === 'owner' ? showTaskDispatch : null,
+    researchHelp: canWrite(),
     listRelationCandidates: accessRole === 'owner' ? async () => (await api('/api/kanban/index')).tasks : null,
     writeRelation: accessRole === 'owner' ? (target, linked) =>
       api('/api/kanban/' + task.id + '/relations/' + target, linked ? 'POST' : 'DELETE') : null,
@@ -4764,8 +6154,8 @@ function taskDetail(task, heading, split = false) {
 }
 
 function showTaskDispatch(task, trigger, reload) {
-  const ownerNode = task.owner.node ?? 'local';
-  const executorNode = task.executor?.node ?? ownerNode;
+  const ownerNode = task.assignee?.node ?? 'local';
+  const executorNode = task.assignee?.node ?? ownerNode;
   const hosts = machines.filter(({ id, state }) => state === 'online'
     && (sharedDirections || id === ownerNode));
   if (!hosts.some(({ id }) => id === executorNode)) {
@@ -4799,7 +6189,10 @@ function showTaskStatusEditor(task, trigger, reload) {
   submit.type = 'submit';
   submit.disabled = true;
   let selected = task.state;
-  const valid = taskStates.filter((state) => state === 'done' || (task.owner ? state !== 'backlog' : state === 'backlog'));
+  const valid = task.state === 'archived' ? ['archived', 'blocked', 'review', 'todo']
+    : task.state === 'cancelled' ? ['cancelled', task.assignee ? 'todo' : 'backlog']
+    : taskStates.filter((state) => state === 'archived' ? ['blocked', 'review', 'todo'].includes(task.state)
+      : !task.assignee || state !== 'backlog');
   function sync() {
     submit.disabled = selected === task.state || !note.value.trim();
   }
@@ -4826,7 +6219,7 @@ function showTaskStatusEditor(task, trigger, reload) {
       sync();
     }
   });
-  showSheet(t('kanbanAdjustStatus'), [form], { trigger });
+  showSheet(t(['cancelled', 'archived'].includes(task.state) ? 'kanbanReopenTask' : 'kanbanAdjustStatus'), [form], { trigger });
 }
 
 function refreshTaskSummaries(tasks) {
@@ -4874,7 +6267,7 @@ function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConf
   if (!linked) kanbanConfirmationReturn = returnConfirmationId ? { id: returnConfirmationId, revision: viewRevision } : null;
   const taskBody = byId('kanban-task-body');
   if ((confirmationId || reuse) && kanbanTaskView?.id === String(task.id) && taskBody.contains(kanbanTaskView.panel)) {
-    kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
+    kanbanTaskSheet.open({ trigger, drawer: 'single' });
     setKanbanTaskLocation(task.id);
     if (confirmationId) kanbanTaskView.focusConfirmation(confirmationId);
     kanbanTaskView.open();
@@ -4887,7 +6280,7 @@ function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConf
   taskBody.replaceChildren(details.panel);
   taskBody.scrollTop = 0;
   trigger?.focus({ preventScroll: true });
-  kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
+  kanbanTaskSheet.open({ trigger, drawer: 'single' });
   setKanbanTaskLocation(task.id, linked ? 'pushState' : 'replaceState');
   if (confirmationId) details.focusConfirmation(confirmationId);
   details.open(initialTask);
@@ -4963,7 +6356,7 @@ function openWorkbenchLink(url, trigger) {
   const node = url.searchParams.get('node');
   const taskSource = url.searchParams.get('fromTask');
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-  if (!uuid.test(direction || '') || (thread && !uuid.test(thread))) return false;
+  if (thread ? !uuid.test(thread) : !uuid.test(direction || '')) return false;
   const owner = { direction };
   const executor = thread ? { thread } : null;
   if (node) (executor || owner).node = node;
@@ -4974,7 +6367,17 @@ function openWorkbenchLink(url, trigger) {
 
 function kanbanNoticeHeading(task, pick) {
   const meta = make('div', 'message-meta');
-  const label = make('span', 'report-source', t('kanbanNotice', { id: task.id }));
+  const label = make('div', 'report-source');
+  const summary = make('div', 'task-notice-summary');
+  const event = { 'task.assigned': 'kanbanNoticeAssigned', 'task.updated': 'kanbanNoticeUpdated',
+    'task.retirement-requested': 'kanbanNoticeClosing' }[task.type];
+  if (event) summary.append(make('span', 'task-notice-event', t(event)));
+  summary.append(make('span', '', t('kanbanNotice', { id: task.id })));
+  if (task.senderTitle) summary.append(make('span', 'task-notice-sender', task.senderTitle));
+  if (Number.isSafeInteger(task.revision)) {
+    summary.append(make('span', '', t('kanbanNoticeRevision', { revision: task.revision })));
+  }
+  label.append(summary);
   if (localAccess) {
     const open = make('a', 'task-notice-title report-author-link', task.title);
     open.href = kanbanTaskHref(task.id);
@@ -4994,7 +6397,7 @@ function kanbanNoticeHeading(task, pick) {
   return meta;
 }
 
-function renderQueuedMessage(row) {
+function renderQueuedMessage(row, index) {
   const item = make('div', 'chat-queue-item');
   const machine = machines.find(({ id }) => id === active?.node);
   const metadata = workbenchMessage(row, active?.direction, machine?.agents || [], t);
@@ -5007,8 +6410,44 @@ function renderQueuedMessage(row) {
     item.append(quoteBlock(reply.quote));
     text = reply.text;
   }
-  if (text) item.append(make('p', 'chat-queue-text', text));
+  if (text && metadata && !metadata.runId) item.append(messageContent(text, false));
+  else if (text) item.append(make('p', 'chat-queue-text', text));
   if (row.attachments > 0) item.append(make('p', 'sheet-note', t('chatQueueAttachments', { count: row.attachments })));
+  const agyStates = { steering: 'agyQueueSteering', waiting: 'agyQueueWaiting', approval: 'agyTerminalApproval', draft: 'agyQueueTerminalDraft', viewer: 'agyQueueTerminalInUse',
+    placeholder: 'agyQueueUnverifiedDraft', terminal: 'agyQueueCheckTerminal',
+    target: 'agyQueueTargetChanged', terminal_process: 'agyQueueTerminalProcess', input_unverified: 'agyUnverifiedFailure', probing: 'agyQueueProbing',
+    cursor: 'agyQueueCursorPaused', confirming: 'agyQueueConfirming',
+    unconfirmed: 'sendUnconfirmed', manual: 'agyQueueManual' };
+  if (Object.hasOwn(agyStates, row.agyQueue)) {
+    item.append(make('p', 'sheet-note', t(agyStates[row.agyQueue])));
+    const manual = ['manual', 'terminal_process', 'input_unverified'].includes(row.agyQueue);
+    if (manual || row.agyQueue === 'unconfirmed') {
+      item.append(button(t('copyMessage'), 'plain', () => copyMessages([{ text: row.text }])));
+    }
+    const updateQueue = (label, path, data = {}) => {
+      const action = button(t(label), 'plain', async () => {
+        const target = chatSession.view?.target;
+        if (!target || disconnected || !canWrite()) return;
+        action.disabled = true;
+        try { await api(path, 'POST', { ...target, requestId: row.id, ...data }); }
+        catch (error) { toast(error.message); }
+        finally { action.disabled = false; chatQueue.refresh(true); }
+      });
+      action.disabled = disconnected;
+      return action;
+    };
+    if (!['probing', 'confirming'].includes(row.agyQueue) && canWrite()) {
+      if (index === 0) {
+        if (row.agyQueue === 'cursor') item.append(updateQueue('agyQueueResume', '/api/resume-queued-prompt'));
+        if (['placeholder', 'terminal', 'target', 'cursor'].includes(row.agyQueue)) {
+          item.append(updateQueue('agyQueueHold', '/api/hold-queued-prompt'));
+        }
+      }
+      const unconfirmed = row.agyQueue === 'unconfirmed';
+      const label = unconfirmed ? 'agyQueueDismissUnconfirmed' : manual ? 'agyQueueRemoveManual' : 'agyQueueRemove';
+      item.append(updateQueue(label, '/api/remove-queued-prompt', { unconfirmed }));
+    }
+  }
   return item;
 }
 
@@ -5037,7 +6476,7 @@ function messageImages(images) {
 
 function messageContent(text, human, images = [], preview, quote) {
   const body = make('div', human ? 'message-content bubble' : 'message-content');
-  renderMarkdownContent(body, chatMarkdown.render(text), t, () => !chatSession.transcript?.selected);
+  renderChatMarkdown(body, chatMarkdown, text, t, () => !chatSession.transcript?.selected);
   for (const block of body.querySelectorAll('pre, table')) block.classList.add('scrollable');
   if (preview) body.prepend(preview);
   else if (images.length) body.prepend(messageImages(images));
@@ -5067,10 +6506,18 @@ function historySkillLinks(skills, message, context, archiveTrigger) {
   return links;
 }
 
+function chatLinkTarget(link) {
+  const target = chatLinkTargets.get(link.closest('article[data-history-id]')) ?? (active?.pane && chatTarget());
+  if (!target?.message || workspaceLink(link.getAttribute('href'))?.path.startsWith('/') === false) return target;
+  const { message, ...chat } = target;
+  return chat;
+}
+
 function followChatLink(event) {
   if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   const link = event.target.closest('a[href]');
-  if (link && (openWorkbenchLink(new URL(link.href), link) || rightPanel.openLink(link, chatTarget()))) event.preventDefault();
+  if (!link || link.classList.contains('chat-client-link')) return;
+  if (openWorkbenchLink(new URL(link.href), link) || rightPanel.openLink(link, chatLinkTarget(link))) event.preventDefault();
 }
 
 function reconcileDeliveries(key, messages) {
@@ -5142,16 +6589,15 @@ function paintChatIssues() {
   if (!signedIn) return;
   const view = chatSession.view;
   const notices = [];
-  function add(key, expected, id, title, preview, currentActions) {
-    const { machine, item } = findIssueAgent(key, expected);
+  function add(key, expected, notice, currentActions, { machine, item } = findIssueAgent(key, expected)) {
     if (!machine) return;
     const target = item && chatTarget(item);
     const selected = Boolean(target && view?.key === key && sameChatTarget(view.target, target));
     const actions = selected ? currentActions(target) : target
       ? [{ label: t('openAgentNotice'), disabled: disconnected, run: () => openIssueConversation(key, target) }] : [];
-    const detail = [item?.title || t('chatIssueConversation', { ref: key.split('/').at(-1).slice(0, 8) }),
-      machine.name, preview].filter(Boolean).join(' · ');
-    notices.push({ key: id, title, detail, actions, selected });
+    const source = [item?.title || t('chatIssueConversation', { ref: key.split('/').at(-1).slice(0, 8) }),
+      machine.name].filter(Boolean).join(' · ');
+    notices.push({ ...notice, source, target: target || expected, actions, selected });
   }
   function terminalAction(key, target, takeInput) {
     return { label: t('agentTerminal'), disabled: disconnected, run(trigger) {
@@ -5162,9 +6608,12 @@ function paintChatIssues() {
   const failed = Array.from(chatState.failedDeliveries()).sort((a, b) => b.startedAt - a.startedAt);
   for (const entry of failed) {
     const uncertain = deliveryUncertain(entry);
-    const preview = entry.text.trim().replace(/\s+/g, ' ').slice(0, 70) || t('chatIssueAttachment');
-    const title = uncertain && entry.errorCode !== 'trae_queue_unconfirmed' ? t('sendUnconfirmed') : entry.error || t('messageSendFailed');
-    add(entry.key, entry.target, 'delivery/' + entry.id, title, preview, (target) => {
+    const queued = entry.errorCode === 'trae_queue_unconfirmed';
+    const message = entry.text.trim() ? entry.text : t('chatIssueAttachment');
+    const title = t(queued ? 'chatQueueUnconfirmed' : uncertain ? 'chatDeliveryUnconfirmed' : 'messageSendFailed');
+    const reason = [entry.error !== t('sendUnconfirmed') && entry.error,
+      uncertain && t('chatCheckBeforeResending')].filter(Boolean).join('\n') || t('requestFailed');
+    add(entry.key, entry.target, { key: 'delivery/' + entry.id, title, message, reason }, (target) => {
       const actions = uncertain ? [{ label: t('chatCheckHistory'), disabled: disconnected, run() {
         if (chatSession.view?.key === entry.key && sameChatTarget(chatSession.view.target, target)) void loadHistory();
       } }] : [{ label: t('retrySend'), disabled: byId('send').disabled || !canWrite(), run() {
@@ -5178,11 +6627,18 @@ function paintChatIssues() {
     });
   }
   for (const [key, { target, error }] of chatReadIssues) {
-    add(key, target, 'chat-status/' + key, t('chatStatusLoadFailed', { error }), '', () => [
+    // Read failures belong to one exact live target. A pane can acquire a
+    // thread after startup. Delivery failures keep their own retry identity.
+    const match = findIssueAgent(key, target);
+    if (!match.item) {
+      if (match.machine?.state === 'online' && match.machine.snapshotAvailable) chatReadIssues.delete(key);
+      continue;
+    }
+    add(key, target, { key: 'chat-status/' + key, title: t('chatStatusLoadFailed'), reason: error }, () => [
       { label: t('retrySend'), disabled: disconnected || Boolean(view.status?.loading), run() {
         if (chatSession.view?.key === key && sameChatTarget(chatSession.view.target, target)) refreshChatStatus(true);
       } }, terminalAction(key, target, false),
-    ]);
+    ], match);
   }
   notifications.setIssues(notices.sort((left, right) => Number(right.selected) - Number(left.selected)));
 }
@@ -5195,7 +6651,11 @@ function paintDelivery(article, entry) {
     slot.replaceChildren();
     if (entry.state === 'failed') {
       const discard = button(t('deleteFailedMessage'), 'plain delivery-delete', (event) => discardFailedDelivery(entry, event));
-      slot.append(discard);
+      const uncertain = deliveryUncertain(entry);
+      const reason = make('span', 'delivery-error', uncertain ? t('chatDeliveryUnconfirmed')
+        : entry.error || t('messageSendFailed'));
+      reason.setAttribute('role', 'status');
+      slot.append(reason, discard);
     } else if (entry.state === 'sending') {
       const indicator = make('span', 'delivery-pending');
       indicator.setAttribute('role', 'img');
@@ -5248,16 +6708,20 @@ function insertHistoryRows(container, rows) {
 }
 
 function syncMessageFolds(target) {
-  const historical = new Map(historicalMessageLimits(target.rows, target.workbench, unfoldedTurns));
-  for (const [id, fold] of target.folds) fold?.setHistorical(historical.has(id));
-  const newFolds = [];
+  const visibleRows = [...target.rows.values()].filter(({ id }) => target.elements.get(id)?.hidden === false);
+  const historical = new Map(historicalMessageLimits(visibleRows, target.workbench, unfoldedTurns));
+  const changedFolds = [];
+  for (const [id, fold] of target.folds) {
+    const eligible = historical.has(id);
+    if (fold?.setHistorical(eligible) && eligible) changedFolds.push(fold);
+  }
   for (const [id, limits] of historical) {
     if (target.folds.has(id)) continue;
     const fold = prepareMessageFold(target.elements.get(id), id, limits, t);
     target.folds.set(id, fold);
-    newFolds.push(fold);
+    changedFolds.push(fold);
   }
-  refreshMessageFolds(newFolds);
+  refreshMessageFolds(changedFolds);
 }
 
 function syncTurnTimings(target) {
@@ -5273,7 +6737,7 @@ function syncTurnTimings(target) {
     } else if (row.role === 'user' && !target.workbench.has(row.id)) {
       hasContent = false;
     } else if (!element.hidden && (target.workbench.has(row.id) || row.role === 'skill'
-        || row.text?.trim() || row.images || row.tools?.length)) {
+        || row.text?.trim() || row.thought || row.images || row.tools?.length)) {
       hasContent = true;
     }
   }
@@ -5299,9 +6763,11 @@ function renderHistory(target, added, older) {
   const machine = machines.find(({ id }) => id === active.node);
   const roster = machine?.agents || [];
   const context = { node: active.node, agent: active.id, thread: active.thread };
+  const linkTarget = chatTarget();
   const rows = added.map((row) => {
     if (row.role === 'stopped' || row.role === 'completed') {
       const notice = make('p', 'turn-timing');
+      if (row.role === 'stopped') systemMessageCard(notice, 'compact');
       const duration = elapsedLabel(row.durationMs);
       const clock = messageClock(row.time);
       if (row.role === 'stopped') notice.append(make('span', '', t('turnStopped')));
@@ -5321,6 +6787,8 @@ function renderHistory(target, added, older) {
     const human = row.role === 'user' && !workbench;
     const element = make('article', human ? 'message human' : 'message');
     element.dataset.historyId = row.id;
+    const recordedFileLink = active.kind === 'codex' && row.role === 'assistant' && Number.isSafeInteger(row.id) && row.id > 0;
+    chatLinkTargets.set(element, recordedFileLink ? { ...linkTarget, message: row.id } : linkTarget);
     if (workbench) target.workbench.set(row.id, workbench);
     target.elements.set(row.id, element);
     const pick = make('input', 'message-pick');
@@ -5369,7 +6837,9 @@ function renderHistory(target, added, older) {
       const images = Array.from({ length: Math.min(32, Number(row.images) || 0) }, (_, index) => ({
         src: pathWith('/api/history-image', { node: active.node, agent: active.id, thread: active.thread, message: row.id, index }),
       }));
-      element.append(pick, messageContent(row.text, human, images, previews.get(row.id), row.quote));
+      const content = messageContent(row.text, human, images, previews.get(row.id), row.quote);
+      element.append(pick, content);
+      if (row.thought) paintMessageThought(element, row, content, t);
       const clock = human && messageClock(row.time);
       if (clock) element.append(clock);
       if (!human) paintMessageTools(element, row.tools, t, language, toolDetails, {
@@ -5382,8 +6852,8 @@ function renderHistory(target, added, older) {
   for (const [index, element] of rows.entries()) applyMessageFilter(element, added[index]);
   insertHistoryRows(messages, rows);
 
-  syncMessageFolds(target);
   syncTurnTimings(target);
+  syncMessageFolds(target);
 
   if (older || anchor) {
     if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
@@ -5392,15 +6862,32 @@ function renderHistory(target, added, older) {
   return deliveriesChanged;
 }
 
-async function send(text = chatInput.value, retry = null) {
+async function send(text = chatInput.value, retry = null, nextTurn = null) {
   const view = chatSession.view;
-  if (!view || !canWrite() || byId('send').disabled) return;
+  if (!view || !canWrite() || !executorViewReady(view) || byId('send').disabled) return;
   const { key } = view;
   if (retry && retry.key !== key) return;
   const draftVersion = chatState.draftVersion(key);
   const images = retry ? retry.images || [] : chatState.draftImages(key);
   const quote = retry ? retry.quote : chatState.draftQuote(key);
   if (!text.trim() && !images.length) return;
+  const change = view.status?.profileChange || chatState.restoredProfile(key, view.target);
+  if (change?.waiting) return toast(t('loadingModelStatus'));
+  if (change) {
+    const labels = { model: 'model', effort: 'thinkingLevel', permission: 'permission' };
+    const rows = change.changed.map((field) => make('p', 'sheet-copy', t(labels[field]) + ' · '
+      + change.previous[field] + ' → ' + (change.current[field] || t('unverifiedSetting'))));
+    const accept = button(t('reviewRestoredSettings'), 'primary', () => {
+      if (chatSession.view === view && JSON.stringify(view.status?.profileChange) === JSON.stringify(change)) {
+        chatState.acknowledgeProfile(key, change.current);
+        delete view.status.profileChange;
+      }
+      closeSheet();
+    });
+    showSheet(t('restoredSettingsChanged'), [...rows, make('p', 'sheet-note', t('restoredDraftSafe')),
+      sheetActions(button(t('cancel'), 'secondary', closeSheet), accept)], { trigger: byId('send') });
+    return;
+  }
   const previous = retry || chatState.failedDelivery(key, text, images, quote);
   if (deliveryUncertain(previous) || (previous?.target && !sameChatTarget(previous.target, view.target))) {
     notifications.revealIssue('delivery/' + previous.id);
@@ -5409,14 +6896,23 @@ async function send(text = chatInput.value, retry = null) {
   if (images.length && !imageContext()) { toast(t('imageAttachmentUnavailable')); return; }
   acknowledgeChatActivity(view);
   const features = activeFeatures();
+  if (antigravityQueueMode(features) === 'unavailable') return toast(t('agyQueueUnavailable'));
   if (!retry && !quote && !images.length && features.commands
       && /^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text.trim())) return runSlash(text, view);
 
-  const queueTurnId = active.kind === 'trae' && active.state === 'working'
-    && view.status?.queueReady === true && view.transcript.turn?.state === 'running' ? view.transcript.turn.id : undefined;
+  if (view.status?.picker || view.pickerBusy) return;
+  const { steerTurnId, queueTurnId, deferAgy: deferred, steerIfBusy, nativeAgy } = deliveryRoute(view, features, images, chatState.settings(key).pending);
+  if (previous && previous.steerTurnId !== steerTurnId && (previous.steerTurnId || steerTurnId)) {
+    toast(t('steerChanged'));
+    return;
+  }
+  const followUp = previous ? previous.followUp === true : Boolean(nextTurn);
+  if ((nextTurn && nextTurn !== steerTurnId) || (followUp && (!steerTurnId || !view.status?.followUpReady))) return toast(t('steerChanged'));
+  const deferAgy = previous?.deferAgy || deferred;
   const operation = chatSession.begin(view);
   if (!operation) return;
   hideSuggestions();
+  reportExecutorView(view);
   let entry;
   try {
     if (previous && view.target.thread) {
@@ -5427,12 +6923,15 @@ async function send(text = chatInput.value, retry = null) {
     const { pending } = chatState.settings(operation.key);
     const now = chatSession.transcript;
     const delivery = chatState.beginDelivery(operation.key, {
-      text, images, quote, previous, queueTurnId, target: operation.target,
+      text, images, quote, previous, queueTurnId, steerTurnId, followUp, deferAgy, target: operation.target,
       settings: (features.model || features.permission) ? pending : undefined,
       after: operation.target.thread && now.loaded ? now.latest + 1 : null,
       replaceDraft: !retry && chatState.draftVersion(operation.key) === draftVersion && chatInput.value === text,
     });
-    if (!delivery) return;
+    if (!delivery) {
+      if (deferAgy) toast(t('agyQueueDraftUnavailable'));
+      return;
+    }
     entry = delivery.entry;
     const requestedSettings = entry.settings ?? undefined;
     const pendingVersion = chatState.pendingVersionFor(operation.key, requestedSettings);
@@ -5441,7 +6940,7 @@ async function send(text = chatInput.value, retry = null) {
     paintComposer();
     paintOutgoing();
     chatScroll.follow();
-    const release = rightPanel.releaseInput(operation.target);
+    const release = !entry.deferAgy && rightPanel.releaseInput(operation.target);
     if (release) {
       const released = await release;
       if (!chatSession.owns(operation)) return;
@@ -5450,26 +6949,44 @@ async function send(text = chatInput.value, retry = null) {
     }
     if (disconnected) throw new Error(connectionError);
     chatState.markAttempted(entry);
-    const receipt = await api(entry.queueTurnId ? '/api/queue-prompt' : '/api/prompt', 'POST', {
-      ...operation.target, text: quotedPrompt(entry.text, entry.quote), requestId: entry.id, settings: requestedSettings,
+    const direct = nativeAgy && !entry.deferAgy;
+    const receipt = await api(entry.steerTurnId || direct ? '/api/steer-prompt' : entry.deferAgy || entry.queueTurnId ? '/api/queue-prompt' : '/api/prompt', 'POST', {
+      ...operation.target, text: quotedPrompt(entry.text, entry.quote), requestId: entry.id, settings: requestedSettings, protocolVersion: 1,
+      ...(direct && { nativeAgy: true }),
+      ...(entry.steerTurnId && { turnId: entry.steerTurnId }),
+      ...(entry.followUp && { followUp: true }),
       ...(entry.queueTurnId && { queueTurnId: entry.queueTurnId }),
+      ...(entry.deferAgy && steerIfBusy && { steerIfBusy: true }),
+      ...(entry.deferAgy && { defer: entry.deferAgy === true ? 'antigravity' : entry.deferAgy }),
       ...(images.length && { images: images.map(({ mime, content }) => ({ mime, content })) }),
     });
     if (!chatSession.owns(operation)) return;
+    if (direct && (!receipt?.localAdmission || typeof receipt.steered !== 'boolean' || receipt.protocolReceipt?.requestId !== entry.id)) throw new Error(t('steerUnknown'));
+    if (entry.deferAgy && receipt?.manual) throw new Error(t('agyQueueLegacyHold'));
+    if (entry.deferAgy && (receipt?.queued !== true || receipt.queueId !== entry.id)) throw new Error(t('chatQueueUnavailable'));
+    if (entry.steerTurnId && (!receipt?.steered || receipt.turnId !== entry.steerTurnId || Boolean(entry.followUp) !== Boolean(receipt.followUp))) throw new Error(t('steerUnknown'));
     chatState.sent(entry, receipt);
     if (receipt.settingsApplied && requestedSettings) acceptChatSettings(operation, requestedSettings, pendingVersion);
+    if (entry.deferAgy) chatState.acceptQueuedSettings(entry.key, pendingVersion);
     if (chatSession.isCurrent(operation)) {
+      if (entry.steerTurnId || direct) toast(t(entry.followUp ? 'piQueued' : receipt.localAdmission ? 'cliSubmitted' : 'steerAccepted'));
+      if (entry.deferAgy) toast(t('agyMessageQueued'));
       reconcileDeliveries(entry.key, chatSession.transcript.rows.values());
       paintOutgoing();
       loadHistory();
       chatQueue.refresh(true);
     }
   } catch (error) {
-    const uncertain = entry?.attempted && (error.status === undefined || error.status < 400 || error.status >= 500)
+    if (error.code === 'agy_queue_unavailable' && entry?.deferAgy) {
+      delete entry.deferAgy;
+      error.message = t('agyQueueUnavailable');
+    }
+    const uncertain = entry?.attempted && !entry.deferAgy && (error.status === undefined || error.status < 400 || error.status >= 500)
       && error.code !== 'trae_queue_unavailable';
-    if (!entry || !chatSession.owns(operation) || !chatState.failed(entry, error.message, error.code, uncertain)) return;
+    if (!entry || !chatSession.owns(operation) || !chatState.failed(entry, entry.steerTurnId ? t(uncertain ? 'steerUnknown' : 'steerChanged') : error.message, error.code, uncertain)) return;
     if (chatSession.isCurrent(operation)) {
-      if (chatInputBlockErrors.includes(error.code) || error.code?.startsWith('trae_queue_')) refreshChatStatus(true);
+      if (chatInputBlockErrors.includes(error.code) || error.code?.startsWith('trae_queue_') || entry.steerTurnId) refreshChatStatus(true);
+      if (error.code === 'agy_queue_waiting') chatQueue.refresh(true);
       chatInput.value = chatState.draft(entry.key);
       resizeComposer();
       paintOutgoing();
@@ -5477,6 +6994,7 @@ async function send(text = chatInput.value, retry = null) {
   } finally {
     finishChatOperation(operation);
     paintChatIssues();
+    paintArchivedExecutorDraft();
   }
 }
 
@@ -5485,6 +7003,13 @@ function choice(label, detail, action) {
   row.dataset.tooltipOverflow = '.choice, small';
   row.append(make('span', 'choice', label), make('small', '', detail));
   return row;
+}
+
+// Build every record menu row with a leading glyph, including disabled actions.
+function menuChoice(purpose, icon, label, detail, action) {
+  const row = choice(label, detail, action);
+  row.prepend(glyph(icon));
+  return menuAction(row, purpose);
 }
 
 function switchModule() {
@@ -5501,7 +7026,7 @@ function switchModule() {
   });
   const trigger = byId('modules');
   showSheet(t('mainNavigation'), rows, {
-    anchor: mobile.matches ? null : trigger, trigger, navigation: true, menu: true, position: 'start',
+    anchor: trigger, trigger, navigation: true, menu: true, adaptive: true, align: 'start',
   });
 }
 
@@ -5523,7 +7048,7 @@ function launchWorkspaceAgent(form, node, target) {
         if (pane?.key) return item.pane.key === pane.key;
         if (item.pane.pane !== paneId) return false;
         return target.session ? item.pane.session === target.session
-          : isDirectionOwner(item) && machine.sessions?.some(({ id, title }) =>
+          : (target.goal && item.pane.folder) || isDirectionOwner(item) && machine.sessions?.some(({ id, title }) =>
             id === item.pane.session && title === target.newSession);
       });
       if (agent && (supportsChat(agent) || agent.state === 'blocked' || agent.kind !== 'codex')) return { machine, agent };
@@ -5549,7 +7074,7 @@ function newAgentSheet(trigger) {
     t, machines, preferred, setPicker, loadOptions: loadLaunchOptions,
     launch: (node, target) => launchWorkspaceAgent(form, node, target),
   });
-  anchoredSheet(trigger, t('newDirection'), form);
+  anchoredSheet(trigger, t('newAgent'), form);
 }
 
 function subdirectionDirections() {
@@ -5581,7 +7106,7 @@ function chooseSubdirection(trigger) {
   if (!directions.length) return;
   const form = make('form', 'workspace-form');
   const picker = make('button', 'picker-button');
-  const label = make('label', '', t('executorTargetDirection'));
+  const label = make('label', '', t('session'));
   const notice = make('p', 'sheet-note');
   notice.setAttribute('role', 'status');
   const submit = make('button', 'primary', t('addSubdirection'));
@@ -5598,7 +7123,7 @@ function chooseSubdirection(trigger) {
     && target.direction === (parent?.direction || active?.direction || active?.pane?.direction)
     && (parent || target.session === active?.pane?.session));
   const update = () => { submit.disabled = !picker.value; };
-  setPicker(picker, t('executorTargetDirection'), options, String(preferred), update,
+  setPicker(picker, t('session'), options, String(preferred), update,
     { selectFirst: false, placeholder: t('chooseManagedDirection') });
   update();
   form.addEventListener('submit', async (event) => {
@@ -5642,8 +7167,8 @@ function creationOptions() {
   }
   const online = machines.filter(({ state }) => state === 'online');
   return [
-    ['direction', 'agentRoleOwner', 'grouped-sort', online.some(canCreateDirection)],
-    ['executor', 'agentRoleExecutor', 'terminal', subdirectionDirections().length > 0],
+    ['direction', 'newAgent', 'agents', online.some(canCreateDirection)],
+    ['executor', 'addAgentToSession', 'terminal', subdirectionDirections().length > 0],
   ].filter(([, , , enabled]) => enabled);
 }
 
@@ -5883,10 +7408,32 @@ function shellSheet(item, trigger) {
   anchoredSheet(trigger, t('newTerminal'), form);
 }
 
-const workspaceOperations = { pin: '/api/pins', close: '/api/close' };
+const workspaceOperations = {
+  pin: (payload) => api('/api/pins', 'POST', payload),
+  close: (payload) => api('/api/close', 'POST', payload),
+  folder: ({ node, ...payload }) => api('/api/agents/organization', 'POST', payload),
+  order: ({ scope, ...payload }) => api('/api/pinned-' + scope + '-order', 'POST', payload),
+};
 
 function paintWorkspaceCatalog() {
   machines = workspaceChanges.view();
+  machineCliDefaults.syncCatalog();
+  const selected = route === 'agents' && selection.get(route);
+  const machine = selected && machines.find(({ id }) => selected.startsWith(id + '/'));
+  const archive = (!mobile.matches || opened || currentHistoryView()?.opened)
+    && executorExitHistory(machine, selected, active?.title);
+  const view = chatSession.view;
+  const closingView = archive && view && [view.target.node, view.target.agent, view.target.pane].join('/') === selected ? view : null;
+  if (archive) {
+    // A view can learn about the close after typing began. Keep its local
+    // draft and switch to a read-only copy even if local storage rejected it.
+    if (closingView && chatInput.dataset.thread === closingView.key
+        && chatInput.value !== chatState.draft(closingView.key)) {
+      chatState.saveDraft(closingView.key, chatInput.value);
+    }
+    selection.set('agents', null);
+    opened = false;
+  }
   workspaceSearch.update();
   openKanbanBoard?.updateScopeName();
   if (isAgentWorkspace()) {
@@ -5897,40 +7444,60 @@ function paintWorkspaceCatalog() {
     if (route === 'kanban') paintHeader();
   }
   paintChatIssues();
+  if (archive) {
+    writeHistoryView('replaceState', { ...historyView(Boolean(currentHistoryView()?.up)), selected, opened: true,
+      conversation: { node: archive.node, thread: closingView?.target.thread || archive.thread } });
+    openTerminatedHistory(archive, undefined, { draftKey: closingView?.key, liveSelection: selected });
+  }
 }
 
 async function changeWorkspace(kind, payload, { confirmed } = {}) {
   const edit = workspaceChanges.begin(kind, payload);
-  paintWorkspaceCatalog();
+  const render = () => {
+    if (kind === 'close' || !isAgentWorkspace()) return paintWorkspaceCatalog();
+    machines = workspaceChanges.view();
+    paintCollection();
+  };
+  render();
   let receipt;
   try {
-    receipt = await api(workspaceOperations[kind], 'POST', payload);
+    if (kind === 'pin' && payload.pinned && !payload.relative) agentPins.scrollTop = 0;
+    receipt = await workspaceChanges.send(edit, workspaceOperations[kind]);
   } catch (error) {
     if (workspaceChanges.rollback(edit)) {
-      paintWorkspaceCatalog();
-      toast(error.message);
+      render();
+      if (kind === 'close') toast(closeError(error), true);
+      else if (error.code === 'folder_unpin_failed') toast(t('folderUnpinFailed'), true);
+      else toast(error.message);
       refresh();
     }
     return false;
   }
   if (!workspaceChanges.commit(edit)) return false;
   confirmed?.(receipt);
-  paintWorkspaceCatalog();
   await refresh(true);
   return true;
 }
 
-async function refresh(force = false) {
+async function refresh(force = false, followUp = false) {
   if (!signedIn || disconnected || (syncing && !force)) return;
+  scheduler.cancel();
   const revision = ++refreshing;
   syncing = true;
   try {
     const query = new URLSearchParams(states.filter((state) => !matchesSelection(selectedAgentStates, state)).map((state) => ['hide', state]));
-    const result = await api('/api/workspace' + (query.size ? '?' + query : ''));
+    const { result, tag, pending, changes } = await api('/api/workspace' + (query.size ? '?' + query : ''),
+      'GET', null, undefined, force ? '' : overview);
     if (!signedIn || revision !== refreshing) return;
-    const fingerprint = JSON.stringify(result);
-    const settled = workspaceChanges.observe(result.nodes);
-    if (fingerprint !== overview || force || settled) {
+    scheduler.offer(changes);
+    // A slow peer can finish just after the first response. Pick up its
+    // result once within the gateway cooldown, without starting a retry loop.
+    if (pending && !followUp) scheduler.followUp(() => {
+      if (!document.hidden && revision === refreshing) void refresh(false, true);
+    });
+    const fingerprint = tag || JSON.stringify(result);
+    const settled = workspaceChanges.observe(result?.nodes);
+    if (result && (fingerprint !== overview || force || settled)) {
       promoteChats(result.nodes.filter(({ catalogStale }) => !catalogStale));
       notifications.observeAgents(result.nodes);
       sharedDirections = result.sharedTasks === true;
@@ -5938,8 +7505,14 @@ async function refresh(force = false) {
       directionAssignments = result.directionAssignments || [];
       overview = fingerprint;
       paintWorkspaceCatalog();
-    }
+      notifications.setNodeStatuses(result.nodes.flatMap((machine) => {
+        const status = machineStatus(machine);
+        return status ? [{ id: machine.id, name: machine.name || machine.id, status }] : [];
+      }));
+    } else if (settled) paintWorkspaceCatalog();
     openCompletionLink();
+    reportExecutorView(chatSession.view);
+    void recoverBrowserExecutorViews();
   } catch (error) {
     if (signedIn && force) toast(error.message);
   } finally { if (revision === refreshing) syncing = false; }
@@ -6041,23 +7614,28 @@ function registerSheet() {
     submit.disabled = true;
     try {
       await authenticate(enrollment, input.value.trim() || t('passkeyLabel'));
-      applyAccess(await api('/api/session'));
+      const session = await api('/api/session');
+      const wasSignedIn = signedIn;
       enrollment = null;
       closeSheet();
-      if (!signedIn) signedOn();
-      else loadKeys();
+      signedOn(session);
+      if (wasSignedIn) loadKeys();
     } catch (error) { closeSheet(); (signedIn ? toast : (value) => status('login-error', value))(error.message); }
   });
   sheet(t('addPasskey'), form);
   input.focus();
 }
 
-function signedOn(direct = false, restoreDrafts = false) {
-  if (signedIn || logoutPending) return;
+function signedOn(session, restoreDrafts = false) {
+  if (session?.authenticated !== true) throw new Error(t('passkeyRequired'));
+  if (logoutPending) return;
+  applyAccess(session);
+  if (signedIn) return;
+  const direct = session.loopback === true;
   const previousView = sessionMarker(sessionViewKey);
   if (restoreDrafts && (previousView === accessView || (!previousView && direct))) {
     chatState.restore(t('sendUnconfirmed'), t('sendInterruptedBeforeSubmission'),
-      [t('requestFailed'), t('sshTunnelUnavailable'), t('gatewayUnavailable')]);
+      [t('requestFailed'), t('sshTunnelUnavailable'), t('gatewayUnavailable')], t('agyQueueAcceptanceUnconfirmed'));
   }
   else {
     chatState.forget();
@@ -6066,6 +7644,7 @@ function signedOn(direct = false, restoreDrafts = false) {
   sessionMarker(sessionViewKey, accessView);
   nextAuthGeneration();
   signedIn = true;
+  changelog.start();
   favorites.availabilityChanged();
   directSession = direct;
   browserSignInRequested = false;
@@ -6084,6 +7663,7 @@ function signedOn(direct = false, restoreDrafts = false) {
 }
 
 function signedOut() {
+  changelog.close();
   pinOrder.cancel();
   nextAuthGeneration();
   clearSidebarExpansion(accessView);
@@ -6095,7 +7675,7 @@ function signedOut() {
   directSession = false;
   browserSignInRequested = false;
   disconnectedSignOut.hidden = true;
-  route = 'login';
+  if (route !== 'startup') route = 'login';
   pendingWorkspaceView = null;
   scope = 'all';
   opened = false;
@@ -6104,9 +7684,11 @@ function signedOut() {
   activeKey = '';
   releaseExecutorView(chatSession.view);
   chatSession.reset();
+  paintCodexUpdate();
   executorViews.clear();
   refreshing++;
   syncing = false;
+  scheduler.offer(false);
   agentDrag = highlightedDirection = undefined;
   composingPrompt = false;
   settingsEditor = openChatActivity = null;
@@ -6119,7 +7701,7 @@ function signedOut() {
   workspaceSearch.reset();
   for (const state of [selection, selectedPane, selectedAgentStates, selectedMachines, selectedSessionStates, selectedTaskStates,
     legacyHiddenMachines, expandedTeams, expandedSessions,
-    expandedPinnedSessions, expandedSessionWindows, pendingAgentMoves, pendingPinOrder, suggestionCache, stopRequests, speedRequests, terminalModeRequests]) state.clear();
+    expandedPinnedSessions, expandedSessionWindows, pendingAgentMoves, suggestionCache, stopRequests, speedRequests, terminalModeRequests]) state.clear();
   onlyUnsent = false;
   chatState.forget();
   byId('chat-goal').hidden = true;
@@ -6160,7 +7742,11 @@ function signedOut() {
   direction.querySelector('span').textContent = '';
   delete chatSpeed.dataset.speed;
   paintMessageSelection();
-  for (const id of ['outgoing-messages', 'messages', 'groups', 'key-list',
+  agentPins.replaceChildren();
+  agentPins.hidden = true;
+  agentRows.replaceChildren();
+  agentGroups.scrollTop = agentPins.scrollTop = 0;
+  for (const id of ['outgoing-messages', 'messages', 'key-list',
     'detail-name', 'detail-context', 'detail-empty', 'detail-session-pane',
     'chat-settings-label', 'chat-permission-label', 'command-result-text', 'chat-suggestions', 'sheet-title', 'sheet-body',
     'picker-title', 'picker-options', 'kanban-task-heading', 'kanban-task-body', 'task-view-title', 'task-view-body']) byId(id).replaceChildren();
@@ -6193,6 +7779,7 @@ function paintPendingLogout() {
   byId('passkey').disabled = logoutPending;
   byId('enroll').disabled = logoutPending;
   status('login-error', logoutPending ? t('signOutPending') : '');
+  if (logoutPending && route === 'startup') showStartupStatus('signOutPending');
 }
 
 function completeLogout() {
@@ -6220,6 +7807,7 @@ async function finishLogout() {
     else if (logoutPending) status('login-error', t('signOutPending'));
   } finally {
     logoutRequest = false;
+    if (!logoutPending && route === 'startup') void checkConnection();
   }
 }
 
@@ -6237,6 +7825,10 @@ window.addEventListener('storage', ({ key, newValue }) => {
   if (key === logoutKey) {
     logoutPending = Boolean(newValue);
     if (logoutPending) signedOut();
+    else if (route === 'startup') {
+      nextAuthGeneration();
+      void checkConnection();
+    }
     paintPendingLogout();
   } else if (key === sessionEndedKey && newValue && signedIn) {
     signedOut();
@@ -6246,6 +7838,13 @@ window.addEventListener('storage', ({ key, newValue }) => {
 
 byId('modules').addEventListener('click', switchModule);
 byId('chat-goal').addEventListener('click', showChatGoal);
+byId('chat-agent-handoff').addEventListener('click', (event) => {
+  const view = chatSession.view;
+  if (!view) return;
+  const note = chatState.draft(codingAgentHandoffKey(view.target));
+  if (note) showCodingAgentHandoff(note, { trigger: event.currentTarget,
+    use: () => chatSession.view === view && useCodingAgentHandoff(active) });
+});
 function restoreBoardLocation(url) {
   if (url.searchParams.get('board') === '1' || route === 'kanban' && /^\/kanban\/?$/.test(url.pathname)) {
     showKanbanBoard();
@@ -6297,10 +7896,9 @@ function viewChoices(trigger, options, selected, label, apply) {
 }
 
 function viewSection(label, entries) {
-  const section = make('div', 'view-option-section');
-  section.setAttribute('role', 'group');
-  section.setAttribute('aria-label', label);
-  section.append(make('div', 'subheading', label), ...entries);
+  const section = filterSection(label);
+  section.classList.add('view-option-section');
+  section.append(...entries);
   return section;
 }
 
@@ -6327,6 +7925,14 @@ function showSidebarSort(trigger) {
       })));
   }
   if (route === 'agents') {
+    if (sidebarSections.toggleLabel) {
+      const toggle = choice(sidebarSections.toggleLabel, '', () => {
+        mainSheet.close();
+        sidebarSections.toggle();
+      });
+      toggle.prepend(glyph('grouped-sort'));
+      sections.push(viewSection(t('agentGroups'), [toggle]));
+    }
     const modes = { unified: { label: 'unifiedTree', icon: 'grouped-sort' }, machines: { label: 'machineTrees', icon: 'machines' } };
     sections.push(viewSection(t('treeLayout'),
       viewChoices(trigger, modes, agentTreeLayout(), ({ label }) => t(label), (mode) => {
@@ -6360,7 +7966,7 @@ function showKanbanBoard(trigger = byId('kanban-trigger')) {
     previewText: taskPreviewText,
   });
   byId('kanban-content').replaceChildren(openKanbanBoard.panel);
-  kanbanBoardSheet.open({ trigger, drawer: mobile.matches });
+  kanbanBoardSheet.open({ trigger, drawer: 'single' });
   setBoardLocation(true);
   openKanbanBoard.reset();
 }
@@ -6378,30 +7984,43 @@ mainSheet.bind(createButton, () => {
   else showCreateMenu(createButton);
 });
 new ResizeObserver(paintChatHeaderActions).observe(detailBar);
-chatHeaderTerminal.addEventListener('click', async () => {
-  const target = active;
+const sideTerminalPending = new Map();
+async function openSideTerminal(target, trigger) {
   const targetKey = activeKey;
+  if (sideTerminalPending.has(targetKey)) return;
   if (!target?.chat || target.exited) return;
   if (!target.pane) { toast(t('sideShellOffline')); return; }
   if (!canWrite()) { toast(t('sideShellNoPermission')); return; }
   if (disconnected || machines.find(({ id }) => id === target.node)?.state !== 'online') { toast(t('sideShellOffline')); return; }
-  chatHeaderTerminal.disabled = true;
+  closeSheet();
+  const view = chatSession.view;
+  const pending = {};
+  sideTerminalPending.set(targetKey, pending);
+  const current = () => activeKey === targetKey && route === 'agents' && chatSession.view === view;
   try {
     const pane = await api('/api/sidebar-shell', 'POST', { node: target.node, agent: target.id, pane: target.pane.key, session: target.pane.session });
-    if (activeKey !== targetKey || route !== 'agents') return;
-    showChatTerminal(target.node, pane, t('sideShellTitle', { host: target.host || target.node, cwd: pane.cwd || '?' }), { trigger: chatHeaderTerminal, takeInput: true });
-  } catch (error) { toast(error.message); }
-  finally { chatHeaderTerminal.disabled = false; }
-});
+    if (!current()) return;
+    showChatTerminal(target.node, pane, t('sideShellTitle', { host: target.host || target.node, cwd: pane.cwd || '?' }), { trigger, takeInput: true });
+  } catch (error) {
+    if (current()) toast(error.message);
+  } finally {
+    sideTerminalPending.delete(targetKey);
+    // The menu may have been reopened while the shell was starting.
+    if (pending.button) pending.button.disabled = false;
+  }
+}
+chatHeaderTerminal.addEventListener('click', (event) => openActiveTerminal(event));
 chatMenu.addEventListener('click', (event) => {
   const machine = machines.find(({ id }) => id === active?.node);
   if (chatMenu.hidden || !machine) return;
   const pinned = machine.pinnedAgents?.some((card) => card.pane?.window === active.pane.window);
   showRecordMenu(active, machine, pinned, actionMenuAnchor(event, chatMenu), chatMenu, {
-    includeTerminal: true, includeFilter: Boolean(active.thread && supportsChat()),
+    includeTerminal: chatHeaderTerminal.hidden, includeSideTerminal: !chatHeaderTerminal.hidden,
+    includeFilter: Boolean(active.thread && supportsChat()),
   });
 });
 chatActivityTrigger.addEventListener('click', () => showChatActivity());
+chatTasksTrigger.addEventListener('click', () => showChatTasks());
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close());
 kanbanTaskDialog.addEventListener('close', () => {
@@ -6443,7 +8062,8 @@ function hasOpenDialog() {
 }
 
 function handlePreviewEscape(event) {
-  if (event.key !== 'Escape' || disconnected || (route !== 'agents' && route !== 'favorites') || hasOpenDialog()
+  if (event.key !== 'Escape' || event.defaultPrevented || event.target?.closest?.('.terminal-screen, .side-terminal, .terminal-input-row')
+      || disconnected || (route !== 'agents' && route !== 'favorites') || hasOpenDialog()
       || (!chatSession.transcript?.selected && !rightPanel.isOpen)) return false;
   event.preventDefault();
   if (!exitMessageSelection()) rightPanel.close();
@@ -6540,7 +8160,10 @@ byId('detail-direction').addEventListener('click', showConversationSwitcher);
 byId('stop-agent').addEventListener('click', stopAgent);
 byId('chat-settings').addEventListener('click', showChatSettings);
 byId('chat-permission').addEventListener('click', showPermissionSettings);
-byId('command-dismiss').addEventListener('click', () => { byId('command-result').hidden = true; });
+byId('command-dismiss').addEventListener('click', () => {
+  if (chatSession.view) delete chatSession.view.commandResult;
+  byId('command-result').hidden = true;
+});
 function showTerminalLinks(urls, trigger) {
   const rows = urls.map((url) => {
     const link = make('a', 'sheet-row');
@@ -6643,6 +8266,9 @@ function openActiveTerminal(event) {
     trigger: mainSheet.isOpen ? mainSheet.invoker : event.currentTarget,
   });
 }
+byId('codex-update-start').addEventListener('click', () => changeCodexUpdate('start'));
+byId('codex-update-cancel').addEventListener('click', () => changeCodexUpdate('cancel'));
+byId('codex-update-terminal').addEventListener('click', openActiveTerminal);
 byId('chat-exit-mode').addEventListener('click', async () => {
   const view = chatSession.view;
   const { node, pane } = active || {};
@@ -6669,6 +8295,11 @@ byId('chat-exit-mode').addEventListener('click', async () => {
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
 const composerUsesNativeLineBreak = bindTextareaEnter(chatInput, submitComposer);
+chatInput.addEventListener('beforeinput', (event) => {
+  if (executorViewReady() || composingPrompt) return;
+  event.preventDefault();
+  if (chatSession.view) paintComposer();
+});
 chatInput.addEventListener('input', (event) => {
   const view = chatSession.view;
   if (!view || !executorViewReady(view)) return;
@@ -6677,6 +8308,7 @@ chatInput.addEventListener('input', (event) => {
     && chatInput.selectionEnd === chatInput.value.length;
   suggestionPreview = undefined;
   chatState.saveDraft(view.key, chatInput.value);
+  reportExecutorView(view);
   paintComposer();
   suggestionIndex = 0;
   updateSuggestions();
@@ -6696,11 +8328,17 @@ chatInput.addEventListener('blur', () => {
   composingPrompt = false;
   hideSuggestions();
 });
-chatInput.addEventListener('compositionstart', () => { composingPrompt = true; hideSuggestions(); });
+chatInput.addEventListener('compositionstart', () => {
+  if (!executorViewReady()) return;
+  composingPrompt = true;
+  hideSuggestions();
+  reportExecutorView(chatSession.view);
+});
 chatInput.addEventListener('compositionend', () => {
   if (!composingPrompt || !chatSession.view) return;
   composingPrompt = false;
   chatState.saveDraft(chatSession.view.key, chatInput.value);
+  reportExecutorView(chatSession.view);
   updateSuggestions();
 });
 function submitComposer() {
@@ -6709,6 +8347,7 @@ function submitComposer() {
 
 chatInput.addEventListener('keydown', (event) => {
   if (event.isComposing || composingPrompt || event.keyCode === 229) return;
+  if (!executorViewReady()) { hideSuggestions(); return; }
   if (!event.defaultPrevented && !chatInput.value && shortcuts.removeLastAttachment(event)
       && composerImages.removeLast()) {
     event.preventDefault();
@@ -6750,7 +8389,12 @@ overlay.addEventListener('beforetoggle', ({ newState }) => {
   }
 });
 overlay.addEventListener('close', () => {
-  if (!mainSheet.isOpen) closeChatActivity();
+  if (!mainSheet.isOpen) {
+    closeChatActivity();
+    const archivedSelection = archivedExecutorDraft?.region.isConnected && archivedExecutorDraft.liveSelection;
+    archivedExecutorDraft = undefined;
+    if (archivedSelection && route === 'agents' && currentHistoryView()?.selected === archivedSelection) rememberWorkspaceView();
+  }
   const selection = window.getSelection();
   if (!mainSheet.isOpen && selection?.anchorNode?.parentElement?.closest('.message-text-selection')) selection.removeAllRanges();
 });
@@ -6803,8 +8447,7 @@ byId('passkey').addEventListener('click', async (event) => {
       await openBrowserSignIn();
     } else {
       await authenticate();
-      applyAccess(await api('/api/session'));
-      signedOn();
+      signedOn(await api('/api/session'));
     }
   } catch (error) {
     browserSignInRequested = false;
@@ -6831,7 +8474,7 @@ window.addEventListener('hashchange', () => {
   const invite = readEnrollment();
   if (invite) {
     enrollment = invite;
-    registerSheet();
+    if (route !== 'startup') registerSheet();
   }
 });
 window.addEventListener('popstate', (event) => {
@@ -6931,19 +8574,15 @@ function positionChatToast() {
   const viewportBottom = Math.min(window.innerHeight, viewportTop + (viewport?.height || window.innerHeight));
   const composer = composerWrap.getBoundingClientRect();
   const bottom = composer.height ? Math.min(composer.top, viewportBottom) : viewportBottom;
-  app.style.setProperty('--chat-toast-bottom', Math.max(0, window.innerHeight - bottom) + 'px');
-  app.style.setProperty('--chat-toast-room', Math.max(0, bottom - viewportTop - 16) + 'px');
+  app.style.setProperty('--chat-toast-viewport-top', viewportTop + 'px');
+  const toolbarHeight = parseFloat(getComputedStyle(app).getPropertyValue('--toolbar-height')) || 0;
+  app.style.setProperty('--chat-toast-room', Math.max(0, bottom - viewportTop - toolbarHeight - 16) + 'px');
 }
 new ResizeObserver(positionChatToast).observe(composerWrap);
 viewport?.addEventListener('scroll', positionChatToast);
 function fitViewport() {
-  const height = viewport?.height || 0;
-  // Focus can leave the editor before the keyboard restores the visual viewport.
-  const reduced = mobile.matches && height > 0 && viewport.scale < 1.05 && window.innerHeight - height > 1;
-  if (!reduced && app.hasAttribute('data-ime') && document.activeElement === chatInput) invalidateComposerFocus();
-  app.toggleAttribute('data-ime', reduced);
-  if (reduced) app.style.setProperty('--ime-height', height + 'px');
-  else app.style.removeProperty('--ime-height');
+  const wasReduced = app.hasAttribute('data-ime');
+  if (!fitVisualViewport(app, viewport) && wasReduced && document.activeElement === chatInput) invalidateComposerFocus();
   resizeComposer();
   positionChatToast();
   chatScroll.layoutChanged();
@@ -6994,17 +8633,29 @@ function watchAppUpdates() {
 const appWorker = watchAppUpdates();
 if (logoutPending) paintPendingLogout();
 const checkConnection = monitorGateway(connectionChanged, () => authGeneration, () => signedIn || logoutPending);
-setInterval(() => {
-  if (document.hidden) return;
-  refresh();
+byId('session-startup-retry').addEventListener('click', async ({ currentTarget }) => {
+  currentTarget.disabled = true;
+  showStartupStatus(logoutPending ? 'signOutPending' : 'sessionChecking');
+  try { await checkConnection(); }
+  finally { currentTarget.disabled = false; }
+});
+function refreshBoard() {
   if (signedIn && !disconnected && route === 'kanban' && !document.hidden) taskList.refresh();
   taskDetails?.refresh();
   if (kanbanTaskSheet.isOpen) kanbanTaskView?.refresh();
+}
+function refreshActivity() {
   if (signedIn && route === 'agents' && supportsChat() && (opened || !mobile.matches)) {
     loadHistory();
     refreshChatStatus();
     if (!disconnected) chatQueue.refresh();
   }
   if (!disconnected && mainSheet.isOpen) openChatActivity?.refresh?.();
-}, 3000);
+}
+document.addEventListener('visibilitychange', () => {
+  const view = chatSession.view;
+  if (!view?.commandResult?.interactive) return;
+  if (document.hidden) paintCommandDialog(view, null);
+  else refreshChatStatus(true);
+});
 window.dispatchEvent(new Event('workbench-shell-ready'));

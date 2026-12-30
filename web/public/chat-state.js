@@ -4,8 +4,25 @@ import { parseQuotedPrompt, quotedPrompt, validQuote } from './chat-quote.js?v=W
 const draftPrefix = 'workbench-chat-v1/draft/';
 const unsentBadgePrefix = 'workbench-chat-v1/unsent-badge/';
 const deliveryPrefix = 'workbench-chat-v1/delivery/';
+const profilePrefix = 'workbench-chat-v1/observed-profile/';
 const settingsPrefix = 'workbench-chat-v1/settings/';
-const privateStorageKey = (key) => [draftPrefix, deliveryPrefix, settingsPrefix, unsentBadgePrefix].some((prefix) => key.startsWith(prefix));
+const privateStorageKey = (key) => [draftPrefix, deliveryPrefix, settingsPrefix, unsentBadgePrefix, profilePrefix].some((prefix) => key.startsWith(prefix));
+
+export function storedExecutorDraft(storage, keys) {
+  try {
+    for (const key of keys) {
+      // These records exist only while there is input to keep. Even malformed
+      // data for the exact conversation cannot attest that its draft is empty.
+      if (storage.getItem(draftPrefix + key) !== null || storage.getItem(settingsPrefix + key) !== null) return 'draft';
+    }
+    for (const key of Object.keys(storage).filter((key) => key.startsWith(deliveryPrefix))) {
+      const entry = JSON.parse(storage.getItem(key));
+      if (typeof entry?.key !== 'string') return 'unknown';
+      if (keys.includes(entry.key)) return 'draft';
+    }
+    return 'clear';
+  } catch { return 'unknown'; }
+}
 export const deliveryUncertain = (entry) => Boolean(entry?.uncertain || entry?.errorCode === 'trae_queue_unconfirmed');
 
 // Older connectors advertised only machine-wide Codex controls. The explicit
@@ -13,7 +30,18 @@ export const deliveryUncertain = (entry) => Boolean(entry?.uncertain || entry?.e
 export function chatFeatures(agent, machine) {
   if (!(agent?.chat ?? agent?.structured)) return {};
   if (agent.chatFeatures) return agent.chatFeatures;
-  if (agent.conversation === 'terminal') return {};
+  if (agent.conversation === 'terminal') {
+    if (agent.exited || agent.stale || !agent.pane?.key || !Array.isArray(machine?.agents)) return {};
+    const matches = machine.agents.filter((candidate) => candidate !== agent
+      && !candidate.exited && !candidate.stale
+      && candidate.id === agent.id
+      && candidate.kind === agent.kind
+      && candidate.conversation === 'terminal'
+      && candidate.pane?.key === agent.pane.key
+      && (agent.thread || null) === (candidate.thread || null)
+      && candidate.chatFeatures);
+    return matches.length === 1 ? matches[0].chatFeatures : {};
+  }
   return { model: true, permission: true, commands: true, skills: true, interrupt: true, sendWhileWorking: true,
     images: Boolean(machine?.imagePrompts), speed: Boolean(machine?.chatSpeed), queue: Boolean(machine?.chatQueue) };
 }
@@ -34,7 +62,7 @@ function matchingDelivery(entries, message) {
   let closest = -Infinity;
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index];
-    if (text !== entry.match || images !== (entry.images?.length || 0)) continue;
+    if (entry.deferAgy || text !== entry.match || images !== (entry.images?.length || 0)) continue;
     const eligible = entry.after === null
       ? entry.state !== 'sending' && time >= entry.startedAt
       : message.id >= entry.after;
@@ -109,7 +137,10 @@ export function workbenchMessage(message, direction, agents, t) {
       ? t('kanbanNotice', { id: metadata.taskId }) : metadata.title,
     ...(kind === 'inbox' && { author: 'Inbox', fromLabelKey: 'workbenchNoticeFrom' }),
   };
-  if (!['report', 'assignment', 'directionNotice'].includes(kind)) return null;
+  if (!['report', 'assignment', 'directionNotice'].includes(kind)) {
+    // Only a projected Workbench row can use the generic fallback, never pasted JSON.
+    return message.text?.trim() ? { kind: 'notice', labelKey: noticeLabels.system } : null;
+  }
 
   const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';
   function author(member, fallbackRole = AgentRole.Executor) {
@@ -184,7 +215,8 @@ export class ChatState {
     try {
       if (value) this.#storage().setItem(key, JSON.stringify(value));
       else this.#storage().removeItem(key);
-    } catch {}
+      return true;
+    } catch { return false; }
   }
 
   clear() {
@@ -209,7 +241,7 @@ export class ChatState {
     } catch {}
   }
 
-  restore(unconfirmedMessage, interruptedMessage = unconfirmedMessage, uncertainErrors = []) {
+  restore(unconfirmedMessage, interruptedMessage = unconfirmedMessage, uncertainErrors = [], queueUnconfirmed = unconfirmedMessage) {
     this.clear();
     try {
       const storage = this.#storage();
@@ -234,8 +266,9 @@ export class ChatState {
             || !['sending', 'sent', 'failed'].includes(value.state)) continue;
         if (value.state === 'sending') {
           value.state = 'failed';
-          value.uncertain = value.attempted !== false;
-          value.error = value.uncertain ? unconfirmedMessage : interruptedMessage;
+          value.uncertain = !value.deferAgy && value.attempted !== false;
+          value.error = value.deferAgy && value.attempted ? queueUnconfirmed
+            : value.uncertain ? unconfirmedMessage : interruptedMessage;
         }
         if (value.state === 'failed' && value.attempted === undefined && !value.errorCode
             && uncertainErrors.includes(value.error)) value.uncertain = true;
@@ -270,6 +303,17 @@ export class ChatState {
 
   draftVersion(key) { return this.#drafts.get(key); }
 
+  hasUnpersistedInput(key) {
+    const draft = this.#drafts.get(key);
+    const entries = this.deliveries(key);
+    if (!draft && !entries.length) return false;
+    try {
+      const storage = this.#storage();
+      return Boolean(draft && storage.getItem(draftPrefix + key) !== JSON.stringify(draft))
+        || entries.some((entry) => storage.getItem(deliveryPrefix + entry.id) !== JSON.stringify(entry));
+    } catch { return true; }
+  }
+
   #setDraft(key, draft) {
     if (draft) this.#drafts.set(key, draft);
     else this.#drafts.delete(key);
@@ -303,6 +347,30 @@ export class ChatState {
 
   observeModel(key, model) { this.#models.set(key, model); }
 
+  // Keep only observed fields, never queued changes or permission credentials.
+  restoredProfile(key, target, status) {
+    if (!target.thread) return;
+    const storageKey = profilePrefix + key;
+    let previous;
+    try { previous = JSON.parse(this.#storage().getItem(storageKey)); } catch { return; }
+    const identity = target.agent + '/' + target.pane;
+    if (!status) return previous?.identity && previous.identity !== identity ? { waiting: true } : undefined;
+    const current = { identity };
+    const changed = [];
+    for (const field of ['model', 'effort', 'permission']) {
+      const value = field === 'permission' ? status.permission?.mode || status.permission?.id : status[field];
+      if (typeof value === 'string' && value) current[field] = value;
+      else if (previous?.identity === identity && previous[field]) current[field] = previous[field];
+      if (previous?.identity !== identity && previous?.[field] && previous[field] !== current[field]) changed.push(field);
+    }
+    if (changed.length) return { previous, current, changed };
+    if (Object.keys(current).length > 1 && JSON.stringify(previous) !== JSON.stringify(current)) this.#persist(storageKey, current);
+  }
+
+  acknowledgeProfile(key, current) {
+    return this.#persist(profilePrefix + key, current);
+  }
+
   observeSettings(key, { model, effort, label, speed, models, permission }) {
     if (model) this.observeModel(key, { model, effort, speed, label: label || models?.find((item) => item.id === model)?.label || model });
     if (permission?.mode) this.#permissions.set(key, permission);
@@ -318,6 +386,13 @@ export class ChatState {
     const current = this.#pendingSettings.get(key);
     const { model, permission } = settingParts(changes);
     this.#setPending(key, queuedSettings(model ?? current?.model, permission ?? current?.permission));
+  }
+
+  acceptQueuedSettings(key, version) {
+    if (!version) return;
+    const current = this.#pendingSettings.get(key);
+    this.#setPending(key, queuedSettings(current?.model === version.model ? undefined : current?.model,
+      current?.permission === version.permission ? undefined : current?.permission));
   }
 
   applySettings(key, { model, effort, label, permission }, pendingVersion = this.#pendingSettings.get(key)) {
@@ -409,12 +484,14 @@ export class ChatState {
     return matches.findLast(deliveryUncertain) || matches.at(-1);
   }
 
-  beginDelivery(key, { text, images = [], quote, previous, settings, queueTurnId, after, replaceDraft, target }) {
+  beginDelivery(key, { text, images = [], quote, previous, settings, queueTurnId, steerTurnId, followUp, deferAgy, after, replaceDraft, target }) {
     const entries = this.deliveries(key);
     if (previous && (deliveryUncertain(previous) || previous.state !== 'failed' || !entries.includes(previous))) return null;
-    const entry = previous || { id: crypto.randomUUID(), key, text, match: normalizeText(quotedPrompt(text, quote)),
-      ...(images.length && { images }), ...(quote && { quote }), ...(queueTurnId && { queueTurnId }) };
+    let entry = previous ?? { id: crypto.randomUUID(), key, text, match: normalizeText(quotedPrompt(text, quote)),
+      ...(images.length && { images }), ...(quote && { quote }), ...(queueTurnId && { queueTurnId }), ...(steerTurnId && { steerTurnId }), ...(followUp && { followUp }) };
+    if (previous && deferAgy) entry = { ...previous };
     entry.target ??= target;
+    if (deferAgy) entry.deferAgy = deferAgy;
     if (entry.queueUnavailable) {
       if (queueTurnId) entry.queueTurnId = queueTurnId;
       else delete entry.queueTurnId;
@@ -426,9 +503,10 @@ export class ChatState {
     entry.attempted = false;
     entry.startedAt = Date.now();
     entry.after = after;
+    if (entry.deferAgy && !this.#persist(deliveryPrefix + entry.id, entry)) return null;
     if (previous) entries.splice(entries.indexOf(previous), 1);
     this.#queue(key).entries.push(entry);
-    this.#persist(deliveryPrefix + entry.id, entry);
+    if (!entry.deferAgy) this.#persist(deliveryPrefix + entry.id, entry);
     const clearDraft = replaceDraft || this.#drafts.get(key)?.retry === entry.id;
     if (clearDraft) this.clearDraft(key);
     else this.#syncUnsent(key);
@@ -440,9 +518,19 @@ export class ChatState {
     this.#persist(deliveryPrefix + entry.id, entry);
   }
 
-  sent(entry, { after, submittedAt, queued }) {
-    if (!this.deliveries(entry.key).includes(entry)) return;
+  sent(entry, { after, submittedAt, queued, protocolReceipt }) {
+    const entries = this.deliveries(entry.key);
+    const index = entries.indexOf(entry);
+    if (index < 0) return;
+    if (entry.deferAgy && queued === true) {
+      // The node now owns the queued message across browser reloads.
+      entries.splice(index, 1);
+      this.#persist(deliveryPrefix + entry.id, null);
+      this.#syncUnsent(entry.key);
+      return;
+    }
     entry.state = 'sent';
+    if (protocolReceipt?.requestId === entry.id) entry.protocolReceipt = protocolReceipt;
     if (queued === true) entry.queued = true;
     if (Number.isSafeInteger(after) && after >= 0) entry.after = after;
     if (Number.isFinite(submittedAt)) entry.startedAt = submittedAt;

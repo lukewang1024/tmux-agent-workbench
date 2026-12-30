@@ -202,7 +202,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
     def item_position(output, label="close"):
         rows = screen_rows(output)
         for row, text in enumerate(rows):
-            if label in text:
+            if label in text and not (label == "Agent" and "New session with Agent" in text):
                 return text.index(label) + 2, row + 1
         raise AssertionError(('Menu item position missing', label, rows))
 
@@ -1265,7 +1265,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         assert tmux('display-message', '-p', '-t', pane, '#{pane_in_mode}') == '0'
         print('PASS stale/missing targets rejected without an output pager')
 
-        # Create includes Owner and tmux objects. Agent opens its own picker.
+        # Create includes a managed session and tmux objects. Agent opens its own picker.
         drain(0.3)
         last_launch = Path(env['XDG_STATE_HOME']) / 'tmux-agent-workbench/last-agent-launch.json'
         last_launch.unlink(missing_ok=True)
@@ -1274,7 +1274,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         wait_for_text(menu, b'Create', b'Switch', b'Close', b'Layout', b'Extract')
         os.write(master, b'c')
-        rendered = wait_for_text(client_process, b'Owner', b'Agent', b'Pane', b'Window', b'Session')
+        rendered = wait_for_text(client_process, b'New session with Agent', b'Agent', b'Pane', b'Window', b'Session')
         assert b'Quick create' not in screen_text(rendered)
         create_model = json.loads(subprocess.check_output(
             [core, 'status-menu', 'menu', '--pane', pane, '--client', client,
@@ -1380,8 +1380,8 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         launched = next(w for w in after if w not in before)
         wait_for_pane_command(launched, 'node')
         default_start = tmux('display-message', '-p', '-t', launched, '#{pane_start_command}')
-        assert '--no-yolo' in default_start and '--approve-for-me' in default_start, default_start
-        assert "'--speed' 'fast'" in default_start and '--yolo' not in default_start, default_start
+        assert '--no-yolo' not in default_start and '--approve-for-me' not in default_start, default_start
+        assert "'--speed' 'fast'" in default_start and '--yolo' in default_start, default_start
         assert tmux('display-message', '-p', '-t', launched, '#{pane_current_path}') == tmux('display-message', '-p', '-t', pane, '#{pane_current_path}')
         tmux('switch-client', '-c', client, '-t', original_window)
         tmux('kill-window', '-t', launched)
@@ -1395,7 +1395,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         saved_single = last_launch.read_text()
         assert json.loads(saved_single) == {
             'tool': 'codex', 'preset': 'single', 'recommendation': 'pick-daily-sol-high',
-            'speed': 'fast', 'panes': False}
+            'speed': 'fast', 'yolo': True, 'panes': False}
         state_dir = Path(env['XDG_STATE_HOME']) / 'tmux-agent-workbench'
         permission_preference = state_dir / 'codex-menu-permission.json'
         fast_preference = state_dir / 'codex-menu-fast.json'
@@ -1403,10 +1403,10 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         menu = open_menu([core, 'status-menu', 'tmux', '--pane', pane, '--client', client,
                           '--view', 'configure', '--tool', 'codex'], env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        rendered = wait_for_text(menu, b'Permission: Auto approval', b'Speed: Fast')
+        rendered = wait_for_text(menu, b'Permission: YOLO', b'Speed: Fast')
         os.write(master, b'p')
-        rendered = wait_for_text(client_process, b'Permission: YOLO')
-        assert b'Permission: YOLO' in screen_text(rendered)
+        rendered = wait_for_text(client_process, b'Permission: Auto approval')
+        assert b'Permission: Auto approval' in screen_text(rendered)
         for key, speed in [(b'u', b'Ultra Fast'), (b'f', b'Fast'), (b'u', b'Ultra Fast')]:
             os.write(master, key)
             rendered = wait_for_text(client_process, b'Speed: ' + speed)
@@ -1414,7 +1414,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         rendered = wait_for_text(client_process, b'Single: gpt-6.1-terra', b'Speed: Ultra Fast', initial=rendered)
         os.write(master, b'2')
         rendered = wait_for_text(client_process, b'Single: gpt-6.1-sol', b'Speed: Ultra Fast', initial=rendered)
-        assert json.loads(permission_preference.read_text()) == {'yolo': True}
+        assert not permission_preference.exists()
         assert json.loads(fast_preference.read_text()) == {'speed': 'ultrafast'}
         os.write(master, b'\x1b')
         menu.wait(timeout=3)
@@ -1478,7 +1478,6 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         tmux('kill-window', '-t', quick_window)
         drain(.3)
         tmux('kill-window', '-t', quick_source)
-        permission_preference.unlink()
         fast_preference.unlink()
         # The Workbench root no longer duplicates the dedicated + shortcut.
         last_launch.write_text('invalid json')
@@ -1539,8 +1538,8 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         assert b'(enter)' in screen_text(rendered)
         # A new selection clears the old launch failure and stays on this panel.
         rendered += drain()
-        os.write(master, b'd')
-        wait_for_text(client_process, '● Daily development'.encode(), b'(enter)',
+        os.write(master, b'0')
+        wait_for_text(client_process, '● CLI default'.encode(), b'(enter)',
                       initial=rendered, absent=(b'Configured model is unavailable',))
         os.write(master, b'\x7f')
         wait_for_text(client_process, b'Quick create')
@@ -1668,7 +1667,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
             source_cwd = tmux('display-message', '-p', '-t', pane, '#{pane_current_path}')
             assert Path(recorded[0]).samefile(source_cwd), (recorded[0], source_cwd)
             expected[4:4] = ['--speed', 'fast']
-            assert recorded[1:] == expected + ['--no-yolo', '--approve-for-me'], recorded
+            assert recorded[1:] == expected + ['--yolo'], recorded
             tmux('switch-client', '-c', client, '-t', original_window)
             tmux('kill-window', '-t', next(w for w in after if w not in before))
             trace.unlink()
@@ -1684,7 +1683,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
                     if len(after) > len(before) and trace.exists(): break
                     drain(.05)
                 assert len(after) == len(before) + 1
-                assert trace.read_text().splitlines()[1:] == expected + ['--no-yolo', '--approve-for-me']
+                assert trace.read_text().splitlines()[1:] == expected + ['--yolo']
                 tmux('switch-client', '-c', client, '-t', original_window)
                 tmux('kill-window', '-t', next(w for w in after if w not in before))
                 trace.unlink()
@@ -1857,7 +1856,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
                                  '--view', 'configure', '--tool', 'codex'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         rendered = wait_for_text(menu, b'(enter)', b'(back)', b'(esc)')
         # The pinned permission summary remains inert on a keyboard-sized screen.
-        x, y = item_position(rendered, 'Permission: Auto approval')
+        x, y = item_position(rendered, 'Permission: YOLO')
         os.write(master, f'\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m'.encode())
         rendered += drain(.15)
         assert menu.poll() is None

@@ -3,21 +3,14 @@ import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
 
 export function subdirectionForm({ t, direction, hosts, preferred, legacyHost, loadOptions, create, setPicker }) {
   const form = make('form', 'workspace-form');
-  const name = make('input');
-  name.name = 'subdirection-name';
-  name.required = true;
-  name.autofocus = true;
-  name.autocomplete = 'off';
-  name.maxLength = 128;
   const goal = make('textarea');
   goal.name = 'subdirection-goal';
   goal.rows = 3;
   goal.maxLength = 16_384;
-  const scene = make('input');
-  scene.pattern = '[a-z0-9][a-z0-9_\\-]{0,39}';
-  scene.maxLength = 40;
-  scene.autocomplete = 'off';
-  scene.placeholder = t('executorDefaultsNoScene');
+  goal.required = goal.autofocus = true;
+  const title = () => Array.from(goal.value.trim().split(/\r?\n/)[0]
+    .replace(/[;\p{Cc}]|#[{\[]/gu, ' ').replace(/^[\s-]+/, '').replace(/\s+/g, ' '))
+    .slice(0, 64).join('').trim() || t('addSubdirection');
   const error = make('p', 'message-error');
   error.setAttribute('role', 'alert');
   error.hidden = true;
@@ -34,48 +27,43 @@ export function subdirectionForm({ t, direction, hosts, preferred, legacyHost, l
 
   let host;
   const machine = make('button', 'picker-button');
-  const nameField = label('subdirectionName', name);
   const goalField = label('subdirectionGoal', goal);
-  const sceneField = label('executorScene', scene);
   const legacy = () => Boolean(legacyHost && host?.id === legacyHost);
   const update = () => {
-    goal.hidden = goal.disabled = busy || legacy();
+    goal.disabled = busy || legacy();
     goalField.hidden = legacy();
-    submit.disabled = !host || busy || (!legacy() && (!name.value.trim() || !fields.ready));
+    submit.disabled = !host || busy || (!legacy() && (!goal.value.trim() || !fields.ready));
   };
   const fields = launchFields({ t, target: 'executor', load: loadOptions, update, setPicker });
   function selectHost() {
     host = hosts.find(({ id }) => id === machine.value);
-    nameField.hidden = goalField.hidden = sceneField.hidden = name.disabled = goal.disabled = scene.disabled = legacy();
-    fields.machine(legacy() ? null : host, scene.value);
+    fields.machine(legacy() ? null : host);
     update();
   }
   setPicker(machine, t('subdirectionExecutionMachine'), hosts.map(({ id, name }) => ({ value: id, label: name })),
     preferred, selectHost);
   form.append(make('p', 'sheet-note', t('executorTargetDirection') + ' · ' + direction),
-    label('subdirectionExecutionMachine', machine), nameField, goalField, sceneField, fields.element, error, sheetActions(submit));
+    label('subdirectionExecutionMachine', machine), goalField, fields.element, error, sheetActions(submit));
   selectHost();
-  name.addEventListener('input', update);
-  scene.addEventListener('change', () => { if (scene.reportValidity()) selectHost(); });
+  goal.addEventListener('input', update);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (submit.disabled) return;
-    busy = submit.disabled = name.disabled = goal.disabled = machine.disabled = true;
+    busy = submit.disabled = goal.disabled = machine.disabled = true;
     fields.element.disabled = true;
     error.hidden = true;
     submit.textContent = t('addingSubdirection');
     try {
       const profile = fields.profile();
       const dispatchTier = fields.dispatchTier();
-      await create(legacy() ? null : { name: name.value.trim(),
+      await create(legacy() ? null : { name: title(),
         ...(goal.value.trim() && { message: goal.value.trim() }),
-        ...(profile && { profile }), ...(dispatchTier && { dispatchTier }), ...(scene.value && { scene: scene.value }) }, host);
+        ...(profile && { profile }), ...(dispatchTier && { dispatchTier }) }, host);
     } catch (failure) {
       error.textContent = failure.message;
       error.hidden = false;
     } finally {
       busy = machine.disabled = fields.element.disabled = false;
-      name.disabled = goal.disabled = legacy();
       update();
       submit.textContent = t('addSubdirection');
     }

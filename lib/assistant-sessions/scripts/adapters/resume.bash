@@ -3,6 +3,11 @@
 
 build_resume_command() {
 		case "$tool" in
+	antigravity|agy-acp|dsh|pi-live)
+		[[ "$session_id" =~ ^[a-fA-F0-9-]{36}:[a-zA-Z0-9_-]{1,128}$ ]] || return 1
+		workbench_cli=$(shell_quote "$pane_cmd" "$SCRIPT_DIR/../../../bin/tmux-agent-workbench-cli")
+		resume_cmd="command $workbench_cli resurrect-session $tool $safe_sid"
+		;;
 	claude)
 		if [ -n "$safe_cli_args" ] || [ -n "$safe_model_arg" ]; then
 			resume_cmd="command claude${safe_cli_args}${safe_model_arg} --resume ${safe_sid}"

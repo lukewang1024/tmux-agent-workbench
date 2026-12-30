@@ -61,7 +61,7 @@ const article = '<article><h1>Reader article</h1><p>' + 'Reader content and acco
   '</p><p><picture><source srcset="' + tracker + '/source.png"><img alt="Reader image" src="' + tracker +
   '/reader.png" srcset="' + tracker + '/srcset.png"></picture><iframe src="' + tracker + '/reader-frame"></iframe></p></article>';
 
-async function fixture(t, locale = 'en-US') {
+async function fixture(t, locale = 'en-US', options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-browser-privacy-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   // Start the gateway at its own localhost origin to exercise the loopback exemption.
@@ -83,7 +83,7 @@ async function fixture(t, locale = 'en-US') {
   process.env.LOCALE = locale;
   let gateway;
   try {
-    gateway = await startServer({ local, localName: 'Fixture', store, origin, listen: '127.0.0.1:' + port });
+    gateway = await startServer({ local, localName: 'Fixture', store, origin, listen: '127.0.0.1:' + port, ...options });
   } finally {
     if (previousLocale === undefined) delete process.env.LOCALE;
     else process.env.LOCALE = previousLocale;
@@ -93,8 +93,155 @@ async function fixture(t, locale = 'en-US') {
     ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
   });
   t.after(() => browser.close());
-  return { origin, browser };
+  return { origin, browser, store };
 }
+
+test('direct cold starts and reloads wait for the real session result on desktop and mobile', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  for (const mobile of [false, true]) {
+    const base = new URL(origin);
+    if (mobile) base.hostname = '127.0.0.1';
+    const sessionURL = new URL('/api/session', base).href;
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    let hold;
+    let workspaceRequests = 0;
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/api/workspace') workspaceRequests++;
+    });
+    await page.addInitScript(() => {
+      window.sawPasskey = false;
+      const observer = new MutationObserver(() => {
+        const login = document.getElementById('login');
+        const workspace = document.getElementById('workspace');
+        if (login && !login.hidden && login.getClientRects().length) {
+          window.sawPasskey = true;
+          observer.disconnect();
+        } else if (workspace && !workspace.hidden) observer.disconnect();
+      });
+      observer.observe(document, { attributes: true, attributeFilter: ['hidden'], childList: true, subtree: true });
+    });
+    await page.route(sessionURL, async (route) => {
+      hold.started.resolve();
+      await hold.release.promise;
+      await route.continue();
+    });
+    try {
+      for (const reload of [false, true]) {
+        hold = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+        const before = workspaceRequests;
+        await (reload ? page.reload() : page.goto(new URL('/agents', base).href));
+        await hold.started.promise;
+        assert.equal(await page.locator('#login').isHidden(), true);
+        assert.equal(await page.locator('#workspace').isHidden(), true);
+        await page.locator('#session-startup').waitFor();
+        assert.equal(workspaceRequests, before);
+        const received = page.waitForResponse(sessionURL);
+        hold.release.resolve();
+        const session = await received;
+        assert.deepEqual(await session.json(), { authenticated: true, loopback: true });
+        assert.equal(session.headers()['cache-control'], 'no-store');
+        await page.locator('#groups .record-open').first().waitFor();
+        assert.equal(await page.locator('#session-startup').isHidden(), true);
+        assert.equal(await page.evaluate(() => window.sawPasskey), false);
+      }
+    } finally {
+      hold?.release.resolve();
+      await page.close();
+    }
+  }
+});
+
+test('an unavailable or invalid session check keeps the startup neutral until a retry succeeds', { skip: !playwright, timeout: 20_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const stalled = Promise.withResolvers();
+  const timeout = Promise.withResolvers();
+  let phase = 'timeout';
+  let workspaceRequests = 0;
+  const sessionURL = origin + '/api/session';
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/workspace') workspaceRequests++;
+  });
+  await page.route(sessionURL, async (route) => {
+    if (phase === 'timeout') {
+      await stalled.promise;
+      return route.abort().catch(() => {});
+    }
+    if (phase === 'unavailable') return route.fulfill({ json: {}, status: 503 });
+    if (phase === 'invalid') return route.fulfill({ json: { authenticated: 'true', loopback: true } });
+    return route.continue();
+  });
+  page.on('requestfailed', (request) => {
+    if (request.url() === sessionURL && phase === 'timeout') timeout.resolve();
+  });
+  try {
+    await page.goto(origin + '/agents');
+    const startup = page.locator('#session-startup');
+    const retry = startup.getByRole('button', { name: 'Try again' });
+    await startup.waitFor();
+    await timeout.promise;
+    await retry.waitFor();
+    assert.equal(await page.locator('#login').isHidden(), true);
+    assert.equal(await page.locator('#workspace').isHidden(), true);
+    stalled.resolve();
+    for (const [next, code] of [['unavailable', 503], ['invalid', 200]]) {
+      phase = next;
+      const reply = page.waitForResponse(sessionURL);
+      await retry.click();
+      assert.equal((await reply).status(), code);
+      assert.equal(await page.locator('#login').isHidden(), true);
+      assert.equal(await page.locator('#workspace').isHidden(), true);
+      assert.equal(workspaceRequests, 0);
+    }
+    phase = 'valid';
+    await retry.click();
+    await page.locator('#groups .record-open').first().waitFor();
+    assert.equal(await startup.isHidden(), true);
+  } finally {
+    stalled.resolve();
+    await page.close();
+  }
+});
+
+test('localhost with direct access disabled requires a valid Passkey and respects revocation', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { origin, browser, store } = await fixture(t, 'en-US', { loopbackAuth: false });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  try {
+    const authenticator = await page.context().newCDPSession(page);
+    await authenticator.send('WebAuthn.enable');
+    await authenticator.send('WebAuthn.addVirtualAuthenticator', { options: {
+      protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true,
+    } });
+    await page.addInitScript(() => localStorage.setItem('workbench.session-view', 'loopback'));
+    const response = page.waitForResponse(origin + '/api/session');
+    await page.goto(origin + '/agents#invite=' + store.issue('passkey'));
+    assert.deepEqual(await (await response).json(), { authenticated: false });
+    const enrollment = page.getByRole('dialog', { name: 'Add a passkey' });
+    await enrollment.waitFor();
+    assert.equal(await page.locator('#session-startup').isHidden(), true);
+    assert.equal(await page.locator('#workspace').isHidden(), true);
+    assert.equal((await page.request.get(origin + '/api/workspace')).status(), 401);
+    await enrollment.getByRole('textbox', { name: 'Device name' }).fill('Test device');
+    await enrollment.getByRole('button', { name: 'Create passkey' }).click();
+    const workspace = page.locator('#groups .record-open').first();
+    await workspace.waitFor();
+    const session = await (await page.request.get(origin + '/api/session')).json();
+    assert.ok(session.authenticated && session.viewId && !session.loopback);
+
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    await page.locator('#signout').click();
+    const passkey = page.locator('#passkey');
+    await passkey.click();
+    await workspace.waitFor();
+    store.writeKeys([]);
+    await passkey.waitFor();
+    assert.deepEqual(await (await page.request.get(origin + '/api/session')).json(), { authenticated: false });
+    assert.equal(await page.locator('#workspace').isHidden(), true);
+    assert.equal((await page.request.get(origin + '/api/workspace')).status(), 401);
+  } finally { await page.close(); }
+});
 
 function bounded(promise) {
   return Promise.race([promise, new Promise((_, reject) => {
@@ -238,6 +385,77 @@ async function openChat(page, origin) {
   await page.locator('#messages').getByText('Private response', { exact: true }).waitFor();
 }
 
+test('chat AppLinks offer an explicit regional client link alongside the browser link', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const path = '/client/chat/chatter/add_by_link?link_token=fixture%2b%3d&key=one&key=two#target%2f1';
+  const feishu = 'https://applink.larkoffice.com' + path;
+  const larkPath = '/client/chat/open?openChatId=oc_fixture_only#thread';
+  const lark = 'https://applink.larksuite.com' + larkPath;
+  const text = [
+    'Private response',
+    '[Fixture group](' + feishu + ')',
+    '[Lark group](' + lark + ')',
+    '[Ordinary document](https://team.feishu.cn/docx/fixture)',
+    '[Unknown AppLink](https://applink.larkoffice.com/client/unsupported/open)',
+  ].join('\n\n');
+  for (const mobile of [false, true]) {
+    const harness = await browserFixture(browser, origin, {
+      viewport: { width: mobile ? 320 : 1200, height: 800 }, isMobile: mobile, hasTouch: mobile,
+    });
+    try {
+      const { page, errors } = await harness.page();
+      await page.route('**/api/history?*', (route) => route.fulfill({ json: {
+        thread, before: null, latest: 1,
+        messages: [{ id: 1, role: 'assistant', text, time: '2026-11-01T12:00:01Z' }],
+      } }));
+      await harness.context.route('https://applink.larkoffice.com/**', (route) => route.fulfill({
+        contentType: 'text/html', body: '<h1>Browser fallback fixture</h1>',
+      }));
+      await page.addInitScript(() => {
+        window.clientClicks = [];
+        document.addEventListener('click', (event) => {
+          const link = event.target.closest('a[href^="lark://"]');
+          if (!link) return;
+          window.clientClicks.push({ href: link.getAttribute('href'), trusted: event.isTrusted, prevented: event.defaultPrevented });
+          event.preventDefault();
+        });
+      });
+      await openChat(page, origin);
+      const chat = page.locator('#messages');
+      const original = chat.getByRole('link', { name: 'Fixture group', exact: true });
+      const client = chat.getByRole('link', { name: 'Open in Feishu (Fixture group)' });
+      assert.equal(await chat.locator('a[href^="lark://"]').count(), 2);
+      assert.equal(await original.getAttribute('href'), feishu);
+      assert.equal(await client.getAttribute('href'), 'lark://applink.feishu.cn' + path);
+      assert.equal(await chat.getByRole('link', { name: 'Open in Lark (Lark group)' }).getAttribute('href'),
+        'lark://applink.larksuite.com' + larkPath);
+      assert.deepEqual(await page.evaluate(() => window.clientClicks), []);
+      assert.deepEqual(harness.external, []);
+
+      if (mobile) {
+        await client.tap();
+      } else {
+        await original.focus();
+        await page.keyboard.press('Tab');
+        assert.equal(await client.evaluate((link) => link === document.activeElement), true);
+        await page.keyboard.press('Enter');
+      }
+      assert.deepEqual(await page.evaluate(() => window.clientClicks), [{
+        href: 'lark://applink.feishu.cn' + path, trusted: true, prevented: false,
+      }]);
+      assert.equal(harness.context.pages().length, 1);
+      const [popup] = await Promise.all([page.waitForEvent('popup'), mobile ? original.tap() : original.click()]);
+      await popup.getByRole('heading', { name: 'Browser fallback fixture' }).waitFor();
+      assert.equal(popup.url(), feishu);
+      assert.deepEqual(errors, []);
+    } finally {
+      await harness.context.close();
+    }
+  }
+});
+
 async function readyImage(locator) {
   await locator.scrollIntoViewIfNeeded();
   const image = await locator.elementHandle();
@@ -255,6 +473,130 @@ function quota(updated_at, used_percent, stale = false) {
     rate_limits: { primary: { used_percent, window_minutes: 10080 } },
   } };
 }
+
+for (const scenario of [
+  { name: 'tall desktop with reduced motion', width: 1440, height: 1250, motion: 'reduce' },
+  { name: 'desktop with motion', width: 1440, height: 900, motion: 'no-preference' },
+  { name: 'phone with motion', width: 390, height: 844, motion: 'no-preference', mobile: true, emptyFirst: true },
+]) test('Settings holds its frame through delayed Usage on ' + scenario.name, { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin, {
+    viewport: { width: scenario.width, height: scenario.height }, reducedMotion: scenario.motion,
+    isMobile: !!scenario.mobile, hasTouch: !!scenario.mobile,
+  });
+  const { page, errors } = await harness.page();
+  t.after(() => harness.context.close());
+  const samples = (type) => ({ type, ready: Promise.withResolvers(), requested: new Set() });
+  let pending = samples(scenario.emptyFirst ? 'empty' : 'long');
+  await page.route('**/api/usage*', async (route) => {
+    const request = pending;
+    const provider = new URL(route.request().url()).searchParams.get('provider');
+    request.requested.add(provider || 'codex');
+    await request.ready.promise;
+    if (request.type === 'empty') {
+      return route.fulfill({ json: provider ? { status: 'unavailable', reason: 'not_sampled' } : {} });
+    }
+    if (request.type === 'failed') {
+      return route.fulfill({ json: provider ? { status: 'unavailable', reason: 'timeout' }
+        : { refresh_failed: true, failure_reason: 'timeout' } });
+    }
+    const now = Math.floor(Date.now() / 1000);
+    if (!provider) return route.fulfill({ json: quota(now, 40) });
+    const windows = Array.from({ length: 18 }, (_, index) => ({
+      label: provider + ' model ' + index + ' with a long name ' + 'X'.repeat(55),
+      remaining: index + 20,
+      resets_at: index % 2 ? now + 3600 : null,
+    }));
+    return route.fulfill({ json: { status: 'ok', updated_at: now, windows } });
+  });
+  await page.goto(origin);
+  await page.evaluate(() => {
+    const dialog = document.querySelector('#settings-dialog');
+    const panel = dialog.querySelector('.settings-sheet');
+    const header = dialog.querySelector('.settings-header');
+    const scroller = dialog.querySelector('.settings-content');
+    window.settingsFrames = [];
+    dialog.addEventListener('beforetoggle', (event) => {
+      if (event.newState === 'open') window.settingsFrames = [];
+    });
+    function measure() {
+      if (dialog.open) {
+        const { x, y, width, height } = panel.getBoundingClientRect();
+        window.settingsFrames.push({ x, y, width, height, header: header.getBoundingClientRect().top,
+          bodyWidth: scroller.clientWidth, bodyHeight: scroller.clientHeight,
+          scrollHeight: scroller.scrollHeight, scrollTop: scroller.scrollTop });
+      }
+      requestAnimationFrame(measure);
+    }
+    requestAnimationFrame(measure);
+  });
+  const dialog = page.locator('#settings-dialog');
+  const close = page.locator('#settings-close');
+  const refresh = page.locator('#usage-refresh');
+  const open = async () => {
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    assert.equal(await close.evaluate((button) => document.activeElement === button), true);
+  };
+  const frames = async (count) => {
+    await page.waitForFunction((count) => window.settingsFrames.length >= count, count);
+    return page.evaluate(() => window.settingsFrames);
+  };
+  function stable(trace) {
+    for (const key of ['x', 'y', 'width', 'height', 'header', 'bodyWidth', 'bodyHeight']) {
+      const values = trace.map((frame) => frame[key]);
+      assert.ok(Math.max(...values) - Math.min(...values) <= 0.5, 'Settings moved or resized: ' + key);
+    }
+  }
+  async function releaseAfterOpening() {
+    const opening = await frames(18);
+    assert.equal(pending.requested.size, 3);
+    pending.ready.resolve();
+    const trace = await frames(opening.length + 18);
+    assert.ok(trace.every(({ scrollTop }) => scrollTop === 0));
+    stable(trace);
+    return trace;
+  }
+
+  try {
+    await open();
+    const cold = await releaseAfterOpening();
+    if (scenario.emptyFirst) {
+      await page.locator('#usage-note').getByText('No usage records yet').waitFor();
+    } else {
+      await page.locator('[data-provider="traex"] meter').last().waitFor({ state: 'attached' });
+      assert.ok(cold.at(-1).scrollHeight > cold[0].scrollHeight, 'Long samples must extend the scrollable content');
+    }
+    await refresh.scrollIntoViewIfNeeded();
+    pending = samples('failed');
+    await page.evaluate(() => { window.settingsFrames = []; });
+    await refresh.click();
+    const waiting = await frames(12);
+    assert.equal(pending.requested.size, 3);
+    pending.ready.resolve();
+    await page.locator('#usage-note').getByText(/Refresh failed/).waitFor();
+    stable(await frames(waiting.length + 18));
+    await close.click();
+    await dialog.waitFor({ state: 'hidden' });
+
+    pending = samples('long');
+    await open();
+    await releaseAfterOpening();
+    const lastMeter = page.locator('[data-provider="traex"] meter').last();
+    await lastMeter.scrollIntoViewIfNeeded();
+    const lastVisible = await lastMeter.evaluate((meter) => {
+      const body = meter.closest('.settings-content');
+      const bottom = meter.getBoundingClientRect().bottom;
+      return body.scrollTop > 0 && bottom <= body.getBoundingClientRect().bottom + 1;
+    });
+    assert.equal(lastVisible, true);
+    await close.click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.deepEqual(errors, []);
+  } finally {
+    pending.ready.resolve();
+  }
+});
 
 test('visible Usage refreshes by clock and by hand, preserving newer readings', { skip: !playwright, timeout: 25_000 }, async (t) => {
   const { browser, origin } = await fixture(t);
@@ -290,9 +632,21 @@ test('visible Usage refreshes by clock and by hand, preserving newer readings', 
   await settings.click();
   await waitForQuota(60);
   assert.deepEqual(methods, ['GET']);
+  const heading = page.locator('#usage-codex-heading');
+  const tooltip = page.locator('#workbench-tooltip:popover-open');
+  await heading.scrollIntoViewIfNeeded();
+  await refresh.focus();
+  await page.keyboard.press('Tab');
+  assert.equal(await heading.evaluate((element) => element === document.activeElement), true);
+  await tooltip.getByText(/^Sampled/).waitFor();
+  const firstSample = await tooltip.textContent();
 
   await page.clock.fastForward(60_001);
   await waitForQuota(34);
+  await page.waitForFunction((previous) => {
+    const tooltip = document.querySelector('#workbench-tooltip:popover-open');
+    return tooltip?.textContent.startsWith('Sampled') && tooltip.textContent !== previous;
+  }, firstSample);
   assert.deepEqual(methods, ['GET', 'GET', 'automatic']);
 
   const slowRead = { started: Promise.withResolvers(), release: Promise.withResolvers() };
@@ -311,7 +665,8 @@ test('visible Usage refreshes by clock and by hand, preserving newer readings', 
   cached = quota(start, 40, true);
   fetched = quota(start + 120, 88, true);
   await page.clock.fastForward(60_001);
-  await page.locator('#usage-note').getByText('Last recorded', { exact: false }).waitFor();
+  await page.locator('#usage-note').getByText('The usage sample is out of date.', { exact: true }).waitFor();
+  assert.match(await page.locator('#usage-codex-sample').textContent(), /Last recorded/);
   assert.equal(await page.locator('#usage-windows meter').getAttribute('value'), '12');
   assert.deepEqual(methods.slice(-2), ['GET', 'automatic']);
 
@@ -349,14 +704,21 @@ test('touch Usage shows sample time, refresh failure and recovery', { skip: !pla
   await page.goto(origin);
   await page.locator('#modules').tap();
   await page.locator('#settings-trigger').tap();
-  await page.locator('#usage-note').getByText('Sampled', { exact: false }).waitFor();
+  const heading = page.locator('#usage-codex-heading');
+  const tooltip = page.locator('#workbench-tooltip:popover-open');
+  await page.locator('#usage-windows meter[value="60"]').waitFor();
+  await heading.tap();
+  await tooltip.getByText(/^Sampled/).waitFor();
   await page.locator('#usage-refresh').tap();
-  await page.locator('#usage-note').getByText('Refresh failed. Last recorded', { exact: false }).waitFor();
-  assert.match(await page.locator('#usage-note').textContent(), /\d/);
+  await page.locator('#usage-note').getByText(/Refresh failed/).waitFor();
+  await heading.tap();
+  await tooltip.getByText(/^Refresh failed\. Last recorded/).waitFor();
   fail = false;
   await page.locator('#usage-refresh').tap();
   await page.locator('#usage-windows meter[value="30"]').waitFor();
-  await page.locator('#usage-note').getByText('Sampled', { exact: false }).waitFor();
+  assert.equal(await page.locator('#usage-note').textContent(), '');
+  await heading.tap();
+  await tooltip.getByText(/^Sampled/).waitFor();
   assert.deepEqual(errors, []);
 });
 
@@ -381,7 +743,9 @@ for (const mobile of [false, true]) test(`Usage providers display availability a
   failed = false;
   if (mobile) await page.locator('#usage-refresh').tap(); else await page.locator('#usage-refresh').click();
   await agy.locator('meter[value="35"]').waitFor();
-  await agy.getByText('Sampled', { exact: false }).waitFor();
+  const title = agy.getByRole('heading', { name: 'AGY' });
+  if (mobile) await title.tap(); else await title.hover();
+  await page.locator('#workbench-tooltip:popover-open').getByText(/^Sampled/).waitFor();
   assert.deepEqual(errors, []);
 });
 
@@ -394,44 +758,142 @@ for (const scenario of [
   const { browser, origin } = await fixture(t, scenario.locale);
   const harness = await browserFixture(browser, origin, { locale: scenario.locale,
     viewport: { width: scenario.width, height: scenario.height }, isMobile: scenario.width < 500,
-    hasTouch: scenario.width < 500, colorScheme: scenario.dark ? 'dark' : 'light' });
+    hasTouch: scenario.width < 500, colorScheme: scenario.dark ? 'dark' : 'light', timezoneId: 'UTC' });
   const { page, errors } = await harness.page();
-  const now = 1_800_000_000, reset = now + 5000;
+  const now = 1_800_000_000, reset = Date.UTC(2027, 11, 31, 23, 59) / 1_000;
   const longName = 'Model-with-a-deliberately-long-name-' + 'X'.repeat(45);
   await page.route('**/api/usage*', (route) => {
     const provider = new URL(route.request().url()).searchParams.get('provider');
-    if (!provider) { const result = quota(now, 40); result.payload.rate_limits.primary.resets_at = reset; return route.fulfill({ json: result }); }
+    if (!provider) {
+      const result = quota(now, 40);
+      Object.assign(result.payload.rate_limits, {
+        primary: { ...result.payload.rate_limits.primary, window_minutes: 300, resets_at: reset },
+        secondary: { used_percent: 0, window_minutes: 10080 },
+        individual_limit: { used_percent: 93, window_minutes: 15, resets_at: reset },
+      });
+      return route.fulfill({ json: result });
+    }
     return route.fulfill({ json: { status: 'ok', updated_at: now, windows: [
       { label: provider === 'agy' ? 'Gemini Models · Weekly Limit Remaining' : longName, remaining: 23, resets_at: reset },
       { label: provider === 'agy' ? 'Gemini Models · Five Hour Limit Remaining' : 'Second model', remaining: 76, resets_at: provider === 'agy' ? null : reset },
+      { label: 'A model without a reset time', remaining: 100 },
+      { label: 'Another window', remaining: 7, resets_at: reset },
     ] } });
   });
   await page.clock.install({ time: new Date(now * 1000) });
   await page.goto(origin); await page.locator('#modules').click(); await page.locator('#settings-trigger').click();
   const grid = page.locator('[data-provider="traex"] .quota-grid');
   await grid.locator('meter[value="23"]').waitFor();
-  const layout = await grid.evaluate((el) => {
-    const [a, b] = [...el.querySelectorAll('.quota-row')];
-    const rows = [...el.querySelectorAll('.quota-line')];
-    return { columns: getComputedStyle(el).gridTemplateColumns.split(' ').length,
-      sameRow: Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top) < 2,
-      clipped: rows.some((row) => row.scrollWidth > row.clientWidth + 1 || [...row.querySelectorAll('.quota-label')].some((label) => label.scrollWidth > label.clientWidth + 1)),
-      width: document.querySelector('.settings-content').scrollWidth - document.querySelector('.settings-content').clientWidth };
+  await page.locator('[data-provider="agy"] meter').first().waitFor();
+  await page.locator('#usage-windows meter').first().waitFor();
+  const usage = page.locator('.settings-section.usage');
+  assert.equal(await usage.locator('details.quota-row, .quota-row summary, .quota-detail').count(), 0);
+  const layout = await usage.evaluate((section) => {
+    const grids = [...section.querySelectorAll('.quota-grid')];
+    const rows = [...section.querySelectorAll('.quota-row')];
+    const times = [...section.querySelectorAll('time.quota-reset')];
+    const scroller = section.closest('.settings-content');
+    return {
+      grids: grids.map((grid) => ({
+        columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
+        meters: [...grid.querySelectorAll('meter')].map((meter) => {
+          const { left, right, top } = meter.getBoundingClientRect();
+          return { left, right, top };
+        }),
+      })),
+      rowOverflow: rows.some((row) => row.scrollWidth > row.clientWidth + 1),
+      timeWrap: times.some((time) => getComputedStyle(time).whiteSpace !== 'nowrap' || time.scrollHeight > time.clientHeight),
+      overflow: scroller.scrollWidth - scroller.clientWidth,
+    };
   });
-  assert.equal(layout.columns, scenario.columns); assert.equal(layout.sameRow, scenario.columns === 2);
-  assert.equal(layout.clipped, false); assert.ok(layout.width <= 1, JSON.stringify(layout));
-  const summary = grid.locator('summary').first();
-  assert.equal(await summary.locator('.quota-label').textContent(), longName);
-  assert.ok((await summary.locator('meter').getAttribute('aria-label')).includes(longName));
-  assert.ok((await summary.locator('meter').getAttribute('aria-valuetext')).includes('23'));
-  assert.ok((await summary.locator('time').getAttribute('aria-label')).includes('20'));
-  await summary.focus(); await page.keyboard.press('Enter');
-  assert.equal(await summary.locator('..').getAttribute('open'), '');
-  await summary.locator('..').locator('.quota-detail').waitFor();
-  const shortWithoutReset = page.locator('[data-provider="agy"] .quota-row').nth(1);
-  assert.equal(await shortWithoutReset.locator('.quota-label').textContent(), scenario.locale === 'zh-CN' ? 'Gemini · 5小时' : 'Gemini · 5h');
-  await shortWithoutReset.locator('summary').click();
-  assert.ok((await shortWithoutReset.locator('.quota-detail').textContent()).includes('Gemini Models · Five Hour Limit Remaining'));
+  assert.equal(layout.grids.length, 3);
+  const reference = layout.grids[0].meters;
+  const trackWidth = reference[0].right - reference[0].left;
+  for (const { columns, meters } of layout.grids) {
+    assert.equal(columns, scenario.columns);
+    for (const [index, meter] of meters.entries()) {
+      const column = reference[index % columns];
+      assert.ok(Math.abs(meter.right - meter.left - trackWidth) < 0.5, 'all tracks have the same width');
+      assert.ok(Math.abs(meter.left - column.left) < 1 && Math.abs(meter.right - column.right) < 1,
+        'meter edges align across rows and providers');
+      if (columns === 2 && index % columns) {
+        assert.ok(Math.abs(meter.top - meters[index - 1].top) < 1, 'paired meters align even when a label wraps');
+      }
+    }
+  }
+  assert.equal(layout.rowOverflow, false);
+  assert.equal(layout.timeWrap, false);
+  assert.ok(layout.overflow <= 1, JSON.stringify(layout));
+  assert.deepEqual(await grid.locator('meter').evaluateAll((meters) => meters.map(({ value }) => value)), [23, 76, 100, 7]);
+  const codex = usage.getByRole('heading', { name: 'Codex', exact: true });
+  assert.equal(await codex.evaluate((title) => title.nextElementSibling.id), 'usage-windows');
+  assert.equal(await usage.locator('.quota-legend').count(), 0);
+  assert.equal(await usage.getByText(/^(Sampled|采样于)/).filter({ visible: true }).count(), 0);
+  const source = usage.getByRole('img', { name: scenario.locale === 'zh-CN' ? '用量数据来源' : 'Usage data sources' });
+  const descriptions = page.locator('#usage-source-details');
+  const tooltip = page.locator('#workbench-tooltip:popover-open');
+  const account = scenario.locale === 'zh-CN' ? /Codex 样本账户未经验证/ : /Codex sample account is unverified/;
+  const sampled = scenario.locale === 'zh-CN' ? /^采样于/ : /^Sampled/;
+  await descriptions.waitFor({ state: 'hidden' });
+  assert.equal(await source.evaluate((element) => element.tagName), 'SPAN');
+  assert.equal(await source.getAttribute('aria-describedby'), 'usage-source-details');
+  if (scenario.width < 500) {
+    await source.tap();
+    await tooltip.getByText(account).waitFor();
+    await source.tap();
+    await tooltip.waitFor({ state: 'hidden' });
+  } else {
+    await source.hover();
+    await tooltip.getByText(account).waitFor();
+    await page.mouse.move(0, 0);
+    await tooltip.waitFor({ state: 'hidden' });
+    await page.locator('#usage-refresh').focus();
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await source.evaluate((element) => element === document.activeElement), true);
+    await tooltip.getByText(account).waitFor();
+    await page.keyboard.press('Escape');
+    await tooltip.waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('#settings-dialog').evaluate((dialog) => dialog.open), true);
+  }
+  for (const name of ['Codex', 'AGY', 'TraeX']) {
+    const title = usage.getByRole('heading', { name, exact: true });
+    assert.equal(await title.getAttribute('aria-describedby'), 'usage-' + name.toLowerCase() + '-sample');
+    if (scenario.width < 500) await title.tap(); else await title.hover();
+    await tooltip.getByText(sampled).waitFor();
+  }
+  await page.locator('#settings-heading').click();
+  await tooltip.waitFor({ state: 'hidden' });
+  const row = grid.locator('.quota-row').first();
+  const label = row.locator('.quota-label');
+  const meter = row.locator('meter');
+  const time = row.locator('time');
+  assert.equal(await label.textContent(), longName);
+  assert.ok((await meter.getAttribute('aria-label')).includes(longName));
+  assert.ok((await meter.getAttribute('aria-valuetext')).includes('23'));
+  assert.equal(await time.getAttribute('datetime'), new Date(reset * 1000).toISOString());
+  if (scenario.locale === 'en-US') assert.match(await time.textContent(), /11:59\s+PM$/);
+  assert.equal(await time.getAttribute('tabindex'), null);
+  const height = await row.evaluate((element) => element.offsetHeight);
+  await meter.click();
+  assert.equal(await row.evaluate((element) => element.offsetHeight), height);
+  assert.equal(await usage.locator('details.quota-row, .quota-row summary, .quota-detail').count(), 0);
+  await tooltip.waitFor({ state: 'hidden' });
+  assert.equal(await label.getAttribute('tabindex'), '0');
+  if (scenario.width < 500) await label.tap(); else await label.hover();
+  await tooltip.getByText(longName, { exact: true }).waitFor();
+  const shortWithoutReset = page.locator('[data-provider="agy"] .quota-row').nth(1).locator('.quota-label');
+  assert.equal(await shortWithoutReset.textContent(), scenario.locale === 'zh-CN' ? 'Gemini · 5小时' : 'Gemini · 5h');
+  if (scenario.width < 500) await shortWithoutReset.tap(); else await shortWithoutReset.hover();
+  await tooltip.getByText('Gemini Models · Five Hour Limit Remaining', { exact: true }).waitFor();
+  assert.match(await grid.locator('.quota-row').nth(2).locator('.quota-reset').ariaSnapshot(),
+    scenario.locale === 'zh-CN' ? /重置时间不可用/ : /Reset time unavailable/);
+  if (scenario.width === 390) {
+    // A larger text size can exceed the fixed time column without changing its width.
+    await page.addStyleTag({ content: '.quota-row time.quota-reset { font-size: 22px; }' });
+    await grid.locator('time[tabindex="0"]').first().waitFor();
+    await time.tap();
+    await tooltip.getByText(await time.getAttribute('aria-label'), { exact: true }).waitFor();
+  }
   if (process.env.WORKBENCH_USAGE_SCREENSHOTS) {
     await page.locator('.settings-section.usage').screenshot({ path: join(process.env.WORKBENCH_USAGE_SCREENSHOTS, scenario.name.replaceAll(' ', '-') + '.png') });
   }
@@ -560,6 +1022,21 @@ test('empty chat Backspace removes the last draft image without affecting text o
   await images.last().waitFor();
   const attached = () => images.evaluateAll((elements) => elements.map((element) => element.alt));
   assert.deepEqual(await attached(), names);
+  // Force overflow so keyboard navigation exercises both clipping edges.
+  const strip = page.locator('#draft-images');
+  await strip.evaluate((el) => { el.style.width = '140px'; });
+  for (const index of [2, 0]) {
+    await strip.locator('.remove-image').nth(index).press('Shift+Tab');
+    const inset = await strip.locator('.image-preview').nth(index).evaluate((el) => {
+      const bounds = el.closest('#draft-images').getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+      return el.matches(':focus-visible') && ring > 0 && Math.min(rect.left - bounds.left,
+        bounds.right - rect.right, rect.top - bounds.top, bounds.bottom - rect.bottom) >= ring;
+    });
+    assert.ok(inset, 'the entire keyboard focus ring must fit inside the attachment strip');
+  }
   await input.press('End');
   await input.press('Backspace');
   assert.equal(await input.inputValue(), '');
@@ -600,8 +1077,9 @@ async function seedDraft(page) {
   }, { key, prefix: chatPrefix });
 }
 
-async function assertCleared(page) {
-  await page.locator('#login').waitFor();
+async function assertCleared(page, { startup = false } = {}) {
+  await page.locator(startup ? '#session-startup' : '#login').waitFor();
+  if (startup) assert.equal(await page.locator('#login').isHidden(), true);
   assert.deepEqual(await page.evaluate((prefix) => ({
     text: document.body.innerText.includes('Private'),
     hidden: document.body.textContent.includes('Private'),
@@ -657,8 +1135,7 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
     await openChat(page, origin);
     await input.fill('Keep typing later');
     await links.getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
-    await page.locator('#chat-menu').click();
-    await page.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true }).click();
+    await page.locator('#chat-header-terminal').click();
     await panel.locator('.side-terminal').waitFor();
     await panel.getByRole('button', { name: 'Enable input' }).waitFor();
     const compactTabs = panel.locator('#link-tab-trigger');
@@ -858,6 +1335,39 @@ test('right panel tabs support middle click and scoped tab actions', { skip: !pl
     await action('Close tab').click();
     await panel.waitFor({ state: 'hidden' });
     assert.deepEqual(errors, []);
+  } finally { await harness.context.close(); }
+});
+
+for (const mobile of [false, true]) test(`relative history links keep their source on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const harness = await browserFixture(browser, origin, mobile ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : {});
+  const { page } = await harness.page();
+  const path = './members/executor/report.csv';
+  const requests = [];
+  try {
+    await page.route('**/api/history?*', (route) => route.fulfill({ json: { before: null, messages: [
+      { id: 41, role: 'assistant', text: 'Private response\n\n[Original report](' + path + ')' },
+      { id: 49, role: 'assistant', text: '[Later report](' + path + ')' },
+    ] } }));
+    await page.route('**/api/file-preview', (route) => {
+      const input = route.request().postDataJSON();
+      requests.push(input);
+      const report = input.message === 41 ? 'original report body' : 'later report body';
+      return route.fulfill({ json: { path: '/fixture/report.csv', name: 'report.csv', mime: 'text/plain',
+        content: Buffer.from(report).toString('base64') } });
+    });
+    await openChat(page, origin);
+    const panel = page.locator('#link-panel');
+    for (const [label, body] of [['Original report', 'original report body'], ['Later report', 'later report body']]) {
+      const link = page.locator('#messages').getByRole('link', { name: label });
+      if (mobile) await link.tap(); else await link.click();
+      await panel.getByText(body, { exact: true }).waitFor();
+      if (mobile) await panel.getByRole('button', { name: 'Back to conversation' }).tap();
+    }
+    const target = { node: 'local', agent: agent.id, thread, pane: agent.pane.key, path };
+    assert.deepEqual(requests, [{ ...target, message: 41 }, { ...target, message: 49 }]);
   } finally { await harness.context.close(); }
 });
 
@@ -1074,8 +1584,7 @@ test('browser clears before logout reaches the server and aborts a pending retry
     const siblingProbe = sibling.page.waitForResponse('**/api/session');
     await sibling.page.goto(origin);
     await siblingProbe;
-    await assertCleared(sibling.page);
-    assert.equal(await sibling.page.locator('#passkey').isDisabled(), true);
+    await assertCleared(sibling.page, { startup: true });
     assert.equal(logoutRequests, 1);
     assert.deepEqual(sibling.errors, []);
   } finally { finish.resolve(); }
@@ -1095,8 +1604,7 @@ test('browser can sign out during an outage and finishes server logout after rel
   await assertCleared(page);
   assert.equal(await page.locator('#passkey').isDisabled(), true);
   await page.reload();
-  await assertCleared(page);
-  assert.equal(await page.locator('#passkey').isDisabled(), true);
+  await assertCleared(page, { startup: true });
   harness.session('valid');
   await page.waitForFunction(() => !localStorage.getItem('workbench.logout-pending'));
   await page.locator('#connection-overlay').waitFor({ state: 'hidden' });

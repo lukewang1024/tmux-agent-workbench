@@ -1,10 +1,21 @@
-import { isDirectionOwner } from './public/agent-roles.js';
+import { LiveQueries, policies } from './queries.mjs';
+import { createHash } from 'node:crypto';
 import { sessionPinKey } from './public/pin-order.js';
 
-const states = ['blocked', 'done', 'working', 'idle'];
-const requestCooldown = 850;
-const freshFor = 5_000;
-const retainFor = 15_000;
+const states = ['blocked', 'done', 'working', 'background', 'idle'];
+const { fresh: freshFor, retain: retainFor } = policies.live;
+
+// Compare the final, permission-filtered response, including stale/exit flags.
+// The terminal stream owns cursor updates. Cursor motion in unrelated panes
+// must not rebuild the browser's entire workspace list on every poll.
+export function browserCatalog({ pending, ...result }, match) {
+  const data = JSON.stringify(result, function (key, value) {
+    if ((key === 'x' || key === 'y') && typeof this.pane === 'string' && typeof this.key === 'string') return;
+    return value;
+  });
+  const tag = '"' + createHash('sha256').update(data).digest('hex') + '"';
+  return { tag, pending, body: tag === match ? null : data };
+}
 
 export function withAssistantTitles(catalog, title) {
   const pinned = catalog.pinnedAgents || [];
@@ -52,30 +63,26 @@ function withoutRetainedSessions(catalog) {
 }
 
 export function orderedAgentPins(catalog, savedOrder, shared = false) {
-  const fixed = [];
   const other = [];
   for (const { fixedPin, ...pin } of catalog.pinnedAgents || []) {
-    if (pin.session === 'Inbox' && (isDirectionOwner(pin) || fixedPin)) {
-      fixed.push({ ...pin, fixedPin: true, pinOrderKey: undefined });
-      continue;
-    }
     if (pin.session === 'Retrospective' && fixedPin && !pin.pinOrderKey && !pin.assistant) continue;
+    if (pin.session === 'Inbox' && fixedPin && !pin.pinOrderKey && !pin.assistant) continue;
     const key = shared ? pin.pinOrderKey : legacyPinKey(pin);
     other.push({ ...pin, pinOrderKey: key });
   }
-  return [...fixed, ...orderPins(other, savedOrder)];
+  return orderPins(other, savedOrder);
 }
 
 export class WorkspaceCatalog {
-  #nodes = new Map();
+
   #migrations = new WeakMap();
 
-  constructor({ inventory, lookup, pinnedOrders, assistantTitle, wait = 300, now = Date.now }) {
+  constructor({ inventory, lookup, pinnedOrders, assistantTitle, wait = policies.live.wait, now = Date.now }) {
     this.inventory = inventory;
     this.lookup = lookup;
     this.pinnedOrders = pinnedOrders;
     this.assistantTitle = assistantTitle;
-    this.wait = wait;
+    this.live = new LiveQueries(lookup, wait, now);
     this.now = now;
   }
 
@@ -104,7 +111,7 @@ export class WorkspaceCatalog {
   confirmClose(id, target) {
     if (target?.scope !== 'agent' || typeof target.agent !== 'string' || typeof target.pane !== 'string') return;
     const matches = (item) => item.id === target.agent && item.pane?.key === target.pane;
-    for (const entry of this.#nodes.get(id)?.filters.values() || []) {
+    for (const entry of this.live.nodes.get(id)?.filters.values() || []) {
       const previous = entry.lastGood?.payload;
       if (!previous) continue;
       // Only derive the Window from a cached record with the exact Pane identity.
@@ -121,35 +128,11 @@ export class WorkspaceCatalog {
     }
   }
 
-  invalidate(id) {
-    for (const entry of this.#nodes.get(id)?.filters.values() || []) {
-      entry.next = 0;
-      entry.refresh = null;
-      entry.latest = undefined;
-    }
-  }
-
-  forget(id, machine) {
-    if (this.#nodes.get(id)?.machine === machine) this.#nodes.delete(id);
-  }
-
-  #entry(id, machine, key) {
-    let state = this.#nodes.get(id);
-    if (state?.machine !== machine) {
-      state = { machine, filters: new Map() };
-      this.#nodes.set(id, state);
-    }
-    if (!state.filters.has(key)) state.filters.set(key, { next: 0 });
-    return state.filters.get(key);
-  }
+  invalidate(id) { this.live.invalidate(id); }
+  forget(id, machine) { this.live.forget(id, machine); }
 
   #load(id, machine, hidden, entry) {
-    if (entry.refresh || entry.next > this.now()) return entry.refresh?.visible;
-    const refresh = {};
-    entry.refresh = refresh;
-    const current = () => entry.refresh === refresh && this.lookup(id) === machine;
-    const task = Promise.resolve().then(async () => {
-      if (!current()) return;
+    return this.live.load(id, machine, entry, async (current) => {
       const raw = await machine.request('catalog', { hidden });
       if (!current()) return;
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid workspace catalog');
@@ -157,7 +140,7 @@ export class WorkspaceCatalog {
       const payload = {
         ...display,
         ...(display.agents && { agents: display.agents.map((agent) => {
-          if (!agent.fixedPin || agent.session === 'Inbox') return agent;
+          if (!agent.fixedPin) return agent;
           const { fixedPin, ...record } = agent;
           return record;
         }) }),
@@ -165,43 +148,44 @@ export class WorkspaceCatalog {
         ...(display.sidebar && { sidebar: { ...display.sidebar,
           pinnedSessions: orderedSessionPins(display, this.pinnedOrders('session')[id]).map(({ id }) => id) } }),
       };
-      if (!current()) return;
-      entry.latest = payload;
-      if (payload.snapshotAvailable !== false) entry.lastGood = { payload, at: this.now() };
-    }).catch(() => {
-      if (current()) entry.latest = undefined;
-    }).finally(() => {
-      if (!current()) return;
-      entry.next = this.now() + requestCooldown;
-      entry.refresh = null;
+      return payload;
     });
-    // All callers share both the query and its initial waiting period.
-    refresh.visible = new Promise((resolve) => {
-      const timer = setTimeout(resolve, this.wait);
-      void task.then(() => { clearTimeout(timer); resolve(); });
-    });
-    return refresh.visible;
   }
 
-  async read(requested, readRange, { observe = false } = {}) {
+  async read(requested, readRange, { observe = false, progressive = false, background = false, ready } = {}) {
     const hidden = states.filter((state) => requested.includes(state));
     const key = hidden.join(',');
     const canRead = readRange();
     const allowed = new Set();
     const waits = [];
+    let local;
     for (const { id, state } of this.inventory()) {
       if (!canRead(id)) continue;
       allowed.add(id);
       const machine = state === 'online' && this.lookup(id);
-      if (machine) waits.push(this.#load(id, machine, hidden, this.#entry(id, machine, key)));
+      if (!machine) continue;
+      const entry = this.live.entry(id, machine, key);
+      const wait = this.#load(id, machine, hidden, entry);
+      waits.push(wait);
+      if (id === 'local') {
+        // A progressive poll may use the last good snapshot while discovery
+        // runs. Never mask a mutation, failed request or stale connection.
+        const warm = background && this.live.warm(entry);
+        local = Promise.resolve(warm ? undefined : wait);
+      }
     }
-    await Promise.all(waits);
+    // The browser can pick up a pending peer on a short follow-up. Keep the
+    // bounded all-node wait for older clients and remote-only grants. Join any
+    // concurrent roster read before rechecking grants and connector identity.
+    await Promise.all([ready, progressive && local ? local : Promise.all(waits)]);
     const stillAllowed = readRange();
+    let pending = false;
     const nodes = this.inventory().filter(({ id }) => allowed.has(id) && stillAllowed(id)).map((info) => {
       if (info.state !== 'online') return info;
-      const state = this.#nodes.get(info.id);
+      const state = this.live.nodes.get(info.id);
       if (state?.machine !== this.lookup(info.id)) return { ...info, snapshotAvailable: false };
       const entry = state?.filters.get(key);
+      if (entry?.refresh) pending = true;
       const good = entry?.lastGood;
       const age = good ? this.now() - good.at : Infinity;
       // A regular refresh can outlast the HTTP wait. The previous successful
@@ -211,6 +195,6 @@ export class WorkspaceCatalog {
       const unavailable = entry?.latest?.snapshotAvailable === false ? entry.latest : undefined;
       return { ...unavailable, ...info, snapshotAvailable: false };
     });
-    return { nodes };
+    return { nodes, ...(progressive && pending && { pending: true }) };
   }
 }

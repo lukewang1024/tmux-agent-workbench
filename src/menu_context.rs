@@ -109,7 +109,10 @@ impl Context {
         if let Some(agent) = &agent {
             let content = tmux(&["capture-pane", "-p", "-t", pane, "-S", "-40"])?;
             let title = tmux(&["display-message", "-p", "-t", pane, "#{pane_title}"])?;
-            state = manifests.get(agent.kind).classify(&content, &title).state;
+            state = manifests
+                .get(agent.kind)
+                .classify(&content, crate::detection::observation_title(agent, &title))
+                .state;
             if let Ok(server) = ServerIdentity::discover() {
                 let snapshot = ipc::call(
                     &paths.socket_for_server(&server.key),

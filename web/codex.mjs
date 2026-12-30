@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
+import { codexDialog } from './codex-dialog.mjs';
 import { Failure } from './state.mjs';
 
 const modelId = /^[a-z0-9][a-z0-9._:/-]{0,127}$/i;
@@ -164,16 +165,47 @@ export function codexInputScreen(screen) {
   return { ...screen, text: leftRows.join('\n') };
 }
 
-export function codexInputBlock({ text, cursor, previewFocused }) {
+export function codexInputBlock(screen) {
+  const { text, cursor, previewFocused } = screen;
   if (previewFocused) return 'preview_focus';
+  if (codexUpdatePrompt(screen)) return 'codex_update';
   const rows = text.split('\n').map(plain);
-  if (!/^\s*enter select\s*·\s*esc back\s*$/.test(rows[cursor] || '')) return null;
-  const menu = rows.slice(Math.max(0, cursor - 9), cursor).join('\n');
-  // The centered popup can share lines with the transcript behind it.
-  if (/Resume paused goal\?\s*$/m.test(menu)
-      && /(?:^|\s)1\. Resume goal(?:\s|$)/m.test(menu)
-      && /(?:^|\s)2\. Leave paused(?:\s|$)/m.test(menu)) return 'goal_resume';
-  return null;
+  if (/^\s*enter select\s*·\s*esc back\s*$/.test(rows[cursor] || '')) {
+    const menu = rows.slice(Math.max(0, cursor - 9), cursor).join('\n');
+    // The centered popup can share lines with the transcript behind it.
+    if (/Resume paused goal\?\s*$/m.test(menu)
+        && /(?:^|\s)1\. Resume goal(?:\s|$)/m.test(menu)
+        && /(?:^|\s)2\. Leave paused(?:\s|$)/m.test(menu)) return 'goal_resume';
+  }
+  return codexDialog(screen) ? 'codex_interaction' : null;
+}
+
+const stableCodexVersion = /^(?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2}$/;
+const updateHeading = /^Update available · (\S+) → (\S+)$/u;
+const releaseNotes = 'Release notes: https://github.com/openai/codex/releases/latest';
+const standaloneUpdate = 'Update now (runs `sh -c \'s=$(curl -fsSL https://chatgpt.com/codex/install.sh) && CODEX_NON_INTERACTIVE=1 eval "$s"\'`)';
+
+export function compareCodexVersions(left, right) {
+  if (!stableCodexVersion.test(left || '') || !stableCodexVersion.test(right || '')) return NaN;
+  const a = left.split('.').map(Number);
+  const b = right.split('.').map(Number);
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+}
+
+export function codexUpdatePrompt(screen) {
+  if (!screen || screen.cursorVisible !== false) return null;
+  const rows = plain(screen.text).split('\n').map((line) => line.trim()).filter(Boolean);
+  const match = updateHeading.exec(rows[0] || '');
+  if (!match || !/^(?:›\s*)?2\. Skip$/u.test(rows.at(-3) || '') ||
+      !/^(?:›\s*)?3\. Skip until next version$/u.test(rows.at(-2) || '') ||
+      rows.at(-1) !== 'enter continue · esc skip') return null;
+  const choice = rows.findIndex((line) => /^(?:›\s*)?1\. Update now \(runs /u.test(line));
+  const compact = (value) => value.replace(/\s+/gu, '');
+  if (choice < 2 || compact(rows.slice(1, choice).join('')) !== compact(releaseNotes)) return null;
+  const [, current, target] = match;
+  if (!(compareCodexVersions(target, current) > 0)) return null;
+  const update = rows.slice(choice, -3).join(' ').replace(/^(?:›\s*)?1\. /u, '');
+  return { current, target, standalone: compact(update) === compact(standaloneUpdate) };
 }
 
 export function codexComposer({ text, cursor, x, cols }) {

@@ -1,16 +1,19 @@
-import { isDirectionOwner } from './public/agent-roles.js';
 import { Failure } from './state.mjs';
 
 const priority = ['blocked', 'review', 'in-progress', 'todo', 'backlog'];
 
+export function taskEnded(state) {
+  return state === 'done' || state === 'cancelled' || state === 'archived';
+}
+
+export function assignedToAgent({ assignee }, node, agent) {
+  return Boolean(assignee?.thread && (assignee.node ?? 'local') === node
+    && (assignee.thread === (agent.taskThread || agent.thread)
+      || (node === 'local' && assignee.thread === agent.threadAlias)));
+}
+
 export function unfinishedAgentTasks(tasks, node, agent) {
-  return tasks.filter(({ state, owner, executor }) => state !== 'done' && (
-    (isDirectionOwner(agent) && agent.direction && owner?.direction === agent.direction && (owner.node ?? 'local') === node)
-    || (executor?.thread && (executor.node ?? 'local') === node
-      && (!executor.direction || !agent.direction || executor.direction === agent.direction)
-      && (executor.thread === (agent.taskThread || agent.thread) || (node === 'local' && !executor.node && (owner?.node ?? 'local') === 'local'
-        && owner?.direction === agent.direction && executor.thread === agent.threadAlias)))
-  )).sort((left, right) => priority.indexOf(left.state) - priority.indexOf(right.state) || right.id - left.id);
+  return tasks.filter((task) => !taskEnded(task.state) && assignedToAgent(task, node, agent)).sort((left, right) => priority.indexOf(left.state) - priority.indexOf(right.state) || right.id - left.id);
 }
 
 export async function readTaskCards(local) {

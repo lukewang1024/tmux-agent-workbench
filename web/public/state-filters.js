@@ -10,9 +10,20 @@ export function changeSelection(selected, value) {
   else if (!selected.delete(value)) selected.add(value);
 }
 
+// All grouped filter and view menus share the same scrolling boundary.
+export function filterSection(label, ...actions) {
+  const section = make('div', 'filter-section');
+  section.setAttribute('role', 'group');
+  section.setAttribute('aria-label', label);
+  const header = make('div', 'sheet-section-head filter-section-header');
+  header.append(make('div', 'subheading', label), ...actions);
+  section.append(header);
+  return section;
+}
+
 export function mountStateFilters(root, { showAll, onChange }) {
-  const trigger = root.querySelector('.state-filter-trigger');
-  const sheet = mountSheet(root.querySelector('#state-filter-popover'));
+  const trigger = root.querySelector('[aria-haspopup="dialog"]');
+  const sheet = mountSheet(root.querySelector('dialog'));
   const options = root.querySelector('.state-filter-options');
   let signature;
   let controls = new Map();
@@ -43,18 +54,15 @@ export function mountStateFilters(root, { showAll, onChange }) {
         controls = new Map();
         resets = new Map();
         options.replaceChildren();
-        for (const { key, label, entries } of groups) {
-          const section = make('div', 'filter-section');
-          section.setAttribute('role', 'group');
-          section.setAttribute('aria-label', label);
-          const header = make('div', 'filter-section-header');
-          const reset = button(showAll, 'filter-reset', () => {
+        for (const { key, label, entries, invert, resetLabel } of groups) {
+          const reset = button(resetLabel || showAll, 'filter-reset', () => {
             if (reset.getAttribute('aria-disabled') !== 'true') onChange(key);
           });
           reset.dataset.filterReset = key;
           resets.set(key, reset);
-          header.append(make('div', 'subheading', label), reset);
-          section.append(header);
+          const actions = invert ? [button(invert.label, 'filter-reset', () => invert.run(key)), reset] : [reset];
+          const section = filterSection(label, ...actions);
+          section.dataset.filterGroup = key;
           for (const { state, name } of entries) {
             const id = key + '/' + state;
             const toggle = button('', 'sheet-row filter-option', () => onChange(key, state));

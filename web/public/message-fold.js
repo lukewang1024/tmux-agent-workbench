@@ -5,16 +5,16 @@ const reportLimits = { threshold: 1, previewLines: 1 };
 const assistantLimits = { threshold: 12, previewLines: 6 };
 export const defaultUnfoldedTurns = 5;
 
-export function* historicalMessageLimits(rows, cards, unfoldedTurns = defaultUnfoldedTurns) {
+export function* historicalMessageLimits(visibleRows, cards, unfoldedTurns = defaultUnfoldedTurns) {
   // Older pages can arrive after the newest page, so use message order.
   const turns = [];
-  for (const { id, role } of rows.values()) {
+  for (const { id, role } of visibleRows) {
     if (role === 'user' || cards.has(id)) turns.push(id);
   }
   if (turns.length < unfoldedTurns) return;
   const boundary = turns.sort((left, right) => right - left)[unfoldedTurns - 1];
 
-  for (const { id, role } of rows.values()) {
+  for (const { id, role } of visibleRows) {
     if (id >= boundary) continue;
     const card = cards.get(id);
     if (card || role === 'user') yield [id, card?.kind === 'report' ? reportLimits : userLimits];
@@ -78,9 +78,10 @@ export function prepareMessageFold(element, id, { threshold, previewLines }, t) 
 
   full.addEventListener('load', () => update(measure()), true);
   return { measure, update, setHistorical(value) {
-    if (historical === value) return;
+    if (historical === value) return false;
     historical = value;
     paint();
+    return true;
   } };
 }
 

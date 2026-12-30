@@ -19,6 +19,8 @@ mod relations;
 pub(crate) mod routing;
 mod settle;
 mod shared;
+pub(crate) mod switching;
+mod topics;
 pub use popup::open as open_popup;
 pub use routing::Tier as DispatchTier;
 pub(crate) use settle::ExecutionChecks;
@@ -38,6 +40,8 @@ fn board_path(paths: &Paths) -> PathBuf {
 pub enum Command {
     /// List visible cards. Use --state to select a Kanban column.
     List {
+        #[arg(long)]
+        topic: Option<String>,
         #[arg(long)]
         state: Option<Status>,
         #[arg(long)]
@@ -87,6 +91,13 @@ pub enum Command {
     },
     /// Read a card, including its history and current revision.
     Show { id: u64 },
+    /// Replace labels, omitting labels clears them.
+    Topics {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        labels: Vec<String>,
+    },
     /// Add a relation to another visible task, or remove it from both cards.
     Relate {
         id: u64,
@@ -95,14 +106,14 @@ pub enum Command {
         #[serde(default)]
         remove: bool,
     },
-    /// List living direction owners that Inbox can assign to.
+    /// List legacy session addresses.
     Directions,
     /// List eligible Executors on a paired machine (or this machine).
     Executors {
         #[arg(long)]
         node: Option<String>,
     },
-    /// Open an Inbox card or a card for your own direction.
+    /// Open a card with an optional Agent.
     Create {
         #[arg(long)]
         title: String,
@@ -110,11 +121,11 @@ pub enum Command {
         description: String,
         #[arg(long)]
         source: Option<String>,
-        /// Assign the new card to a Window Subagent in your direction.
+        /// Assign the new card to a verified pane.
         #[arg(long, value_name = "PANE")]
         executor: Option<String>,
     },
-    /// Inbox assigns a backlog card to a direction UUID.
+    /// Send a backlog card to a legacy session address.
     Assign {
         id: u64,
         #[arg(long)]
@@ -124,7 +135,13 @@ pub enum Command {
         #[arg(long)]
         node: Option<String>,
     },
-    /// The direction owner hands execution to one Window Subagent.
+    /// Claim an unassigned card in the current verified session.
+    Claim {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Hand an unassigned card to a verified Agent.
     Delegate {
         id: u64,
         #[arg(long)]
@@ -174,16 +191,23 @@ pub enum Command {
     DispatchPolicy,
     /// Read dispatch and review-return counts for visible cards.
     DispatchStats,
-    /// Update progress, report a blocker, submit work, or close after review.
+    /// Update progress, submit evidence, or cancel an open task.
     Update {
         id: u64,
         #[arg(long)]
         revision: u64,
         #[arg(long)]
         state: Option<Status>,
+        /// E2E result and deployment evidence for reversible work.
+        #[arg(long)]
+        verification: Option<String>,
+        /// Escalate unverifiable or sensitive work to the user.
+        #[arg(long)]
+        #[serde(default)]
+        requires_user: bool,
         #[arg(long)]
         note: Option<String>,
-        /// Record routine Executor progress without notifying the Owner. Omit for action, decisions, or results.
+        /// Record routine progress without sending a message. Omit for action, decisions, or results.
         #[arg(long)]
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         routine: bool,
@@ -230,16 +254,22 @@ pub enum Status {
     Blocked,
     Review,
     Done,
+    Cancelled,
+    Archived,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ActorRole {
+    User,
     Observer,
-    Inbox,
-    Owner,
-    Worker,
-    Retrospective,
+    #[serde(
+        alias = "owner",
+        alias = "worker",
+        alias = "inbox",
+        alias = "retrospective"
+    )]
+    Agent,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -252,6 +282,13 @@ pub(crate) struct Actor {
 }
 
 impl Actor {
+    fn may_route(&self) -> bool {
+        self.is_agent()
+            || (self.role == ActorRole::User && self.node.is_none() && self.thread.is_none())
+    }
+    fn is_agent(&self) -> bool {
+        self.role == ActorRole::Agent && self.thread.is_some()
+    }
     pub(crate) fn observer() -> Self {
         Self {
             role: ActorRole::Observer,
@@ -264,11 +301,8 @@ impl Actor {
 
     fn message_sender(&self) -> agent_message::Sender {
         let role = match self.role {
-            ActorRole::Inbox => agent_message::Role::Inbox,
-            ActorRole::Owner => agent_message::Role::Owner,
-            ActorRole::Worker => agent_message::Role::Executor,
-            ActorRole::Retrospective => agent_message::Role::Agent,
-            ActorRole::Observer => agent_message::Role::Operator,
+            ActorRole::Agent => agent_message::Role::Agent,
+            ActorRole::User | ActorRole::Observer => agent_message::Role::Operator,
         };
         agent_message::Sender {
             role,
@@ -323,12 +357,17 @@ struct Delivery {
     sender_thread: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     envelope: Option<agent_message::Envelope>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    track_attempt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switched_pane: Option<String>,
 }
 
 enum NoticeKind {
     Assignment,
     Continuation,
     FollowUp,
+    SwitchHandoff,
     Update(Status),
     Retirement,
 }
@@ -343,6 +382,7 @@ struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     actor_address: Option<agent_message::Address>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "previousAssignee")]
     previous_executor: Option<Executor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch: Option<routing::Receipt>,
@@ -357,7 +397,9 @@ struct Task {
     description: String,
     source: Option<String>,
     state: Status,
+    #[serde(rename = "routing", skip_serializing_if = "Option::is_none")]
     owner: Option<Owner>,
+    #[serde(rename = "assignee")]
     executor: Option<Executor>,
     delivery: Option<Delivery>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -377,8 +419,18 @@ struct Retrospective {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+enum BoardVersion {
+    #[default]
+    #[serde(rename = "peer-v2")]
+    Peer,
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct State {
+    #[serde(rename = "schema")]
+    version: BoardVersion,
     tasks: BTreeMap<u64, Task>,
+    #[serde(rename = "reviews")]
     retrospectives: Vec<Retrospective>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     deleted: BTreeMap<u64, Task>,
@@ -387,29 +439,67 @@ struct State {
 }
 
 impl State {
-    fn ensure_executor_available(
-        &self,
-        executor: &Executor,
-        task_id: Option<u64>,
-    ) -> Result<(), String> {
-        if let Some(task) = self.tasks.values().find(|task| {
-            Some(task.id) != task_id
-                && (task.state != Status::Done || task.retirement_pending())
-                && task.executor.as_ref().is_some_and(|assigned| {
-                    assigned.thread == executor.thread && assigned.node == executor.node
-                })
-        }) {
-            return Err(format!("this Executor already has active task {}", task.id));
-        }
-        Ok(())
-    }
-
     fn reviews(&self) -> BTreeMap<u64, u64> {
         self.retrospectives
             .iter()
             .flat_map(|entry| entry.tasks.iter().map(|&task| (task, entry.id)))
             .collect()
     }
+}
+
+fn read_board(path: &Path, cancelled_aware: bool) -> Result<State, String> {
+    let board: State = match crate::state_db::board_rows(path) {
+        Ok(None) => state_file::read(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+        Err(e) => return Err(e.to_string()),
+        Ok(Some((header, rows))) => {
+            let mut state: State = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
+            let decode = |chunk: &[(u64, Vec<u8>)]| {
+                chunk
+                    .iter()
+                    .map(|(id, body)| {
+                        serde_json::from_slice::<Task>(body)
+                            .map(|card| (*id, card))
+                            .map_err(|e| e.to_string())
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            };
+            // Only large boards justify thread startup. Decode after releasing the DB snapshot.
+            if rows.len() >= 128 && rows.iter().map(|(_, v)| v.len()).sum::<usize>() > 1024 * 1024 {
+                std::thread::scope(|scope| -> Result<(), String> {
+                    let workers: Vec<_> = rows
+                        .chunks(rows.len().div_ceil(4))
+                        .map(|chunk| scope.spawn(move || decode(chunk)))
+                        .collect();
+                    for worker in workers {
+                        state
+                            .tasks
+                            .extend(worker.join().map_err(|_| "card reader stopped")??);
+                    }
+                    Ok(())
+                })?;
+            } else {
+                state.tasks.extend(decode(&rows)?);
+            }
+            state
+        }
+    };
+    if !cancelled_aware
+        && board
+            .tasks
+            .values()
+            .chain(board.deleted.values())
+            .any(|task| {
+                task.state == Status::Cancelled
+                    || task
+                        .history
+                        .iter()
+                        .any(|event| event.state == Status::Cancelled)
+            })
+    {
+        return Err("Update Workbench to read this task board with cancelled history.".into());
+    }
+    Ok(board)
 }
 
 fn now() -> u64 {
@@ -428,6 +518,18 @@ fn text(value: &str, max: usize, field: &str) -> Result<String, String> {
 }
 
 impl Task {
+    fn routing_contact(&self) -> Owner {
+        self.owner.clone().unwrap_or_else(|| Owner {
+            direction: self
+                .executor
+                .as_ref()
+                .and_then(|a| a.direction)
+                .unwrap_or_default(),
+            node: self.executor.as_ref().and_then(|a| a.node.clone()),
+            name: String::new(),
+            session: String::new(),
+        })
+    }
     fn execution_node(&self) -> Option<&str> {
         self.executor
             .as_ref()
@@ -439,44 +541,76 @@ impl Task {
             })
     }
 
-    fn primary(&self, actor: &Actor) -> bool {
-        actor.role == ActorRole::Owner
-            && self.owner.as_ref().is_some_and(|owner| {
-                Some(owner.direction) == actor.direction && owner.node == actor.node
-            })
-    }
-
-    fn secondary(&self, actor: &Actor) -> bool {
-        actor.role == ActorRole::Worker
+    fn assigned_to(&self, actor: &Actor) -> bool {
+        actor.is_agent()
             && self
-                .owner
+                .executor
                 .as_ref()
-                .zip(self.executor.as_ref())
-                .is_some_and(|(owner, executor)| {
-                    Some(executor.direction.unwrap_or(owner.direction)) == actor.direction
-                        && Some(executor.thread) == actor.thread
-                        && executor.node == actor.node
-                })
+                .is_some_and(|a| Some(a.thread) == actor.thread && a.node == actor.node)
     }
-
     fn visible(&self, actor: &Actor) -> bool {
-        match actor.role {
-            ActorRole::Inbox => actor.node.is_none(),
-            ActorRole::Observer => actor.node.as_deref().is_none_or(|node| {
-                self.owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.node.as_deref() == Some(node))
-                    || self
-                        .executor
+        actor.is_agent()
+            || (actor.role == ActorRole::Observer
+                && actor.node.as_deref().is_none_or(|node| {
+                    self.owner
                         .as_ref()
-                        .is_some_and(|executor| executor.node.as_deref() == Some(node))
-            }),
-            ActorRole::Retrospective => self.state == Status::Done,
-            ActorRole::Owner => self.primary(actor),
-            ActorRole::Worker => self.secondary(actor),
-        }
+                        .is_some_and(|o| o.node.as_deref() == Some(node))
+                        || self
+                            .executor
+                            .as_ref()
+                            .is_some_and(|a| a.node.as_deref() == Some(node))
+                }))
     }
-
+    fn requires_user(&self) -> bool {
+        let scope = format!("{} {}", self.title, self.description).to_lowercase();
+        [
+            "不可逆",
+            "生产数据",
+            "权限",
+            "凭证",
+            "批量删除",
+            "批量清理",
+            "无法自验",
+            "无法验证",
+            "无法自行验收",
+            "批量移除",
+            "批量清除",
+            "生产删除",
+            "密钥",
+            "授权变更",
+            "cannot self-verify",
+            "cannot test",
+            "unable to verify",
+            "mass delet",
+            "bulk remov",
+            "production deletion",
+            "rotate secret",
+            "access grant",
+            "用户确认",
+            "irreversible",
+            "production data",
+            "permission",
+            "credential",
+            "bulk delet",
+            "bulk clean",
+            "cannot verify",
+        ]
+        .iter()
+        .any(|term| scope.contains(term))
+            || self.history.iter().any(|e| e.kind == "user-required")
+    }
+    fn verification(&self) -> Option<&str> {
+        if self.state != Status::Done {
+            return None;
+        }
+        self.history
+            .iter()
+            .rev()
+            .take_while(|e| e.state == Status::Done)
+            .find(|e| e.kind == "verified")?
+            .note
+            .as_deref()
+    }
     fn record(&mut self, actor: &Actor, kind: &str, note: Option<String>) {
         self.history.push(Event {
             at: now(),
@@ -501,7 +635,7 @@ impl Task {
         self.history.iter().rev().find(|entry| {
             matches!(
                 entry.kind.as_str(),
-                "updated" | "progress" | "status-corrected"
+                "updated" | "progress" | "verified" | "status-corrected"
             ) && entry
                 .note
                 .as_ref()
@@ -510,18 +644,18 @@ impl Task {
     }
 
     fn notice_address(&self, to: Destination) -> Option<agent_message::Address> {
-        let owner = self.owner.as_ref()?;
+        let owner = self.owner.as_ref();
         Some(match to {
             Destination::DirectionOwner => agent_message::Address {
-                node: owner.node.clone(),
-                direction: Some(owner.direction),
+                node: owner?.node.clone(),
+                direction: Some(owner?.direction),
                 thread: None,
             },
             Destination::WindowSubagent => {
                 let executor = self.executor.as_ref()?;
                 agent_message::Address {
                     node: executor.node.clone(),
-                    direction: Some(executor.direction.unwrap_or(owner.direction)),
+                    direction: executor.direction.or_else(|| owner.map(|o| o.direction)),
                     thread: Some(executor.thread),
                 }
             }
@@ -533,6 +667,7 @@ impl Task {
             .notice_address(to)
             .expect("notice targets a verified assignee");
         let key = Uuid::new_v4();
+        let track_attempt = matches!(kind, NoticeKind::SwitchHandoff);
         let (envelope, legacy_body) = task_notice(self, kind, key, actor, address);
         if let Some(previous) = self
             .delivery
@@ -548,6 +683,8 @@ impl Task {
             body: Some(legacy_body),
             sender_thread: actor.thread,
             envelope: Some(envelope),
+            track_attempt,
+            switched_pane: None,
         });
     }
 
@@ -610,15 +747,34 @@ impl Task {
         self.history
             .iter()
             .rev()
-            .find(|event| matches!(event.kind.as_str(), "retirement-requested" | "retired"))
+            .find(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    "retirement-requested" | "retired" | "retirement-cancelled"
+                )
+            })
             .is_some_and(|event| event.kind == "retirement-requested")
     }
 
+    fn active(&self) -> bool {
+        !self.state.ended() || self.retirement_pending()
+    }
+
+    fn change_state(&mut self, actor: &Actor, next: Status) {
+        self.state = next;
+        if next == Status::Cancelled {
+            // Supersede unsent instructions for this assignment. Any work
+            // the Executor already received remains in its conversation.
+            self.clear_executor_notices();
+            if self.retirement_pending() {
+                self.record(actor, "retirement-cancelled", None);
+            }
+        }
+    }
+
     fn request_retirement(&mut self, actor: &Actor) -> Result<(), String> {
-        if !self.primary(actor) || self.state != Status::Done || self.executor.is_none() {
-            return Err(
-                "only the Owner can request reflection when accepting assigned work".into(),
-            );
+        if !actor.is_agent() || self.state != Status::Done || self.executor.is_none() {
+            return Err("request reflection on an assigned completed task".into());
         }
         self.record(actor, "retirement-requested", None);
         self.clear_executor_notices();
@@ -627,7 +783,7 @@ impl Task {
     }
 
     fn retire(&mut self, actor: &Actor, note: String) -> Result<(), String> {
-        if !self.secondary(actor) || !self.retirement_pending() {
+        if !self.assigned_to(actor) || !self.retirement_pending() {
             return Err("only the requested Executor can record this reflection".into());
         }
         self.record(actor, "retired", Some(note));
@@ -643,62 +799,56 @@ impl Task {
         reflect: bool,
         routine: bool,
     ) -> Result<bool, String> {
-        let primary = self.primary(actor);
-        if !primary && !self.secondary(actor) {
-            return Err("only this task's current owners may update it".into());
-        }
-        if self.state == Status::Done || (state.is_none() && note.is_none()) {
-            return Err("choose an update for an open task".into());
+        if !actor.is_agent() || self.state.ended() {
+            return Err(
+                "choose an open task as a verified Agent; only the user can reopen closed work"
+                    .into(),
+            );
         }
         let previous = self.state;
-        let routine = routine
-            && !primary
-            && previous == Status::InProgress
-            && state.is_none_or(|next| next == previous)
-            && note.is_some()
-            && !reflect;
-        if let Some(next) = state.filter(|next| *next != previous) {
-            let execution = !primary || self.executor.is_none();
-            let allowed = match (self.state, next) {
-                (
-                    Status::Todo | Status::InProgress | Status::Blocked,
-                    Status::InProgress | Status::Blocked,
-                ) if execution => true,
-                (Status::Todo | Status::InProgress | Status::Blocked, Status::Review) => primary,
-                (Status::Review, Status::Done) => primary,
-                (Status::Blocked | Status::Review, Status::InProgress) if primary => note.is_some(),
-                _ => false,
-            };
-            if !allowed {
-                return Err("this task status change is outside your ownership or workflow".into());
-            }
-            if matches!(next, Status::Blocked | Status::Review | Status::Done) && note.is_none() {
-                return Err("include a note for a blocker, review, or completion".into());
-            }
-            let send_back = next == Status::InProgress && !execution;
-            self.state = if send_back { Status::Todo } else { next };
-        } else if note.is_none()
-            || self.history.last().is_some_and(|event| {
-                (event.kind == "updated" || routine && event.kind == "progress")
-                    && event.state == previous
-                    && event.note == note
-            })
+        let next = state.unwrap_or(previous);
+        if matches!(next, Status::Backlog | Status::Archived) && previous != next {
+            return Err("use the user board to archive tasks".into());
+        }
+        if next == previous
+            && (note.is_none()
+                || self.history.last().is_some_and(|e| {
+                    e.note == note && e.state == next && (routine || e.kind != "progress")
+                }))
         {
             return Ok(false);
         }
-        self.record(actor, if routine { "progress" } else { "updated" }, note);
-        if routine {
-            return Ok(true);
+        if matches!(next, Status::Blocked | Status::Done | Status::Cancelled)
+            && note.as_deref().is_none_or(|n| n.trim().is_empty())
+        {
+            return Err("include a note with evidence or a reason".into());
         }
+        if matches!(next, Status::Done | Status::Cancelled) && self.requires_user() {
+            return Err("user confirmation required; leave this task for the user".into());
+        }
+        let routine = routine && previous == Status::InProgress && previous == next && !reflect;
+        self.change_state(actor, next);
+        self.record(
+            actor,
+            if next == Status::Done {
+                "verified"
+            } else if routine {
+                "progress"
+            } else {
+                "updated"
+            },
+            note,
+        );
         if reflect {
             self.request_retirement(actor)?;
-        } else if !primary {
+        } else if !routine && self.assigned_to(actor) && self.owner.is_some() {
+            // Preserve the legacy card contact for existing conversations only.
             self.notify(
                 Destination::DirectionOwner,
                 actor,
                 NoticeKind::Update(previous),
             );
-        } else if self.executor.is_some() {
+        } else if !routine && self.executor.is_some() && !self.assigned_to(actor) {
             self.notify(
                 Destination::WindowSubagent,
                 actor,
@@ -713,13 +863,10 @@ fn edit(
     path: &Path,
     id: u64,
     expected: u64,
-    executor: Option<&Executor>,
+    _executor: Option<&Executor>,
     change: impl FnOnce(&mut Task) -> Result<bool, String>,
 ) -> Result<Task, String> {
     state_file::update(path, |board: &mut State| {
-        if let Some(executor) = executor {
-            board.ensure_executor_available(executor, Some(id))?;
-        }
         let task = board.tasks.get_mut(&id).ok_or("task not found")?;
         if task.revision != expected {
             return Err("task changed; run kanban show and retry with the current revision".into());
@@ -851,11 +998,12 @@ fn dispatch_notice(
             .as_ref()
             .and_then(|owner| direction::kanban_owner_thread(paths, server, owner.direction).ok()),
         Destination::WindowSubagent => task.executor.as_ref().and_then(|executor| {
-            let owner = task.owner.as_ref()?;
             direction::kanban_executor_available(
                 paths,
                 server,
-                Some(executor.direction.unwrap_or(owner.direction)),
+                executor
+                    .direction
+                    .or_else(|| task.owner.as_ref().map(|o| o.direction)),
                 executor.thread,
             )
             .then_some(executor.thread)
@@ -864,6 +1012,10 @@ fn dispatch_notice(
     let Some(thread) = thread else {
         return Ok(task);
     };
+    let follow_up_pane = notice
+        .switched_pane
+        .as_deref()
+        .or_else(|| continuation::follow_up_pane(&task, key));
     let result = if let Some(envelope) = &notice.envelope {
         if task.notice_address(notice.to).as_ref() != Some(&envelope.header.recipient) {
             return Err("the task message no longer matches its assignee".into());
@@ -872,8 +1024,8 @@ fn dispatch_notice(
             && envelope.header.sender.address.node.is_none()
         {
             Ok(())
-        } else if let Some(pane) = continuation::follow_up_pane(&task, key) {
-            direction::queue_follow_up(paths, server, thread, Some(pane), envelope)
+        } else if notice.track_attempt || follow_up_pane.is_some() {
+            direction::queue_follow_up(paths, server, thread, follow_up_pane, envelope)
         } else {
             envelope.queue(paths, server, thread)
         }
@@ -964,6 +1116,12 @@ fn task_notice(
             update_instruction(task.id),
             "\n\n",
         ),
+        NoticeKind::SwitchHandoff => (
+            Content::TaskUpdated { task: reference },
+            "This active task moved to your conversation after a coding CLI switch. Use the role handoff and review the task card before continuing. Verify what remains and check with the user before repeating any action with an uncertain outcome.".into(),
+            update_instruction(task.id),
+            "\n\n",
+        ),
         NoticeKind::Retirement => (
             Content::TaskRetirementRequested { task: reference },
             RETIREMENT_TEXT.to_owned(),
@@ -994,7 +1152,7 @@ fn task_notice(
 }
 
 const RETIREMENT_TEXT: &str =
-    "The Owner accepted the result and asked you to reflect and end your Executor session.";
+    "The task was accepted. Record a reflection before ending your session.";
 
 fn retirement_instruction(task: &Task) -> String {
     format!(
@@ -1075,8 +1233,67 @@ pub(crate) fn run_on_host(
     run_command(paths, Some(server), request.command, actor)
 }
 
+pub(crate) fn recover_show_on_host(
+    paths: &Paths,
+    server: &ServerIdentity,
+    peer: u32,
+    params: Value,
+) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TaskRead {
+        id: u64,
+    }
+    let TaskRead { id } = serde_json::from_value(params).map_err(|error| error.to_string())?;
+    let actor = direction::recover_executor_task_reader(paths, server, peer)?;
+    let address = (actor.direction, actor.thread);
+    // Caller recovery still requires a verified live thread.
+    let card = run_command(paths, Some(server), Command::Show { id }, actor)?;
+    if let (Some(direction), Some(thread)) = address {
+        eprintln!(
+            "tmux-agent-workbench: task read recovered: task={id} direction={direction} thread={thread}"
+        );
+    }
+    Ok(card)
+}
+
+/// Use the live board route (including the paired gateway) and bind its receipt
+/// to the already verified local task actor.
+pub(crate) fn task_member_state(
+    paths: &Paths,
+    server: &ServerIdentity,
+    id: u64,
+    actor: Actor,
+) -> Result<Status, String> {
+    let receipt = run_command(paths, Some(server), Command::Show { id }, actor)?;
+    let card: Task = serde_json::from_value(receipt)
+        .map_err(|_| "Workbench did not return a formal task receipt")?;
+    if card.id != id {
+        return Err("the Workbench task receipt did not match the requested task".into());
+    }
+    Ok(card.state)
+}
+
 pub fn run(paths: &Paths, command: Command) -> Result<Value, String> {
-    let server = ServerIdentity::discover().ok();
+    let server = match ServerIdentity::discover() {
+        Ok(server) => Some(server),
+        Err(crate::server::ServerError::NotInTmux) => direction::detached_board_server(paths),
+        Err(_) => None,
+    };
+    let recover = |error: String| {
+        if let Command::Show { id } = &command
+            && direction::can_retry_task_read(&error)
+            && let Some(card) = direction::caller_rpc(
+                paths,
+                server.as_ref(),
+                "kanban.recover-show",
+                json!({ "id": id }),
+            )?
+        {
+            return Ok(card);
+        }
+        Err(error)
+    };
     let hosted = direction::caller_rpc(
         paths,
         server.as_ref(),
@@ -1102,10 +1319,13 @@ pub fn run(paths: &Paths, command: Command) -> Result<Value, String> {
             // This reply occurs before execution on a legacy daemon. The
             // established caller lookup still verifies the Agent identity.
         }
-        Err(error) => return Err(error),
+        Err(error) => return recover(error),
         _ => {}
     }
-    let actor = direction::kanban_actor(paths, server.as_ref())?;
+    let actor = match direction::kanban_actor(paths, server.as_ref()) {
+        Ok(actor) => actor,
+        Err(error) => return recover(error),
+    };
     run_command(paths, server.as_ref(), command, actor)
 }
 
@@ -1184,6 +1404,17 @@ pub fn read_operator(
     before: Option<u64>,
     node: Option<String>,
 ) -> Result<Value, String> {
+    read_operator_compatible(paths, id, state, before, node, true)
+}
+
+pub fn read_operator_compatible(
+    paths: &Paths,
+    id: Option<u64>,
+    state: Option<Status>,
+    before: Option<u64>,
+    node: Option<String>,
+    cancelled_aware: bool,
+) -> Result<Value, String> {
     if node
         .as_deref()
         .is_some_and(|node| !shared::valid_node(node))
@@ -1194,6 +1425,7 @@ pub fn read_operator(
     let command = match id {
         Some(id) => Command::Show { id },
         None => Command::List {
+            topic: None,
             state,
             before,
             limit: 60,
@@ -1207,6 +1439,7 @@ pub fn read_operator(
         server.as_ref(),
         shared::Inputs {
             node,
+            legacy_task_reader: !cancelled_aware,
             ..Default::default()
         },
     )?;
@@ -1226,6 +1459,10 @@ pub enum TaskSort {
 }
 
 impl Status {
+    fn ended(self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled | Self::Archived)
+    }
+
     fn task_priority(self) -> u8 {
         match self {
             Self::Blocked => 0,
@@ -1234,6 +1471,8 @@ impl Status {
             Self::InProgress => 3,
             Self::Todo => 4,
             Self::Backlog => 5,
+            Self::Cancelled => 6,
+            Self::Archived => 7,
         }
     }
 }
@@ -1303,16 +1542,17 @@ pub fn set_task_sort(paths: &Paths, sort: TaskSort) -> Result<(), String> {
 }
 
 pub fn direction_assignments(paths: &Paths) -> Result<Value, String> {
-    let board = state_file::read::<State>(&board_path(paths))?;
+    let board = read_board(&board_path(paths), true)?;
     let transfers = shared::read_executor_transfers(paths)?;
     let mut assignments = BTreeMap::new();
     for task in board.tasks.values().rev() {
-        let Some((owner, executor)) = task.owner.as_ref().zip(task.executor.as_ref()) else {
+        let owner = task.routing_contact();
+        let Some(executor) = task.executor.as_ref() else {
             continue;
         };
         let executor_node = executor.node.as_deref().unwrap_or("local");
         let key = (executor_node, executor.thread);
-        let active = task.state != Status::Done || task.retirement_pending();
+        let active = task.active();
         if assignments
             .get(&key)
             .is_some_and(|(previous_active, _)| *previous_active || !active)
@@ -1375,7 +1615,14 @@ pub fn direction_assignments(paths: &Paths) -> Result<Value, String> {
 }
 
 pub fn task_summaries(paths: &Paths) -> Result<(TaskSort, Vec<TaskSummary>), String> {
-    let board = state_file::read::<State>(&board_path(paths))?;
+    task_summaries_compatible(paths, true)
+}
+
+pub fn task_summaries_compatible(
+    paths: &Paths,
+    cancelled_aware: bool,
+) -> Result<(TaskSort, Vec<TaskSummary>), String> {
+    let board = read_board(&board_path(paths), cancelled_aware)?;
     let pins = state_file::read::<TaskPins>(&pins_path(paths))?;
     let sort = state_file::read::<TaskSort>(&task_sort_path(paths))?;
     let ranks: BTreeMap<_, _> = match &pins {
@@ -1416,7 +1663,7 @@ fn task_sort_key(sort: TaskSort, id: u64, state: Status) -> (u8, u64) {
 }
 
 pub fn set_task_pin(paths: &Paths, id: u64, pinned: bool) -> Result<(), String> {
-    let board = state_file::read::<State>(&board_path(paths))?;
+    let board = read_board(&board_path(paths), true)?;
     if !board.tasks.contains_key(&id) {
         return Err("task not found".into());
     }
@@ -1427,7 +1674,7 @@ pub fn set_task_pin(paths: &Paths, id: u64, pinned: bool) -> Result<(), String> 
 }
 
 pub fn move_task_pin(paths: &Paths, source: u64, target: u64, before: bool) -> Result<(), String> {
-    let board = state_file::read::<State>(&board_path(paths))?;
+    let board = read_board(&board_path(paths), true)?;
     let sort = state_file::read::<TaskSort>(&task_sort_path(paths))?;
     state_file::update(&pins_path(paths), |pins: &mut TaskPins| {
         if source == target
@@ -1462,7 +1709,7 @@ pub fn move_task_pin(paths: &Paths, source: u64, target: u64, before: bool) -> R
 }
 
 pub(crate) fn require_confirmation_task(paths: &Paths, id: u64) -> Result<(), String> {
-    state_file::read::<State>(&board_path(paths))?
+    read_board(&board_path(paths), true)?
         .tasks
         .contains_key(&id)
         .then_some(())
@@ -1478,9 +1725,7 @@ pub(crate) fn require_confirmation_requester(
     let actor = direction::kanban_actor(paths, Some(server))?;
     let thread = Uuid::parse_str(thread).ok();
     if actor.thread.is_none() || actor.thread != thread {
-        return Err(
-            "only this active task's owner or assigned executor can link a confirmation".into(),
-        );
+        return Err("link confirmations to open tasks as a verified Agent".into());
     }
     if shared::is_connector(paths)? {
         shared::proxy(paths, shared::Request::confirmation(actor, id))?;
@@ -1490,15 +1735,15 @@ pub(crate) fn require_confirmation_requester(
 }
 
 fn authorize_confirmation(paths: &Paths, id: u64, actor: &Actor) -> Result<(), String> {
-    let board = state_file::read::<State>(&board_path(paths))?;
-    if board.tasks.get(&id).is_some_and(|task| {
-        task.state != Status::Done
-            && actor.thread.is_some()
-            && (task.primary(actor) || task.secondary(actor))
-    }) {
+    let board = read_board(&board_path(paths), true)?;
+    if board
+        .tasks
+        .get(&id)
+        .is_some_and(|task| !task.state.ended() && actor.is_agent())
+    {
         return Ok(());
     }
-    Err("only this active task's owner or assigned executor can link a confirmation".into())
+    Err("link confirmations to open tasks as a verified Agent".into())
 }
 
 fn card_preview(text: &str) -> String {
@@ -1598,7 +1843,7 @@ fn create_task_checked(
                 .values()
                 .find(|task| task.source.as_ref() == Some(key))
         }) {
-            if assignment.is_some() && !prior.primary(actor) {
+            if assignment.is_some() && !actor.is_agent() {
                 return Err("this source key is unavailable".into());
             }
             if prior.title == title && prior.description == description {
@@ -1612,15 +1857,15 @@ fn create_task_checked(
                 .values()
                 .find(|task| task.source.as_ref() == Some(key))
         }) {
-            if assignment.is_some() && !prior.primary(actor) {
+            if assignment.is_some() && !actor.is_agent() {
                 return Err("this source key is unavailable".into());
             }
             return Err(format!("source key already belongs to task {}", prior.id));
         }
         if review_history
-            && actor.role == ActorRole::Owner
+            && actor.role == ActorRole::Agent
             && let Some(prior) = board.tasks.values().rev().find(|task| {
-                task.primary(actor)
+                actor.is_agent()
                     && continuation::normalized_title(&task.title)
                         == continuation::normalized_title(&title)
             })
@@ -1629,9 +1874,6 @@ fn create_task_checked(
                 "Task {} already has this title. Start with kanban intake to review and continue it or choose a separate card.",
                 prior.id,
             ));
-        }
-        if let Some((_, Some(executor))) = &assignment {
-            board.ensure_executor_available(executor, None)?;
         }
         let id = board
             .tasks
@@ -1662,7 +1904,9 @@ fn create_task_checked(
         };
         task.record(actor, "created", None);
         if let Some((owner, executor)) = assignment {
-            task.owner = Some(owner);
+            if executor.is_none() {
+                task.owner = Some(owner);
+            }
             if let Some(executor) = executor {
                 task.record(actor, "delegated", Some(executor.title.clone()));
                 task.executor = Some(executor);
@@ -1684,11 +1928,16 @@ fn run_as(
     let tmux = || server.ok_or_else(|| "select a Workbench tmux server".to_owned());
     let path = board_path(paths);
     let lock = |id: u64| lock_task(paths, id);
-    let load = || state_file::read::<State>(&path);
+    let load = || read_board(&path, !inputs.legacy_task_reader);
     let as_json = |task: Task| -> Result<Value, String> {
         let delivery = task.delivery_status();
+        let tags = topics::read(&path)?.remove(&task.id).unwrap_or_default();
+        let evidence = json!(task.verification());
         let mut value = serde_json::to_value(task).map_err(|error| error.to_string())?;
         value["delivery"] = json!(delivery);
+        value.as_object_mut().unwrap().remove("routing");
+        value["topic"] = json!(tags);
+        value["verification"] = evidence;
         value
             .as_object_mut()
             .expect("serialized task object")
@@ -1701,6 +1950,40 @@ fn run_as(
         _ => None,
     };
     match command {
+        Command::Claim { id, revision } => {
+            let _lock = lock(id)?;
+            let thread = actor
+                .thread
+                .filter(|_| actor.is_agent())
+                .ok_or("verified Agent required")?;
+            let agent = Executor {
+                thread,
+                title: actor.title.clone(),
+                direction: actor.direction,
+                node: actor.node.clone(),
+            };
+            let _activity = lock_live_executor(paths, server, Some(&agent))?;
+            as_json(edit(&path, id, revision, Some(&agent), |task| {
+                if task.state.ended() || task.executor.is_some() {
+                    return Err("choose an unassigned open task".into());
+                }
+                task.executor = Some(agent.clone());
+                task.change_state(&actor, Status::InProgress);
+                task.record(&actor, "claimed", None);
+                Ok(true)
+            })?)
+        }
+        Command::Topics {
+            id,
+            revision,
+            labels,
+        } => {
+            if !actor.is_agent() {
+                return Err("verified Agent required".into());
+            }
+            let _lock = lock(id)?;
+            topics::set(&path, id, revision, &actor, labels).and_then(as_json)
+        }
         Command::DispatchPolicy => Ok(json!(routing::Policy::load(paths)?)),
         Command::DispatchStats => Ok(routing::stats(&load()?, &actor)),
         Command::Intake {
@@ -1727,7 +2010,7 @@ fn run_as(
             },
         ),
         Command::Intake { .. } => Err(
-            "Choose a task and revision from the Owner CLI, or enter a title for intake.".into(),
+            "Choose a task and revision from the Agent CLI, or enter a title for intake.".into(),
         ),
         Command::Search { query, before } => continuation::search(&load()?, &actor, &query, before),
         Command::Continue {
@@ -1765,8 +2048,8 @@ fn run_as(
             let task = board
                 .tasks
                 .get(&id)
-                .filter(|task| task.primary(&actor))
-                .ok_or("only this task's direction owner can route it")?;
+                .filter(|_| actor.may_route())
+                .ok_or("verified Agent required for routing")?;
             let target_node = shared::target_node(node.as_deref(), &actor)?;
             if !preview
                 && let Some(receipt) = task
@@ -1791,8 +2074,8 @@ fn run_as(
                     "task changed; run kanban show and retry with the current revision".into(),
                 );
             }
-            if matches!(task.state, Status::Done | Status::Backlog) {
-                return Err("choose an unfinished task with a direction owner".into());
+            if task.state.ended() {
+                return Err("choose an unfinished task".into());
             }
             let settings =
                 shared::executor_defaults(paths, &actor, inputs.executor_defaults.as_ref())?;
@@ -1802,11 +2085,14 @@ fn run_as(
             {
                 return Err("The direction's Executor defaults changed or were not previewed. Preview the dispatch again and confirm its settings revision.".into());
             }
-            let owner = task.owner.as_ref().expect("verified task Owner");
+            let direction = actor
+                .direction
+                .or_else(|| task.owner.as_ref().map(|o| o.direction))
+                .unwrap_or_default();
             let target = match inputs.dispatch {
                 Some(target) => target,
                 None if target_node.is_none() => {
-                    routing::Target::inspect(paths, tmux()?, Some(owner.direction), &pane)?
+                    routing::Target::inspect(paths, tmux()?, None, &pane)?
                 }
                 None => {
                     return Err("the target node has not verified its dispatch capabilities".into());
@@ -1827,8 +2113,16 @@ fn run_as(
                 }
                 choice.plan(
                     &routing::Policy::load(paths)?,
+                    if target_node.is_none() {
+                        direction::cli_defaults::executor_cli(
+                            paths,
+                            choice.explicit_cli_requested(),
+                        )?
+                    } else {
+                        None
+                    },
                     &settings,
-                    owner.direction,
+                    direction,
                     target.role,
                 )?
             };
@@ -1843,12 +2137,6 @@ fn run_as(
             if expected_thread.is_some_and(|thread| executor.thread != thread) {
                 return Err("the selected pane contains a different Executor thread".into());
             }
-            if executor.direction.is_none()
-                || (executor.node == owner.node && executor.direction != Some(owner.direction))
-            {
-                return Err("the selected Executor does not belong to the task direction".into());
-            }
-            board.ensure_executor_available(&executor, Some(id))?;
             let same = task
                 .executor
                 .as_ref()
@@ -1861,7 +2149,7 @@ fn run_as(
                     {
                         return Err("the current Executor still has an undelivered Workbench notice; finish delivery before reassignment".into());
                     }
-                    if old.node.is_some() || owner.node.is_some() {
+                    if old.node.is_some() {
                         return Err("reassignment requires the current Owner and Executor on the board node to verify all pending confirmations and queued work".into());
                     }
                     let server = tmux()?;
@@ -1892,6 +2180,9 @@ fn run_as(
             let activity = lock_live_executor(paths, server, Some(&executor))?;
             let task = edit(&path, id, revision, Some(&executor), |task| {
                 if action != routing::Action::Resume {
+                    if task.state == Status::Backlog {
+                        task.state = Status::Todo;
+                    }
                     task.executor = Some(executor.clone());
                     task.notify(Destination::WindowSubagent, &actor, NoticeKind::Assignment);
                 }
@@ -1909,6 +2200,7 @@ fn run_as(
             as_json(dispatch(&path, paths, server, task)?)
         }
         Command::List {
+            topic,
             state,
             before,
             limit,
@@ -1916,12 +2208,16 @@ fn run_as(
         } => {
             let board = load()?;
             let reviewed = board.reviews();
+            let tags = topics::read(&path)?;
             let mut tasks: Vec<_> = board
                 .tasks
                 .into_values()
                 .rev()
                 .filter(|task| {
                     task.visible(&actor)
+                        && topic.as_ref().is_none_or(|label| {
+                            tags.get(&task.id).is_some_and(|set| set.contains(label))
+                        })
                         && before.is_none_or(|id| task.id < id)
                         && state.is_none_or(|phase| task.state == phase)
                         && inputs.node.as_deref().is_none_or(|node| {
@@ -1944,7 +2240,7 @@ fn run_as(
                     });
                     json!({
                         "id": task.id, "revision": task.revision, "title": task.title, "state": task.state,
-                        "owner": task.owner, "executor": task.executor, "delivery": task.delivery_status(), "node": task.execution_node(),
+                        "assignee":task.executor,"verification":task.verification(),"topic":tags.get(&task.id).cloned().unwrap_or_default(),"delivery": task.delivery_status(), "node": task.execution_node(),
                         "retrospective": reviewed.get(&task.id), "latestUpdate": update,
                         "executionPause": settle::execution_pause(&task),
                         "preview": update.is_none().then(|| card_preview(&task.description)),
@@ -1978,9 +2274,7 @@ fn run_as(
                     (ActorRole::Observer, _) if actor.node.is_none() => {
                         confirmations.for_task(id, None)?
                     }
-                    (ActorRole::Owner | ActorRole::Worker, _) => {
-                        confirmations.for_task(id, None)?
-                    }
+                    (ActorRole::Agent, _) => confirmations.for_task(id, None)?,
                     (_, Some(thread)) => confirmations.for_task(id, Some(&thread.to_string()))?,
                     _ => Vec::new(),
                 };
@@ -2003,59 +2297,27 @@ fn run_as(
             source,
             executor,
         } => {
-            let assignment = match actor.role {
-                ActorRole::Inbox if executor.is_none() => None,
-                ActorRole::Inbox => {
-                    return Err("only a task's direction owner can choose its Executor".into());
-                }
-                ActorRole::Owner => {
-                    let direction = actor
-                        .direction
-                        .ok_or("the Owner needs a verified direction")?;
-                    let mut owner = if actor.node.is_none() {
-                        shared::local_owner(tmux()?, direction)?
-                    } else {
-                        inputs
-                            .owner
-                            .filter(|owner| {
-                                owner.direction == direction && owner.node == actor.node
-                            })
-                            .ok_or("the calling machine has not verified its Owner")?
-                    };
-                    owner.session.clear();
-                    if executor.is_some()
-                        && shared::executor_defaults(
-                            paths,
-                            &actor,
-                            inputs.executor_defaults.as_ref(),
-                        )?
-                        .defaults
-                        .is_some()
-                    {
-                        return Err("This direction has Executor defaults. Create the card, then use kanban route to verify the tier, CLI and model before assigning.".into());
-                    }
-                    let executor = executor
-                        .map(|pane| {
-                            if actor.node.is_none() {
-                                return direction::kanban_executor(
-                                    paths,
-                                    tmux()?,
-                                    direction,
-                                    &pane,
-                                );
-                            }
-                            inputs
-                                .executor
-                                .filter(|executor| {
-                                    executor.direction == Some(direction)
-                                        && executor.node == actor.node
-                                })
-                                .ok_or_else(|| "choose an Executor in your own direction".into())
-                        })
-                        .transpose()?;
-                    Some((owner, executor))
-                }
-                _ => return Err("only Inbox or a direction Owner can create task cards".into()),
+            if !actor.is_agent() {
+                return Err("verified Agent required".into());
+            }
+            let assignment = if let Some(pane) = executor {
+                let agent = if actor.node.is_none() {
+                    direction::verified_kanban_executor(paths, tmux()?, None, &pane)?
+                } else {
+                    inputs
+                        .executor
+                        .filter(|e| e.node == actor.node)
+                        .ok_or("unverified Agent")?
+                };
+                let legacy = Owner {
+                    direction: agent.direction.unwrap_or_default(),
+                    name: agent.title.clone(),
+                    node: agent.node.clone(),
+                    session: String::new(),
+                };
+                Some((legacy, Some(agent)))
+            } else {
+                None
             };
             let activity = lock_live_executor(
                 paths,
@@ -2070,7 +2332,7 @@ fn run_as(
                 .delivery
                 .as_ref()
                 .is_some_and(|notice| notice.queued_at.is_none())
-                && task.primary(&actor)
+                && actor.is_agent()
             {
                 let _lock = lock(task.id)?;
                 let task = load()?.tasks.remove(&task.id).ok_or("task not found")?;
@@ -2084,8 +2346,8 @@ fn run_as(
             direction,
             node,
         } => {
-            if actor.role != ActorRole::Inbox {
-                return Err("only the Inbox direction owner can assign new task cards".into());
+            if !actor.is_agent() {
+                return Err("verified Agent required to assign tasks".into());
             }
             let _lock = lock(id)?;
             let target_node = shared::target_node(node.as_deref(), &actor)?;
@@ -2104,7 +2366,7 @@ fn run_as(
             owner.session.clear();
             let task = edit(&path, id, revision, None, |task| {
                 if task.state != Status::Backlog {
-                    return Err("this task already has a direction owner".into());
+                    return Err("choose a backlog task".into());
                 }
                 task.state = Status::Todo;
                 task.record(&actor, "assigned", Some(owner.name.clone()));
@@ -2131,35 +2393,25 @@ fn run_as(
             let task = load()?
                 .tasks
                 .remove(&id)
-                .filter(|task| task.primary(&actor))
-                .ok_or("only this task's direction owner can delegate it")?;
-            if shared::executor_defaults(paths, &actor, inputs.executor_defaults.as_ref())?
-                .defaults
-                .is_some()
-            {
-                return Err("This direction has Executor defaults. Use kanban route to verify the tier, CLI and model before assigning or reassigning.".into());
-            }
+                .filter(|_| actor.is_agent())
+                .ok_or("verified Agent required to delegate")?;
             if handoff_note.is_none() && task.executor.is_some() {
                 return Err(
                     "use kanban route --action reassign or kanban reassign to change this task's current Executor"
                         .into(),
                 );
             }
-            let owner = task.owner.as_ref().ok_or("task is unassigned")?;
             let target_node = shared::target_node(node.as_deref(), &actor)?;
             let executor = if let Some(executor) = inputs.executor {
-                if executor.node.as_deref() != target_node
-                    || executor.direction.is_none()
-                    || (executor.node == owner.node && executor.direction != Some(owner.direction))
-                {
+                if executor.node.as_deref() != target_node {
                     return Err("the selected Executor does not match the task assignment".into());
                 }
                 executor
             } else {
-                if target_node.is_some() || owner.node.is_some() {
+                if target_node.is_some() {
                     return Err("the target machine has not verified its Executor".into());
                 }
-                direction::kanban_executor(paths, tmux()?, owner.direction, &pane)?
+                direction::verified_kanban_executor(paths, tmux()?, None, &pane)?
             };
             if handoff_note.is_some() {
                 let previous = task
@@ -2169,10 +2421,9 @@ fn run_as(
                 if previous.thread == executor.thread && previous.node == executor.node {
                     return Err("choose a different Executor to continue the task".into());
                 }
-                if previous.node.is_some()
-                    && task
-                        .pending_notices()
-                        .any(|entry| entry.to == Destination::WindowSubagent)
+                if task
+                    .pending_notices()
+                    .any(|entry| entry.to == Destination::WindowSubagent)
                 {
                     return Err("deliver the old Executor's pending notices before continuing on a different session".into());
                 }
@@ -2189,8 +2440,8 @@ fn run_as(
             }
             let activity = lock_live_executor(paths, server, Some(&executor))?;
             let task = edit(&path, id, revision, Some(&executor), |task| {
-                if task.state == Status::Done {
-                    return Err("this task is complete".into());
+                if task.state.ended() {
+                    return Err("this task has ended".into());
                 }
                 let kind = if let Some(note) = handoff_note {
                     let previous = task.executor.clone().expect("checked previous Executor");
@@ -2222,6 +2473,8 @@ fn run_as(
             revision,
             state,
             note,
+            verification,
+            requires_user,
             routine,
             reflect,
         } => {
@@ -2232,8 +2485,38 @@ fn run_as(
             let note = note
                 .map(|note| text(&note, 6000, "an update note"))
                 .transpose()?;
+            if verification.is_some() != (state == Some(Status::Done))
+                || (requires_user && verification.is_some())
+            {
+                return Err("use --verification only and always for done; escalate sensitive work to the user".into());
+            }
+            if matches!(state, Some(Status::Done | Status::Cancelled))
+                && crate::confirmations::has_pending_task(paths, id)?
+            {
+                return Err("pending user confirmation".into());
+            }
+            let verification = verification
+                .map(|v| text(&v, 6000, "E2E evidence"))
+                .transpose()?;
             let task = edit(&path, id, revision, None, |task| {
-                task.update(&actor, state, note, reflect, routine)
+                if requires_user {
+                    task.record(&actor, "user-required", note.clone());
+                }
+                if verification.is_some() && note.is_some() {
+                    task.record(&actor, "note", note.clone());
+                }
+                task.update(
+                    &actor,
+                    if requires_user {
+                        Some(Status::Review)
+                    } else {
+                        state
+                    },
+                    verification.or(note),
+                    reflect,
+                    routine,
+                )
+                .map(|changed| changed || requires_user)
             })?;
             as_json(dispatch(&path, paths, server, task)?)
         }
@@ -2241,23 +2524,12 @@ fn run_as(
             let _lock = lock(id)?;
             let note = text(&note, 6000, "a notification note")?;
             let task = edit(&path, id, revision, None, |task| {
-                let primary = task.primary(&actor);
-                if !primary && !task.secondary(&actor) {
-                    return Err("only this task's current owners may notify".into());
-                }
-                if task.state == Status::Done {
-                    return Err("this task is complete".into());
-                }
-                if primary && task.executor.is_none() {
-                    return Err("this task has no Executor to notify".into());
+                if !actor.is_agent() || task.executor.is_none() {
+                    return Err("choose an assigned task".into());
                 }
                 task.record(&actor, "updated", Some(note));
                 task.notify(
-                    if primary {
-                        Destination::WindowSubagent
-                    } else {
-                        Destination::DirectionOwner
-                    },
+                    Destination::WindowSubagent,
                     &actor,
                     NoticeKind::Update(task.state),
                 );
@@ -2277,9 +2549,7 @@ fn run_as(
             let mut task = load()?
                 .tasks
                 .remove(&id)
-                .filter(|task| {
-                    actor.role == ActorRole::Inbox || task.primary(&actor) || task.secondary(&actor)
-                })
+                .filter(|_| actor.is_agent())
                 .ok_or("task not found")?;
             let keys: Vec<_> = task.pending_notices().map(|notice| notice.key).collect();
             for key in keys {
@@ -2288,11 +2558,8 @@ fn run_as(
             as_json(task)
         }
         Command::Retrospective { tasks, summary } => {
-            if actor.role != ActorRole::Retrospective {
-                return Err(
-                    "only the Retrospective direction owner can record a batch retrospective"
-                        .into(),
-                );
+            if !actor.is_agent() {
+                return Err("verified Agent required to record a retrospective".into());
             }
             let tasks: BTreeSet<_> = tasks.into_iter().collect();
             let summary = text(&summary, 16_000, "a batch retrospective")?;
@@ -2324,10 +2591,7 @@ fn run_as(
         }
         Command::Retrospectives => {
             let entries = load()?.retrospectives;
-            if matches!(
-                actor.role,
-                ActorRole::Observer | ActorRole::Inbox | ActorRole::Retrospective
-            ) {
+            if matches!(actor.role, ActorRole::Observer | ActorRole::Agent) {
                 Ok(json!({ "retrospectives": entries }))
             } else {
                 Err("batch retrospectives are visible to Inbox, Retrospective, and the local operator".into())
@@ -2353,14 +2617,14 @@ mod task_list_tests {
             node: Some("owner-host".into()),
         };
         let owner_actor = Actor {
-            role: ActorRole::Owner,
+            role: ActorRole::Agent,
             direction: Some(direction),
             thread: Some(Uuid::new_v4()),
             title: "Owner".into(),
             node: owner.node.clone(),
         };
         let worker = Actor {
-            role: ActorRole::Worker,
+            role: ActorRole::Agent,
             direction: Some(direction),
             thread: Some(worker_thread),
             title: "Worker".into(),
@@ -2472,7 +2736,7 @@ mod task_list_tests {
         let path = directory.path().join("board.json");
         let direction = Uuid::new_v4();
         let mut actor = Actor {
-            role: ActorRole::Owner,
+            role: ActorRole::Agent,
             direction: Some(direction),
             thread: Some(Uuid::new_v4()),
             title: "Owner".into(),
@@ -2494,11 +2758,6 @@ mod task_list_tests {
         )
         .unwrap();
         actor.direction = Some(Uuid::new_v4());
-        assert!(
-            task.update(&actor, Some(Status::InProgress), None, false, false)
-                .is_err()
-        );
-        actor.direction = Some(direction);
         for (state, note) in [
             (Status::InProgress, None),
             (Status::Blocked, Some("Waiting for evidence")),
@@ -2529,7 +2788,7 @@ mod task_list_tests {
             node: Some("owner-host".into()),
         };
         let owner_actor = Actor {
-            role: ActorRole::Owner,
+            role: ActorRole::Agent,
             title: owner.name.clone(),
             direction: Some(direction),
             thread: Some(Uuid::new_v4()),
@@ -2542,7 +2801,7 @@ mod task_list_tests {
             node: Some("executor-host".into()),
         };
         let executor_actor = Actor {
-            role: ActorRole::Worker,
+            role: ActorRole::Agent,
             title: executor.title.clone(),
             direction: executor.direction,
             thread: Some(executor.thread),
@@ -2563,21 +2822,11 @@ mod task_list_tests {
             Ok(true)
         })
         .unwrap();
+        assert!(task.visible(&owner_actor));
         assert!(
-            task.update(&owner_actor, Some(Status::InProgress), None, false, false)
+            task.update(&executor_actor, Some(Status::Blocked), None, false, false)
                 .is_err()
         );
-        assert!(
-            task.update(
-                &executor_actor,
-                Some(Status::Review),
-                Some("Result".into()),
-                false,
-                false
-            )
-            .is_err()
-        );
-
         let second = create_task(
             &path,
             &owner_actor,
@@ -2587,23 +2836,18 @@ mod task_list_tests {
             Some((owner.clone(), None)),
         )
         .unwrap();
-        let err = edit(&path, second.id, second.revision, Some(&executor), |_| {
-            Ok(true)
-        })
-        .unwrap_err();
-        assert!(err.contains("already has active task"));
-        assert!(
-            create_task(
-                &path,
-                &owner_actor,
-                "Third",
-                "Details",
-                None,
-                Some((owner.clone(), Some(executor.clone()))),
-            )
-            .is_err()
-        );
-
+        let another = edit(
+            &path,
+            second.id,
+            second.revision,
+            Some(&executor),
+            |other| {
+                other.executor = Some(executor.clone());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(another.assigned_to(&executor_actor));
         task.update(
             &executor_actor,
             Some(Status::Blocked),
@@ -2636,9 +2880,16 @@ mod task_list_tests {
             false,
         )
         .unwrap();
-        assert_eq!(task.state, Status::Todo);
-        task.update(&executor_actor, None, Some("Verified".into()), false, false)
-            .unwrap();
+        assert_eq!(task.state, Status::InProgress);
+        task.update(
+            &executor_actor,
+            Some(Status::Review),
+            Some("Verified".into()),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(task.state, Status::Review);
         assert_eq!(
             json!(shared::remote_notice(&task, task.delivery.as_ref().unwrap()).unwrap())["node"],
             "owner-host"
@@ -2652,14 +2903,8 @@ mod task_list_tests {
         )
         .unwrap();
         assert!(
-            task.update(
-                &executor_actor,
-                Some(Status::Done),
-                Some("Close".into()),
-                false,
-                false
-            )
-            .is_err()
+            task.update(&executor_actor, Some(Status::Done), None, false, false)
+                .is_err()
         );
         task.update(
             &owner_actor,
@@ -2680,7 +2925,7 @@ mod task_list_tests {
         );
         state_file::update(&path, |board: &mut State| {
             board.tasks.insert(task.id, task.clone());
-            assert!(board.ensure_executor_available(&executor, None).is_err());
+            assert!(board.tasks[&task.id].retirement_pending());
             Ok(())
         })
         .unwrap();

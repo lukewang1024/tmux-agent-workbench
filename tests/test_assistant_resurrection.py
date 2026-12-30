@@ -1,5 +1,9 @@
 """Exercise all assistant adapters against a private tmux and fake CLIs."""
 import base64
+import calendar
+import socket
+import sqlite3
+import uuid
 import hashlib
 import json
 import os
@@ -12,7 +16,7 @@ import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
-CORE = REPO / 'target/debug/tmux-agent-workbench'
+CORE = Path(os.environ.get('WORKBENCH_TEST_CORE', REPO / 'target/debug/tmux-agent-workbench'))
 RESURRECT = os.environ.get('WORKBENCH_TEST_RESURRECT_SCRIPTS')
 
 
@@ -53,7 +57,7 @@ if (args.includes('--help')) {
   process.exit(0);
 }
 fs.appendFileSync(process.env.WORKBENCH_TEST_ASSISTANT_OUTPUT,
-  JSON.stringify({tool: path.basename(process.argv[1]), args}) + '\\n');
+  JSON.stringify({tool: path.basename(process.argv[1]), args, pid: process.pid, pane: process.env.TMUX_PANE}) + '\\n');
 setInterval(() => {}, 100000);
 ''')
         fake.chmod(0o755)
@@ -84,6 +88,12 @@ setInterval(() => {}, 100000);
         self.tmux('set-option', '-g', '@resurrect-dir', str(self.save_dir))
         self.env['TMUX'] = self.socket + ',' + self.tmux('display-message', '-p', '#{pid}') + ',0'
 
+    def stop_for_restore(self):
+        self.tmux('kill-server')
+        # The old server may still be unlinking its socket when the next starts.
+        self.socket = str(self.root / 'restore.sock')
+        self.env['TMUX_AGENT_WORKBENCH_TMUX_SOCKET'] = self.socket
+
     def configure_hooks(self):
         for option, script in (
             ('@resurrect-hook-post-save-layout', 'workbench-resurrect-save-hook'),
@@ -101,6 +111,100 @@ setInterval(() => {}, 100000);
                 return [json.loads(line) for line in lines]
             time.sleep(.05)
         self.fail(f'expected {count} fake launches, got {lines}')
+
+    @unittest.skipUnless(RESURRECT and Path('/proc/self/stat').exists(), 'requires Linux and tmux-resurrect')
+    def test_managed_providers_resume_exact_threads(self):
+        settings = self.home / '.gemini/antigravity-cli/settings.json'
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps(dict(agentMode='accept-edits', toolPermission='always-proceed')))
+        snapshot = self.root / 'snapshot.json'
+        fake_core = self.shim / 'fake-core'
+        fake_core.write_text('#!/bin/sh\nif [ "$1" = snapshot ]; then cat ' + shlex.quote(str(snapshot))
+                             + '; exit 0; fi\nexec ' + shlex.quote(str(CORE)) + ' "$@"\n')
+        fake_core.chmod(0o755)
+        self.env['TMUX_AGENT_WORKBENCH_BIN'] = str(fake_core)
+        (self.shim / 'agy').symlink_to(self.shim / 'fake-assistant')
+        dsh = self.root / '@deepseek-ai/dsh/lib/bin.js'
+        dsh.parent.mkdir(parents=True)
+        dsh.write_text("""#!/usr/bin/env node
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id,method,params} = JSON.parse(line);
+  if (method === 'initialize') console.log(JSON.stringify({jsonrpc:'2.0',id,result:{
+    protocolVersion:1,agentInfo:{name:'deepseek-harness-acp'},agentCapabilities:{sessionCapabilities:{close:true,resume:true}}}}));
+  else if (method === 'session/resume') console.log(JSON.stringify({jsonrpc:'2.0',id,result:{sessionId:params.sessionId}}));
+  else process.exit(1);
+});
+""")
+        dsh.chmod(0o755)
+        (self.shim / 'dsh').symlink_to(dsh)
+        self.start('bootstrap')
+        self.configure_hooks()
+        state = self.root / 'state/tmux-agent-workbench'
+        agents = []
+        ids = {}
+        logical = self.root / 'logical-home'
+        logical.symlink_to(self.home, target_is_directory=True)
+        for index, (kind, profile) in enumerate([('antigravity', 'agy-live'), ('dsh', 'dsh-live'), ('pi', 'pi-live')]):
+            args = ('new-session', '-s', 'managed') if not index else ('new-window', '-t', 'managed:')
+            pane, pid, window = self.tmux(*args, '-d', '-P', '-F', '#{pane_id} #{pane_pid} #{window_index}',
+                                          'cd ' + shlex.quote(str(logical)) + ' && exec sleep 120').split()
+            pid = int(pid)
+            start = subprocess.check_output(['ps', '-p', str(pid), '-o', 'lstart='], text=True,
+                                            env=dict(self.env, LC_ALL='C', TZ='UTC'))
+            identity = dict(pid=pid, started_at_ticks=calendar.timegm(time.strptime(start.strip())))
+            agents.append(dict(kind=kind, process=identity, target=dict(pane_id=pane, session_name='managed',
+                               window_index=int(window), pane_index=0)))
+            directory = state / profile
+            directory.mkdir(parents=True)
+            thread = str(uuid.uuid4())
+            ids[kind] = thread
+            marker = dict(identity, pane=pane, cwd=os.readlink(f'/proc/{pid}/cwd'), id=thread,
+                          startedAt=identity['started_at_ticks'] * 1000)
+            if kind == 'antigravity':
+                marker.update(product=kind, managed=True, conversation_id=thread,
+                              proc_start_ticks=int(Path(f'/proc/{pid}/stat').read_text().split()[21]))
+            else:
+                history = directory / (thread + '.jsonl')
+                history.write_text('{"id":1}\n')
+                marker.update(nativeId='deepseek-original', filename=str(history))
+                sock = socket.socket(socket.AF_UNIX)
+                self.addCleanup(sock.close)
+                path = directory / f'{pid}.sock'
+                sock.bind(str(path))
+                path.chmod(0o600)
+            (directory / f'{pid}.json').write_text(json.dumps(marker))
+        snapshot.write_text(json.dumps(dict(agents=agents)))
+        subprocess.run([str(Path(RESURRECT) / 'save.sh'), 'quiet'], env=self.env, check=True, timeout=60)
+        sidecar = self.save_dir / 'assistant-sessions.json'
+        records = json.loads(sidecar.read_text())['sessions']
+        self.assertEqual(next(row['cwd'] for row in records if row['tool'] == 'antigravity'), str(logical))
+        saved = {row['tool']: row['session_id'] for row in records}
+        self.assertEqual(saved, {'antigravity': ':'.join([ids['antigravity']] * 2),
+                                 'pi-live': ':'.join([ids['pi']] * 2), 'dsh': ids['dsh'] + ':deepseek-original'})
+        self.stop_for_restore()
+        self.env.pop('TMUX', None)
+        self.start('bootstrap')
+        # Start a single shell without loading login profiles. A command of
+        # /bin/sh adds a second shell under sh -c, which cannot own pane_pid.
+        self.tmux('set-option', '-g', 'default-command', 'exec /bin/sh')
+        self.configure_hooks()
+        subprocess.run([str(Path(RESURRECT) / 'restore.sh'), 'quiet'], env=self.env, check=True, timeout=60)
+        restored = self.wait_launches(2)
+        native = next(row for row in restored if row['tool'] == 'agy')
+        owner = self.tmux('display-message', '-pt', native['pane'], '#{pane_pid}')
+        self.assertEqual(native['pid'], int(owner), 'AGY must own the restored pane for queued delivery')
+        launches = {row['tool']: row['args'] for row in restored}
+        self.assertEqual(launches['agy'][-2:], ['--conversation', ids['antigravity']])
+        agy = launches['agy']
+        self.assertEqual(agy[agy.index('--mode') + 1], 'accept-edits')
+        recorder = json.loads(agy[agy.index('--settings') + 1])['statusLine']['command']
+        self.assertEqual(shlex.split(recorder)[-3:], [ids['antigravity'], ids['antigravity'], 'accept-edits'])
+        self.assertNotIn('--dangerously-skip-permissions', agy)
+        self.assertEqual(launches['pi'][-2:], ['--session', ids['pi']])
+        self.assertIn('--extension', launches['pi'])
+        markers = [json.loads(path.read_text()) for path in (state / 'dsh-live').glob('*.json')]
+        self.assertEqual(sum(m.get('id') == ids['dsh'] and m.get('nativeId') == 'deepseek-original'
+                             and 'features' in m for m in markers), 1)
 
     @unittest.skipUnless(RESURRECT, 'tmux-resurrect scripts not configured')
     def test_complete_save_and_restore_all_adapters(self):
@@ -202,7 +306,7 @@ setInterval(() => {}, 100000);
         second_assistants = json.loads((self.save_dir / 'assistant-sessions.json').read_text())
         self.assertEqual(next(entry['session_id'] for entry in second_assistants['sessions']
                               if entry['tool'] == 'claude'), 'new-claude-session')
-        self.tmux('kill-server')
+        self.stop_for_restore()
         self.output.unlink()
         self.env.pop('TMUX', None)
         (self.save_dir / 'last').unlink()
@@ -253,6 +357,31 @@ setInterval(() => {}, 100000);
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('matching team sidecar', result.stderr.decode())
         self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(Path('/proc/self/stat').exists(), 'requires Linux')
+    def test_new_codex_pin_uses_verified_uuid_in_shared_cwd(self):
+        self.start('agents')
+        root = self.home / '.codex'
+        root.mkdir()
+        thread = str(uuid.uuid4())
+        with sqlite3.connect(root / 'state_5.sqlite') as db:
+            db.execute('create table threads (id text, archived integer, created_at integer, cwd text)')
+            db.execute('insert into threads values (?,0,?,?)', (thread, int(time.time()), str(self.home)))
+        proc = subprocess.Popen(['sleep', '60'], cwd=self.home, env=dict(self.env, CODEX_HOME=str(root)))
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.terminate)
+        start = subprocess.check_output(['ps', '-p', str(proc.pid), '-o', 'lstart='], text=True,
+                                        env=dict(self.env, LC_ALL='C', TZ='UTC'))
+        identity = dict(pid=proc.pid, started_at_ticks=calendar.timegm(time.strptime(start.strip())))
+        agent = dict(kind='codex', thread_name=thread, process=identity,
+                     target=dict(pane_id='%0', session_name='agents', window_index=0, pane_index=0))
+        overlay = self.root / 'overlay.json'
+        for candidate, expected in [(thread, [thread]), (str(uuid.uuid4()), []), ('Inbox', [])]:
+            overlay.write_text('[]')
+            agent['thread_name'] = candidate
+            subprocess.run(['node', str(REPO / 'web/resurrect-sessions.mjs'), str(overlay)],
+                           input=json.dumps(dict(agents=[agent])), text=True, env=self.env, check=True)
+            self.assertEqual([a['session_id'] for a in json.loads(overlay.read_text())], expected)
 
     def test_native_identity_overlay_keeps_options_and_ambiguity(self):
         self.start('agents')

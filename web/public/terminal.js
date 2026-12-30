@@ -1,3 +1,4 @@
+import { media } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
 import { glyph } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalKeys, terminalKeyInput, terminalTextInput } from './terminal-keys.js?v=WORKBENCH_CACHE_VERSION';
@@ -87,6 +88,8 @@ function terminalTheme() {
   return {
     background: color('terminal'), foreground: color('terminal-ink'),
     cursor: color('terminal-caret'), cursorAccent: color('terminal'),
+    selectionBackground: color('terminal-ink') + '66',
+    selectionInactiveBackground: color('terminal-ink') + '66',
     ...Object.fromEntries(ansiColors.map((name, index) => [name, color('terminal-ansi-' + index)])),
   };
 }
@@ -104,6 +107,10 @@ export class TerminalView {
   #copyButton;
   #selectedText;
   #widthHint;
+  #auxButton;
+  #touchMedia;
+  #touchWasCapable;
+  #auxVisible;
   #retryView;
   #fullscreenButton;
   #options;
@@ -113,17 +120,57 @@ export class TerminalView {
     this.#options = options;
     this.#root = root;
     this.#screen = root.querySelector('[data-terminal-screen]');
-    this.#widthHint = document.createElement('p');
-    this.#widthHint.className = 'terminal-width-hint';
-    this.#widthHint.setAttribute('role', 'status');
+    this.#widthHint = document.createElement('button');
+    this.#widthHint.type = 'button';
+    this.#widthHint.className = 'row-action terminal-width-hint';
+    const warningMark = document.createElement('span');
+    warningMark.textContent = '!';
+    warningMark.setAttribute('aria-hidden', 'true');
+    this.#widthHint.append(warningMark);
+    this.#widthHint.setAttribute('data-tooltip-touch', '');
+    this.#widthHint.setAttribute('data-tooltip-wide', '');
     this.#widthHint.hidden = true;
-    this.#screen.before(this.#widthHint);
+    const actions = root.querySelector('.terminal-actions');
+    actions.prepend(this.#widthHint);
+    this.#touchMedia = matchMedia(media.anyTouch);
+    this.#touchWasCapable = this.#touchCapable();
+    this.#auxVisible = this.#touchWasCapable;
+    this.#auxButton = document.createElement('button');
+    this.#auxButton.type = 'button';
+    this.#auxButton.hidden = true;
+    this.#auxButton.className = 'row-action terminal-aux-toggle';
+    this.#auxButton.textContent = '⌨';
+    this.#auxButton.setAttribute('data-tooltip-touch', '');
+    this.#auxButton.addEventListener('click', () => {
+      this.#auxVisible = !this.#auxVisible;
+      this.#syncAux();
+    });
+    actions.insertBefore(this.#auxButton, root.querySelector('[data-terminal-fullscreen]'));
+    root.addEventListener('keydown', (event) => {
+      // Virtual keyboards commonly report Process/229 or no physical key code.
+      if (!this.#screen.contains(event.target) && !this.#form.contains(event.target)) return;
+      if (!event.isTrusted || event.isComposing || event.keyCode === 229 || !event.code
+          || event.key === 'Unidentified' || event.key === 'Process') return;
+      if (!this.#auxVisible) return;
+      const wasForm = this.#form.contains(event.target);
+      const current = this.#current;
+      this.#auxVisible = false;
+      if (wasForm) {
+        // Let the current key complete before hiding its focused input.
+        setTimeout(() => {
+          if (this.#current !== current) return;
+          const focused = this.#form.contains(document.activeElement);
+          this.#syncAux();
+          if (focused && current?.writable) current.xterm.focus();
+        }, 0);
+      } else this.#syncAux();
+    }, true);
     this.#retryView = document.createElement('button');
     this.#retryView.type = 'button';
     this.#retryView.className = 'terminal-view-retry';
     this.#retryView.textContent = options.translate('terminalViewRetry');
     this.#retryView.hidden = true;
-    this.#widthHint.after(this.#retryView);
+    this.#screen.before(this.#retryView);
     this.#retryView.addEventListener('click', () => {
       if (!this.#current) return;
       this.#current.viewBusy = false;
@@ -173,6 +220,32 @@ export class TerminalView {
     });
   }
 
+  #touchCapable() {
+    return navigator.maxTouchPoints > 0 || this.#touchMedia.matches;
+  }
+
+  #syncAux() {
+    const current = this.#current;
+    const available = this.#touchCapable();
+    const visible = Boolean(available && this.#auxVisible && current?.writable && !current.release);
+    this.#auxButton.hidden = !available || !current;
+    this.#auxButton.setAttribute('aria-pressed', String(this.#auxVisible));
+    const label = this.#options.translate(this.#auxVisible ? 'terminalHideTouchControls' : 'terminalShowTouchControls');
+    this.#auxButton.setAttribute('aria-label', label);
+    this.#auxButton.dataset.tooltip = label;
+    this.#form.hidden = !visible;
+    this.#form.parentElement.hidden = !visible;
+    this.#keys.update(visible, current?.modifiers);
+  }
+
+  #setHint(key) {
+    this.#widthHint.hidden = !key;
+    if (!key) return;
+    const text = this.#options.translate(key);
+    this.#widthHint.setAttribute('aria-label', text);
+    this.#widthHint.dataset.tooltip = text;
+  }
+
   #fullscreen(enabled) {
     const button = this.#fullscreenButton;
     const label = this.#options.translate(enabled ? 'terminalExitFullscreen' : 'terminalFullscreen');
@@ -207,6 +280,7 @@ export class TerminalView {
     const current = this.#current;
     if (!current) return;
     current.takeOnReady = false;
+    current.sharedTakeWaiting = false;
     if (current.release) return current.release.promise;
     if (!current.writable && !current.taking) return;
     if (!this.#send({ type: 'release' })) return Promise.resolve(false);
@@ -244,6 +318,7 @@ export class TerminalView {
       fontSize: this.#options.sidePanel ? sideTerminalFontSize : terminalFontSize,
       fontFamily: getComputedStyle(this.#root).getPropertyValue('--mono').trim(),
       allowProposedApi: true,
+      minimumContrastRatio: 4.5,
       cursorBlink: false, scrollback: 2000, theme: terminalTheme(), disableStdin: true, cursorInactiveStyle: 'outline',
     });
     const fit = new window.FitAddon.FitAddon();
@@ -318,7 +393,24 @@ export class TerminalView {
     xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
     current.events = new AbortController();
     const options = { capture: true, signal: current.events.signal };
+    this.#touchMedia.addEventListener('change', () => {
+      const capable = this.#touchCapable();
+      if (!capable) this.#auxVisible = false;
+      else if (!this.#touchWasCapable) this.#auxVisible = true;
+      this.#touchWasCapable = capable;
+      this.#syncAux();
+    }, { signal: current.events.signal });
     observeManualScroll(this.#screen, () => this.#activity(current), current.events.signal);
+    // Browsers do not expose hardware-keyboard attachment. A software keyboard
+    // shrinking the visual viewport is positive evidence that touch controls
+    // are useful again after a physical keyboard was used or disconnected.
+    window.visualViewport?.addEventListener('resize', () => {
+      if (this.#current !== current || !this.#touchCapable() || this.#auxVisible
+          || window.visualViewport.scale !== 1 || innerHeight - window.visualViewport.height < 120
+          || (!this.#screen.contains(document.activeElement) && !this.#form.contains(document.activeElement))) return;
+      this.#auxVisible = true;
+      this.#syncAux();
+    }, { signal: current.events.signal });
     this.#screen.addEventListener('pointerdown', (event) => {
       if (event.isTrusted && event.button === 0 && event.target.closest('.xterm-scrollable-element > .scrollbar')) {
         this.#activity(current);
@@ -378,8 +470,7 @@ export class TerminalView {
         if (current.scrollKind !== kind) { current.scrollPixels = 0; current.scrollKind = kind; }
         if (!localHistory && (viewing() || current.canControl === false)) {
           current.scrollNotice = true;
-          this.#widthHint.hidden = false;
-          this.#widthHint.textContent = this.#options.translate(current.canControl === false ? 'terminalScrollViewOnly' : 'terminalScrollInputRequired');
+          this.#setHint(current.canControl === false ? 'terminalScrollViewOnly' : 'terminalScrollInputRequired');
           return;
         }
         current.scrollPixels = (current.scrollPixels || 0) + pixels;
@@ -461,7 +552,8 @@ export class TerminalView {
     this.#screen.removeAttribute('data-history');
     this.#root.removeAttribute('data-controlling');
     this.#screen.removeAttribute('data-tmux-mode');
-    this.#widthHint.hidden = true;
+    this.#setHint(null);
+    this.#auxButton.hidden = true;
     this.#retryView.hidden = true;
     this.#keys.update(false);
     this.#form.hidden = true;
@@ -492,7 +584,7 @@ export class TerminalView {
     this.#finishRelease(current, false);
     current.ready = current.writable = current.taking = false;
     current.panelResizable = undefined;
-    current.control = current.canControl = undefined;
+    current.control = current.canControl = current.programState = undefined;
     current.requestedSize = undefined;
     if (current.initial) {
       clearTimeout(current.initial.timer);
@@ -507,7 +599,8 @@ export class TerminalView {
     }
     this.#paint('connecting');
     const url = new URL('/api/terminal', location.href);
-    url.search = new URLSearchParams({ node: current.node, pane: current.pane.key, control: '1', exclusive: '1' });
+    url.search = new URLSearchParams({ node: current.node, pane: current.pane.key, control: '1',
+      ...(!current.sharedView && { exclusive: '1' }) });
     if (this.#options.sidePanel) url.searchParams.set('panel', 'preview');
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(url);
@@ -524,10 +617,21 @@ export class TerminalView {
         this.#scheduleFit(current);
       }
       if (packet.error) {
+        if (packet.code === 'terminal_view_busy' && !current.sharedView) {
+          // Fitting a terminal requires sole ownership of its tmux session.
+          // Another client only prevents fitting, not watching or sending input.
+          // Reconnect as an ordinary observer and never replay pending writes.
+          current.sharedView = true;
+          current.takeOnReady = !current.release && (current.takeOnReady || current.writable || current.taking);
+          current.sharedTakeWaiting = current.takeOnReady;
+          if (packet.action === 'input') this.#options.reportError(this.#options.translate('terminalInputDeliveryUnknown'));
+          current.sharedRetry = true;
+          socket.close();
+          return;
+        }
         if (['terminal_view_busy', 'terminal_version_unsupported'].includes(packet.code)) {
           current.viewBusy = true;
-          this.#widthHint.hidden = false;
-          this.#widthHint.textContent = this.#options.translate(packet.code === 'terminal_version_unsupported' ? 'terminalVersionUnsupported' : 'terminalViewBusy');
+          this.#setHint(packet.code === 'terminal_version_unsupported' ? 'terminalVersionUnsupported' : 'terminalViewBusy');
           if (current.initial) {
             current.initial.spinner.hidden = true;
             current.initial.overlay.hidden = true;
@@ -549,6 +653,11 @@ export class TerminalView {
         current.panelResizable = packet.panelResizable;
         current.requestedSize = undefined;
         this.#scheduleFit(current);
+      }
+      if (Object.hasOwn(packet, 'programState') && current.programState !== packet.programState) {
+        current.programState = ['working', 'blocked', 'waiting', 'done', 'idle', 'error'].includes(packet.programState)
+          ? packet.programState : null;
+        this.#paint(current.writable ? 'inputEnabled' : 'watching');
       }
       if (Object.hasOwn(packet, 'terminalMode')) {
         current.terminalMode = packet.terminalMode || undefined;
@@ -579,6 +688,12 @@ export class TerminalView {
               if (this.#current !== current || !current.initial) return;
               current.initial.timer = undefined;
               if (current.ready) {
+                // A valid snapshot can outlive a missing resize acknowledgement.
+                // Reveal the actual grid and keep accepting later tmux frames.
+                if (current.requestedSize && current.initial.written) {
+                  this.#finishInitial(current);
+                  return;
+                }
                 current.initial.label.textContent = this.#options.translate('terminalFittingSlow');
                 current.initial.show.hidden = false;
               }
@@ -589,7 +704,10 @@ export class TerminalView {
         });
         this.#paint(current.writable ? 'inputEnabled' : 'watching');
         this.#scheduleFit(current);
-        if (current.takeOnReady) this.takeInput();
+        if (current.takeOnReady && !(current.sharedTakeWaiting && current.control === 'busy')) {
+          current.sharedTakeWaiting = false;
+          this.takeInput();
+        }
       }
       if (packet.geometry && Number.isInteger(packet.geometry.cols) && Number.isInteger(packet.geometry.rows)) {
         current.viewport.layoutChanging();
@@ -607,9 +725,13 @@ export class TerminalView {
         this.#paint(canInput ? 'inputEnabled' : 'watching');
         current.requestedSize = undefined;
         this.#scheduleFit(current);
-        if (canInput && !this.#options.mobile.matches) current.xterm.focus();
+        if (canInput && !this.#options.mobile.matches && !this.#touchCapable()) current.xterm.focus();
       } else if (current.ready && Object.hasOwn(packet, 'control')) {
         this.#paint(current.writable ? 'inputEnabled' : 'watching');
+        if (current.sharedTakeWaiting && current.takeOnReady && current.control !== 'busy') {
+          current.sharedTakeWaiting = false;
+          this.takeInput();
+        }
       }
     });
     socket.addEventListener('close', (event) => {
@@ -627,6 +749,10 @@ export class TerminalView {
       this.#paint('disconnected');
       this.#scheduleFit(current);
       if (event.code === 4001) this.#options.requirePasskey();
+      else if (current.sharedRetry && !current.suspended) {
+        current.sharedRetry = false;
+        current.retry = setTimeout(() => this.resume(), 100);
+      }
       else if (!current.suspended && !current.viewBusy && event.code !== 4009) current.retry = setTimeout(() => this.resume(), 2000);
     });
   }
@@ -651,7 +777,8 @@ export class TerminalView {
     else if (current.ready && current.canControl === false) state = 'terminalControlViewOnly';
     const status = t(state);
     const pending = Boolean(current.release || current.taking);
-    const visibleState = current.ready && !pending ? t(writable ? 'inputEnabled' : 'watching') : status;
+    const hint = current.programState ? ' · ' + t('program-' + current.programState) : '';
+    const visibleState = current.ready && !pending ? t(writable ? 'inputEnabled' : 'watching') + hint : status;
     const action = t(writable ? 'releaseInput' : occupied && occupied !== 'busy' ? 'takeTerminalControl' : 'enableInput');
     this.updateAgentColor();
     if (this.#status.textContent !== visibleState) this.#status.textContent = visibleState;
@@ -664,17 +791,12 @@ export class TerminalView {
     this.#control.setAttribute('aria-pressed', String(writable));
     this.#control.toggleAttribute('data-pending', pending);
     this.#control.setAttribute('aria-busy', String(pending));
-    this.#form.parentElement.hidden = !writable;
-    this.#form.hidden = !writable;
     if (writable) current.inputLease ??= {};
     else {
       current.inputLease = null;
       current.modifiers = {};
     }
-    if (current.controlsVisible !== writable) {
-      current.controlsVisible = writable;
-      this.#keys.update(writable, current.modifiers);
-    }
+    this.#syncAux();
   }
 
   updateAgentColor() {
@@ -783,8 +905,8 @@ export class TerminalView {
     const { surface, fit, xterm } = current;
     if (!surface.clientWidth || !surface.clientHeight) return;
     const mobile = this.#options.mobile.matches;
-    const resizable = current.exclusiveView ? current.panelResizable
-      : (!mobile && !this.#options.sidePanel && (current.panelResizable ?? current.resizable));
+    const resizable = !current.sharedView && (current.exclusiveView ? current.panelResizable
+      : (!mobile && !this.#options.sidePanel && (current.panelResizable ?? current.resizable)));
     let canResize = current.ready && resizable && (!current.release || current.exclusiveView) && this.#options.available()
       && (current.exclusiveView ? current.canControl !== false : current.writable);
     const normalFontSize = this.#options.sidePanel ? sideTerminalFontSize : terminalFontSize;
@@ -814,14 +936,14 @@ export class TerminalView {
       || xterm.cols > readableGrid.cols || xterm.rows > readableGrid.rows);
     const hint = current.scrollNotice ? (current.canControl === false ? 'terminalScrollViewOnly' : 'terminalScrollInputRequired')
       : tooSmall ? 'terminalWidthTooSmall' : current.canControl === false ? 'terminalWidthViewOnly'
+      : current.sharedView ? 'terminalSharedViewHint'
       : current.panelResizable === false ? 'terminalWidthShared'
       : current.control === 'busy' ? 'terminalWidthBusy'
       : current.control && !current.writable ? 'terminalWidthTakeControl'
       : !current.exclusiveView && mobile ? 'terminalWidthUnavailable'
       : current.panelResizable === undefined && (mobile || this.#options.sidePanel || !current.resizable)
         ? 'terminalWidthUnavailable' : 'terminalWidthEnableInput';
-    this.#widthHint.hidden = !fixedGrid && !current.scrollNotice;
-    if (!this.#widthHint.hidden) this.#widthHint.textContent = this.#options.translate(hint);
+    this.#setHint(fixedGrid || current.scrollNotice ? hint : null);
     if (gutter !== undefined && gutter !== current.fitGutter) {
       current.fitGutter = gutter;
       xterm.element.style.setProperty('--terminal-fit-gutter', gutter + 'px');
@@ -945,7 +1067,7 @@ export class TerminalView {
     for (const key of Object.keys(modifiers)) {
       if (modifiers[key] !== 'locked') delete modifiers[key];
     }
-    this.#keys.update(true, modifiers);
+    this.#syncAux();
     return true;
   }
 
@@ -1012,7 +1134,7 @@ export class TerminalView {
     if (lock) current.modifiers[name] = 'locked';
     else if (current.modifiers[name]) delete current.modifiers[name];
     else current.modifiers[name] = 'once';
-    this.#keys.update(true, current.modifiers);
+    this.#syncAux();
     return true;
   }
 }

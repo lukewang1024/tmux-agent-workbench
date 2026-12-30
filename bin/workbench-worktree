@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Manage only task checkouts created by this command on the local Linux node."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import uuid
+
+HOME = Path.home()
+STATE = Path(os.environ.get('XDG_STATE_HOME') or HOME / '.local/state') / 'tmux-agent-workbench'
+CACHE = Path(os.environ.get('XDG_CACHE_HOME') or HOME / '.cache') / 'tmux-agent-workbench'
+ROOT = STATE / 'task-worktrees'
+TREES = ROOT / 'trees'
+SOURCE = Path(__file__).resolve().parents[1]
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True, timeout=90).rstrip('\n')
+
+
+def git(path, *args):
+    return run('git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', path, *args)
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def task(task_id):
+    # Read a single snapshot. A missing board or an unknown schema fails closed.
+    db = (STATE / 'sqlite-v1/state.sqlite').absolute().as_uri() + '?mode=ro'
+    with contextlib.closing(sqlite3.connect(db, uri=True)) as conn:
+        conn.execute('BEGIN')
+        row = conn.execute('SELECT body FROM cards WHERE id=?', (task_id,)).fetchone()
+        require(row, 'unknown task')
+        card = json.loads(row[0])
+        require(card['id'] == task_id, 'task identity changed')
+        if card['state'] != 'done':
+            return card['state']
+        for delivery in [card.get('delivery'), *card.get('pendingDeliveries', [])]:
+            require(not delivery or delivery.get('queuedAt'), 'pending delivery')
+        for path, body in conn.execute("""SELECT path,body FROM documents
+                WHERE path LIKE 'confirmations/%' OR path LIKE '%/task-notices.json'"""):
+            doc = json.loads(body)
+            if path.startswith('confirmations/'):
+                for item in doc.values():
+                    if str(item.get('taskId')) == str(task_id):
+                        require(item.get('resolution') or item.get('skippedAt'), 'pending confirmation')
+            else:
+                require(not doc.get('held'), 'held notices')
+        return 'done'
+
+
+def write(path, obj):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + '\n')
+    tmp.replace(path)
+
+
+def create(repo, number):
+    require(task(number) not in ('done', 'cancelled'), 'task already closed')
+    existing = list(ROOT.glob(f'{number}-*/active.json'))
+    if existing:
+        raise ValueError(f'task already registered under {existing[0].parent}')
+    key = f'{number}-{uuid.uuid4().hex[:12]}'
+    receipt = ROOT / key
+    tree = TREES / key
+    config = TREES / '.cargo/config.toml'
+    config.parent.mkdir(parents=True, exist_ok=True)
+    target = (CACHE / 'cargo-target').absolute()
+    text = '[build]\ntarget-dir = ' + json.dumps(str(target), ensure_ascii=False) + '\n'
+    if not config.exists():
+        config.write_text(text)
+    require(config.read_text() == text, 'shared Cargo config changed')
+    evidence = receipt / 'evidence'
+    evidence.mkdir(parents=True)
+    git(repo, 'worktree', 'add', '-q', '-b', 'wb/' + key, tree, 'refs/heads/main')
+    write(receipt / 'active.json', dict(repo=str(repo), inode=tree.stat().st_ino,
+                                       device=tree.stat().st_dev, base=git(tree, 'rev-parse', 'HEAD')))
+    print(json.dumps(dict(tree=str(tree), branch='wb/' + key, evidence=str(evidence),
+                          cargo=os.environ.get('CARGO_TARGET_DIR') or str(target))))
+
+
+def unused(tree):
+    # The installed checker inspects /proc, open files, mappings and mount points.
+    require(os.environ.get('WORKBENCH_PATH_USE_CHECK'), 'usage checker not configured')
+    checker = Path(os.environ['WORKBENCH_PATH_USE_CHECK'])
+    report = json.loads(run(sys.executable, checker, tree))
+    item, = report['candidates']
+    require(item['path'] == str(tree.resolve()) and item['inode'] == tree.stat().st_ino,
+            'usage check identity mismatch')
+    require(not item['processes'] and not item['mounts'] and not report['read_errors'], 'in use')
+    panes = run('tmux', 'list-panes', '-a', '-F', '#{pane_current_path}').splitlines()
+    require(panes and all(not Path(p).resolve().is_relative_to(tree.resolve()) for p in panes),
+            'tmux working directory')
+
+
+def inspect(repo, tree, record):
+    require(tree.resolve().parent == TREES.resolve() and not tree.is_symlink()
+            and record['repo'] == str(repo)
+            and (tree.stat().st_dev, tree.stat().st_ino) == (record['device'], record['inode']),
+            'checkout identity changed')
+    common = git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    require(Path(common).resolve() == repo / '.git', 'different repository')
+    require(git(tree, 'symbolic-ref', 'HEAD') == 'refs/heads/wb/' + tree.name, 'branch changed')
+    admin = Path(git(tree, 'rev-parse', '--absolute-git-dir'))
+    require(not any((admin / name).exists() for name in (
+        'locked', 'index.lock', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
+        'rebase-merge', 'rebase-apply', 'BISECT_LOG', 'sequencer')), 'locked or unfinished Git operation')
+    require(not git(tree, 'status', '--porcelain=v1', '--untracked-files=all', '--ignored'),
+            'uncommitted, untracked or ignored files')
+    require(not any(line[:1].islower() or line.startswith('S ')
+                    for line in git(tree, 'ls-files', '-v').splitlines()), 'hidden index entries')
+    return git(tree, 'rev-parse', 'HEAD')
+
+
+def retire(repo, path, apply):
+    key = path.parent.name
+    require(re.fullmatch(r'[1-9][0-9]*-[a-f0-9]{12}', key), 'invalid receipt')
+    number = int(key.split('-')[0])
+    tree = TREES / key
+    record = json.loads(path.read_text())
+    require(task(number) == 'done', 'task not done')
+    head = inspect(repo, tree, record)
+    merged = not git(repo, 'rev-list', '--max-count=1', 'refs/heads/main..' + head)
+    if not apply:
+        return 'integrated, pending usage check' if merged else 'not integrated'
+    branch = 'refs/heads/wb/' + key
+    bundle = path.parent / (head + '.bundle')
+    if not bundle.exists():
+        git(repo, 'bundle', 'create', bundle, branch)
+    git(repo, 'bundle', 'verify', bundle)
+    require(git(repo, 'bundle', 'list-heads', bundle) == head + ' ' + branch, 'backup mismatch')
+    require(merged, 'archived, waiting for integration')
+    unused(tree)
+    require(task(number) == 'done' and inspect(repo, tree, record) == head, 'changed during check')
+    git(repo, 'merge-base', '--is-ancestor', head, 'refs/heads/main')
+    git(repo, 'worktree', 'remove', tree)
+    require(not tree.exists() and git(repo, 'rev-parse', branch) == head, 'verify removal')
+    path.rename(path.with_name('closed.json'))
+    return 'removed checkout, retained branch and bundle'
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest='action', required=True)
+    actions.add_parser('start').add_argument('task', type=int)
+    actions.add_parser('sweep').add_argument('--apply', action='store_true')
+    options = parser.parse_args()
+    repo = Path(git(SOURCE, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve().parent
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with (ROOT / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if options.action == 'start':
+            require(options.task > 0, 'positive task number required')
+            create(repo, options.task)
+            return
+        for path in sorted(ROOT.glob('*/active.json')):
+            try:
+                result = retire(repo, path, options.apply)
+            except (ValueError, OSError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
+                result = 'held: ' + str(error)
+            print(path.parent.name, result)
+
+
+if __name__ == '__main__':
+    main()

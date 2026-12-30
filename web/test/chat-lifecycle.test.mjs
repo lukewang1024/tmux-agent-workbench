@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import test from 'node:test';
+import jsQR from 'jsqr';
+import { History } from '../history.mjs';
 import { ChatSession } from '../public/chat-session.js';
 import { ChatState } from '../public/chat-state.js';
 import { startServer } from '../server.mjs';
@@ -75,7 +78,7 @@ test('settings receipts only consume the queued fields they captured, including 
   assert.equal(state.settings('empty').pending.model, 'next');
 });
 
-async function fixture(t, mobile, initialAgents) {
+async function fixture(t, mobile, initialAgents, { colorScheme = 'light', history } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-chat-lifecycle-'));
   const requests = [];
   const deferred = [];
@@ -90,12 +93,21 @@ async function fixture(t, mobile, initialAgents) {
       finally { await rm(directory, { recursive: true, force: true }); }
     }
   });
-  const local = { cleanup() {}, close() {}, request() { return {}; } };
+  const local = { cleanup() {}, close() {}, request(method, args) { return method === 'history' && history ? history(args) : {}; } };
+  const probe = createServer();
+  const port = await new Promise((resolve, reject) => {
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close((error) => error ? reject(error) : resolve(port));
+    });
+  });
+  const origin = 'http://localhost:' + port;
   const previousLocale = process.env.LOCALE;
   process.env.LOCALE = 'en-US';
   try {
     gateway = await startServer({ local, localName: 'Fixture', store: new Store(directory),
-      origin: 'http://localhost', listen: '127.0.0.1:0' });
+      origin, listen: '127.0.0.1:' + port });
   } finally {
     if (previousLocale === undefined) delete process.env.LOCALE;
     else process.env.LOCALE = previousLocale;
@@ -105,28 +117,39 @@ async function fixture(t, mobile, initialAgents) {
   });
   const page = await browser.newPage({
     viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
-    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+    isMobile: mobile, hasTouch: mobile, colorScheme, serviceWorkers: 'block',
   });
   page.setDefaultTimeout(8500);
   const errors = [];
   page.on('pageerror', (error) => errors.push(error));
   t.after(() => assert.deepEqual(errors, []));
+  await page.route('**/healthz', (route) => scenario.gatewayOffline ? route.abort('internetdisconnected') : route.continue());
   await page.route('**/api/**', async (route) => {
     const request = route.request();
     const { pathname, searchParams } = new URL(request.url());
-    if (pathname === '/api/session') return route.fulfill({ json: { authenticated: scenario.authenticated, loopback: true } });
+    if (pathname === '/api/session') return scenario.gatewayOffline ? route.abort('internetdisconnected')
+      : route.fulfill({ json: { authenticated: scenario.authenticated, loopback: true } });
     if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [
       { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: scenario.chatInputReadiness, agents: scenario.agents },
     ] } });
-    if (pathname === '/api/history') return route.fulfill({ json: { messages: scenario.messages || [], stopped: [], before: null } });
+    if (pathname === '/api/history') {
+      if (history) return route.continue();
+      return route.fulfill({ json: { messages: scenario.messages || [], stopped: [], before: null } });
+    }
     if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles: permissions } });
     if (pathname === '/api/chat-commands') return route.fulfill({ json: { suggestions: [] } });
     if (pathname === model && request.method() === 'GET') {
       const body = { model: scenario.modelForThread(searchParams.get('thread')), models, permission: permissions[0] };
+      if (!searchParams.has('summary') && 'lastRoute' in scenario) body.lastRoute = scenario.lastRoute;
       if (searchParams.has('summary')) {
         if (scenario.holdSummary) await scenario.holdSummary.promise;
         if (scenario.summaryError) return route.fulfill({ status: 409, json: { error: scenario.summaryError } });
         body.inputReady = true;
+        if (Object.hasOwn(scenario, 'inputBlock')) {
+          body.inputBlock = scenario.inputBlock;
+          body.inputReady = !scenario.inputBlock;
+        }
+        if (Object.hasOwn(scenario, 'terminalDialog')) body.terminalDialog = scenario.terminalDialog;
       }
       return route.fulfill({ json: body });
     }
@@ -139,7 +162,7 @@ async function fixture(t, mobile, initialAgents) {
     pending.start.resolve(body);
     await route.fulfill(await pending.reply.promise);
   });
-  await page.goto('http://127.0.0.1:' + gateway.address.port + '/agents');
+  await page.goto(origin + '/agents');
   const groups = page.locator('#groups');
   const send = page.locator('#send');
   const input = page.locator('#chat-input');
@@ -188,6 +211,62 @@ async function fixture(t, mobile, initialAgents) {
 
 for (const mobile of [false, true]) {
   const viewport = mobile ? 'mobile' : 'desktop';
+  browserTest(viewport + ' keeps a terminal dialog current and clears uncertain contents', { timeout: 30_000 }, async (t) => {
+    const a = agent('alpha', 'thread-a', { kind: 'codex', chatFeatures: { commands: true, model: true } });
+    const chat = await fixture(t, mobile, [a]);
+    const { page, send, requests } = chat;
+    chat.update({ chatInputReadiness: true });
+    await chat.open('ALPHA');
+    await chat.writable();
+    const commandResult = chat.hold(command);
+    await chat.typeAndSend('/goal sample');
+    await commandResult.started;
+    const first = { kind: 'replace_goal', objective: 'sample', text: 'Replace goal?\nNew objective: sample\n› 1. Replace current goal\n2. Cancel\nenter select · esc back' };
+    const second = { ...first, text: first.text.replace('› 1.', '1.').replace('2. Cancel', '› 2. Cancel') };
+    chat.update({ terminalDialog: first, inputBlock: 'codex_interaction' });
+    commandResult.resolve({ terminalDialog: first });
+    const result = page.locator('#command-result-text');
+    await result.getByText('Replace goal?', { exact: false }).waitFor();
+    assert.match(await result.textContent(), /› 1\. Replace current goal/u);
+    await page.waitForFunction(() => document.querySelector('#send').disabled);
+    chat.update({ terminalDialog: second });
+    await page.waitForFunction(() => document.querySelector('#command-result-text').textContent.includes('› 2. Cancel'));
+    chat.update({ terminalDialog: { ...second, objective: 's ample' } });
+    await result.getByText('This terminal interaction changed or cannot be read safely. Open the Agent terminal to check it.', { exact: true }).waitFor();
+    chat.update({ terminalDialog: second });
+    await page.waitForFunction(() => document.querySelector('#command-result-text').textContent.includes('› 2. Cancel'));
+    chat.update({ terminalDialog: { ...second, objective: 'truncated' } });
+    await result.getByText('This terminal interaction changed or cannot be read safely. Open the Agent terminal to check it.', { exact: true }).waitFor();
+    chat.update({ terminalDialog: second });
+    await page.waitForFunction(() => document.querySelector('#command-result-text').textContent.includes('› 2. Cancel'));
+    chat.update({ terminalDialog: { kind: 'unknown' } });
+    await result.getByText('This terminal interaction changed or cannot be read safely. Open the Agent terminal to check it.', { exact: true }).waitFor();
+    assert.doesNotMatch(await result.textContent(), /Replace goal|Cancel/u);
+    chat.update({ terminalDialog: null, inputBlock: null });
+    if (mobile) await page.locator('#command-dismiss').tap();
+    else await page.locator('#command-dismiss').click();
+    assert.equal(await page.locator('#command-result').isVisible(), false);
+    assert.deepEqual(requests.map(({ pathname }) => pathname), [command]);
+    await chat.writable();
+    assert.equal(await send.isDisabled(), false);
+
+    // A pre-upgrade paired connector can only return a mixed screen diff.
+    const legacyResult = chat.hold(command);
+    await chat.typeAndSend('/goal sample');
+    await legacyResult.started;
+    legacyResult.resolve({ output: 'private background command    Replace goal?\n1. Replace current goal' });
+    await result.getByText('This terminal interaction changed or cannot be read safely. Open the Agent terminal to check it.', { exact: true }).waitFor();
+    assert.doesNotMatch(await result.textContent(), /private background|Replace goal/u);
+    if (mobile) await page.locator('#command-dismiss').tap();
+    else await page.locator('#command-dismiss').click();
+
+    const supportedResult = chat.hold(command);
+    await chat.typeAndSend('/goal sample');
+    await supportedResult.started;
+    supportedResult.resolve({ output: 'Goal set', terminalDialogVersion: 1 });
+    await result.getByText('Goal set', { exact: true }).waitFor();
+  });
+
   browserTest(viewport + ' serializes a conversation and lets another send while its prompt is still pending', { timeout: 30_000 }, async (t) => {
     const a = agent('alpha', 'thread-a');
     const b = agent('beta', 'thread-b', { chatFeatures: { commands: true } });
@@ -212,7 +291,7 @@ for (const mobile of [false, true]) {
     await chat.duplicate();
     pendingA.resolve({ error: 'Alpha failed' }, 409);
     await chat.open('ALPHA');
-    await page.locator('#notification-title').getByText('Alpha failed', { exact: true }).waitFor();
+    await page.locator('#notification-reason').getByText('Alpha failed', { exact: true }).waitFor();
     assert.equal(await input.inputValue(), 'Alpha text');
     await chat.open('BETA');
     assert.equal(await send.isDisabled(), true);
@@ -298,7 +377,7 @@ for (const mobile of [false, true]) {
     await page.locator('#outgoing-messages [data-delivery-state="sending"]').getByText('Draft to keep').waitFor();
     await chat.duplicate();
     pending.resolve({ error: 'Try again' }, 409);
-    await page.locator('#notification-title').getByText('Try again', { exact: true }).waitFor();
+    await page.locator('#notification-reason').getByText('Try again', { exact: true }).waitFor();
     assert.equal(await input.inputValue(), 'Draft to keep');
     const retry = chat.hold(prompt);
     await page.locator('#notification-action').click();
@@ -339,12 +418,30 @@ for (const mobile of [false, true]) {
   });
 }
 
+browserTest('retires temporary pane status errors when the permanent thread arrives', { timeout: 30_000 }, async (t) => {
+  const a = agent('alpha', null);
+  const chat = await fixture(t, false, [a]);
+  chat.update({ chatInputReadiness: true, summaryError: 'The active thread changed. Reopen the agent.' });
+  await chat.open('ALPHA');
+  const notice = chat.page.locator('#toast').getByText('Conversation status unavailable', { exact: true });
+  await notice.waitFor();
+  await chat.input.fill('Draft during startup');
+  chat.update({ agents: [{ ...a, thread: 'permanent' }], summaryError: null });
+  await chat.page.locator('#chat-input[data-thread="local/thread/permanent"]').waitFor();
+  await chat.writable();
+  await notice.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await chat.input.inputValue(), 'Draft during startup');
+  assert.deepEqual(chat.requests, []);
+});
+
 browserTest('shows conversation status errors and preserves the draft on retry', { timeout: 30_000 }, async (t) => {
   const chat = await fixture(t, false, [agent('alpha', 'thread')]);
   chat.update({ chatInputReadiness: true, summaryError: 'The Agent is no longer running.' });
   await chat.open('ALPHA');
   const notice = chat.page.locator('#toast');
-  await notice.getByText('Could not load conversation status. The Agent is no longer running.').waitFor();
+  await notice.getByText('Conversation status unavailable', { exact: true }).waitFor();
+  await notice.getByText('The Agent is no longer running.', { exact: true }).waitFor();
+  assert.equal(await notice.locator('blockquote').isHidden(), true);
   assert.equal(await chat.send.isDisabled(), true);
   await chat.input.fill('Keep this draft');
   await notice.getByRole('button', { name: 'Agent terminal', exact: true }).click();
@@ -369,7 +466,7 @@ browserTest('retry keeps the original settings payload and preserves a newer sel
   const original = await first.started;
   assert.equal(original.settings.model, 'late');
   first.resolve({ error: 'Terminal input is busy' }, 409);
-  await chat.page.locator('#notification-title').getByText('Terminal input is busy').waitFor();
+  await chat.page.locator('#notification-reason').getByText('Terminal input is busy').waitFor();
 
   await chat.changeSetting('#chat-settings', 'next');
   const retry = chat.hold(prompt);
@@ -383,12 +480,13 @@ browserTest('retry keeps the original settings payload and preserves a newer sel
 });
 
 for (const mobile of [false, true]) browserTest(`global chat issues preserve their source on ${mobile ? 'mobile' : 'desktop'}`, {
-  timeout: 30_000,
+  timeout: 45_000,
 }, async (t) => {
   const chat = await fixture(t, mobile, [agent('alpha', 'thread-alpha'), agent('beta', 'thread-beta')]);
   const { page, input, requests } = chat;
   const toast = page.locator('#toast[data-issue]');
   const center = page.locator('#notification-center');
+  const centerTrigger = page.locator('#notification-trigger');
   const issue = (text) => center.locator('.notification-issue').filter({ hasText: text });
   const showIssues = () => toast.getByRole('button', { name: /^View \d+ issues?$/ }).click();
   async function fail(text, error, status) {
@@ -403,13 +501,18 @@ for (const mobile of [false, true]) browserTest(`global chat issues preserve the
   await toast.getByText('Terminal input is busy', { exact: true }).waitFor();
   const second = await fail('Alpha second', 'Agent is busy', 409);
   await toast.getByRole('button', { name: 'View 2 issues' }).waitFor();
+  if (mobile) await toast.getByRole('button', { name: 'Dismiss notification' }).tap();
   await chat.open('BETA');
-  await fail('Beta may be delivered', 'Gateway lost the reply', 502);
-  await toast.getByText(/Delivery could not be confirmed/).waitFor();
+  const betaText = 'Beta may be delivered\nThis line belongs to the original message.';
+  await fail(betaText, 'Gateway lost the reply', 502);
+  await toast.getByText('Delivery unconfirmed', { exact: true }).waitFor();
+  await toast.getByText(/Gateway lost the reply/).waitFor();
+  await toast.getByText(/Check the conversation or Agent terminal before sending again/).waitFor();
+  assert.equal(await toast.locator('blockquote').textContent(), betaText);
   assert.equal(await toast.getByRole('button', { name: 'Retry', exact: true }).count(), 0);
   await chat.send.click();
   assert.equal(requests.length, 3);
-  assert.equal(await input.inputValue(), 'Beta may be delivered');
+  assert.equal(await input.inputValue(), betaText);
 
   if (mobile) await page.evaluate(() => {
     Object.defineProperty(visualViewport, 'height', { value: 505, configurable: true });
@@ -424,10 +527,27 @@ for (const mobile of [false, true]) browserTest(`global chat issues preserve the
   }, mobile);
   if (mobile) await page.evaluate(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); });
 
-  await toast.getByRole('button', { name: 'Minimize chat notice' }).press('Enter');
-  await toast.getByText('Chat needs attention', { exact: true }).waitFor();
-  await showIssues();
+  await toast.getByRole('button', { name: 'Dismiss notification' }).press(mobile ? 'Enter' : 'Escape');
+  await toast.waitFor({ state: 'hidden' });
+  assert.equal(await centerTrigger.evaluate((control) => document.activeElement === control), true);
+  chat.update({ gatewayOffline: true });
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  const connection = page.locator('#connection-overlay');
+  await connection.waitFor({ timeout: 12_000 });
+  chat.update({ gatewayOffline: false });
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await connection.waitFor({ state: 'hidden' });
+  assert.equal(await toast.isHidden(), true);
+  assert.equal(await centerTrigger.getAttribute('aria-label'), '3 notifications');
+  await centerTrigger.press('Enter');
   await issue('BETA').getByRole('button', { name: 'Check history', exact: true }).waitFor();
+  assert.equal(await issue('BETA').locator('blockquote').textContent(), betaText);
+  await issue('BETA').getByRole('button', { name: 'Show notice', exact: true }).press('Enter');
+  await center.waitFor({ state: 'hidden' });
+  await toast.waitFor();
+  assert.equal(await toast.locator('blockquote').textContent(), betaText);
+  assert.equal(await toast.locator('#notification-dismiss').evaluate((control) => document.activeElement === control), true);
+  await showIssues();
   await issue('Alpha first').getByRole('button', { name: 'Open', exact: true }).click();
   await page.locator('#detail-name').getByText('ALPHA', { exact: true }).waitFor();
   assert.equal(requests.length, 3);
@@ -443,12 +563,14 @@ for (const mobile of [false, true]) browserTest(`global chat issues preserve the
 
   await page.reload();
   await toast.getByRole('button', { name: 'View 1 issue' }).waitFor();
-  await chat.open('BETA');
-  const matching = { id: 1, role: 'user', text: 'Beta may be delivered', time: new Date().toISOString() };
+  await showIssues();
+  await issue('BETA').getByRole('button', { name: 'Open', exact: true }).click();
+  await page.locator('#detail-name').getByText('BETA', { exact: true }).waitFor();
+  const matching = { id: 1, role: 'user', text: betaText, time: new Date().toISOString() };
   chat.update({ messages: [matching] });
   await showIssues();
   await issue('BETA').getByRole('button', { name: 'Check history', exact: true }).click();
-  await page.locator('#messages').getByText('Beta may be delivered', { exact: true }).waitFor();
+  await page.locator('#messages').getByText('This line belongs to the original message.').waitFor();
   await toast.waitFor({ state: 'hidden' });
   assert.equal(await input.inputValue(), '');
   assert.equal(requests.length, 4);
@@ -467,3 +589,165 @@ browserTest('math survives submission and a live history refresh', { timeout: 30
   chat.update({ messages: [{ id: 1, role: 'assistant', text: String.raw`Live \(x^2\)`, time: '2026-12-16T12:00:00Z' }] });
   await chat.page.locator('#messages .katex').waitFor({ timeout: 12000 });
 });
+
+async function scanQR(page, image) {
+  await image.evaluate(async (element) => {
+    await element.decode();
+    // A newly appended batch may still be scrolling to its last message.
+    // Center the code in the transcript before sampling the visible pixels.
+    if (element.closest('#messages')) {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      element.scrollIntoView({ block: 'center', behavior: 'instant' });
+    }
+  });
+  const screenshot = await image.screenshot({ animations: 'disabled' });
+  const { width, height, rgba } = await page.evaluate(async (base64) => {
+    const png = Uint8Array.fromBase64(base64);
+    const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }));
+    const { width, height } = bitmap;
+    const context = new OffscreenCanvas(width, height).getContext('2d');
+    context.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    const pixels = context.getImageData(0, 0, width, height).data;
+    return { width, height, rgba: new Uint8Array(pixels.buffer).toBase64() };
+  }, screenshot.toString('base64'));
+  assert.ok(Math.abs(width - height) <= 1);
+  const pixels = Uint8ClampedArray.from(Buffer.from(rgba, 'base64'));
+  assert.equal(jsQR(pixels, width, height, { inversionAttempts: 'dontInvert' })?.data,
+    'https://qr.example.invalid/workbench/fixture?ref=local%3Cscript%3E');
+  // The 37-module fixture is rendered with four white modules on each side.
+  // A fractional CSS position can include an extra background pixel at the edge of the capture.
+  const quiet = Math.floor(Math.min(width, height) * 4 / 45) - 2;
+  for (let x = 2; x < width - 2; x++) {
+    for (const y of [quiet, height - quiet - 1]) assert.equal(pixels[(y * width + x) * 4], 255);
+  }
+  for (let y = 2; y < height - 2; y++) {
+    for (const x of [quiet, width - quiet - 1]) assert.equal(pixels[(y * width + x) * 4], 255);
+  }
+}
+
+for (const mobile of [false, true]) {
+  browserTest((mobile ? 'mobile' : 'desktop') + ' chat QR decodes from history and new messages', { timeout: 45_000 }, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'wb-chat-qr-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const filename = join(directory, 'fixture.jsonl');
+    const thread = '01944000-1111-7777-aaaa-555555555555';
+    const history = new History(directory, join(directory, 'images'));
+    const terminal = await readFile(new URL('fixtures/chat-qr-utf8.txt', import.meta.url), 'utf8');
+    const markdown = 'Scan the fixed fixture\n\n[Nearby link](https://unrelated.example.invalid/elsewhere)\n\n```text\n' + terminal + '```';
+    const row = (text) => JSON.stringify({ timestamp: '2026-12-16T12:00:00Z', type: 'response_item',
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } }) + '\n';
+    await writeFile(filename, JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n' + row(markdown));
+
+    const colorScheme = mobile ? 'dark' : 'light';
+    const chat = await fixture(t, mobile, [agent('alpha', thread, { kind: 'codex' })], {
+      colorScheme, history: ({ thread, before }) => history.page(thread, before, { filename, format: 'codex' }),
+    });
+    const { page } = chat;
+    const external = [];
+    await page.route('https://**', (route) => {
+      external.push(route.request().url());
+      return route.abort();
+    });
+    await chat.open('ALPHA');
+    await page.locator('html[data-theme="' + colorScheme + '"]').waitFor();
+    const transcript = page.locator('#messages');
+    const recorded = transcript.locator('article.message').filter({ hasText: 'Scan the fixed fixture' });
+    const picture = recorded.getByRole('img', { name: 'QR code', exact: true });
+    await scanQR(page, picture);
+    const original = recorded.getByText('View original QR text', { exact: true });
+    if (mobile) await original.tap(); else await original.press('Enter');
+    assert.equal(await recorded.locator('details[open] code').textContent(), terminal);
+    if (mobile) await original.tap(); else await original.press('Enter');
+
+    const zoom = recorded.getByRole('button', { name: 'Enlarge QR code', exact: true });
+    if (mobile) await zoom.tap(); else await zoom.click();
+    const viewer = page.getByRole('dialog', { name: 'QR code', exact: true });
+    await viewer.waitFor();
+    const scale = viewer.locator('.image-viewer-scale');
+    const fitted = await scale.textContent();
+    await viewer.getByRole('button', { name: 'Zoom in', exact: true }).click();
+    await page.waitForFunction((fit) => document.querySelector('.image-viewer-scale').value !== fit, fitted);
+    await viewer.getByRole('button', { name: 'Fit to view', exact: true }).click();
+    await page.waitForFunction((fit) => document.querySelector('.image-viewer-scale').value === fit, fitted);
+    await scanQR(page, viewer.getByRole('img', { name: 'QR code', exact: true }));
+    await viewer.getByRole('button', { name: 'Close image viewer' }).click();
+    await viewer.waitFor({ state: 'hidden' });
+
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    const heading = recorded.getByText('Scan the fixed fixture', { exact: true });
+    const copy = page.getByRole('button', { name: 'Copy Markdown', exact: true });
+    if (mobile) {
+      await heading.scrollIntoViewIfNeeded();
+      const { x, y, width, height } = await heading.boundingBox();
+      const device = await page.context().newCDPSession(page);
+      await device.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + width / 2, y: y + height / 2 }] });
+      try { await copy.waitFor(); }
+      finally {
+        await device.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await device.detach();
+      }
+      await copy.tap();
+    } else {
+      await heading.click({ button: 'right' });
+      await copy.click();
+    }
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), markdown);
+
+    const code = 'const terminal = `\n' + terminal + '`;\n';
+    const truncated = terminal.split('\n').slice(0, -2).join('\n') + '\n';
+    const fresh = row('New QR message\n\n' + terminal) + row('JavaScript example\n\n```js\n' + code + '```')
+      + row('Truncated QR\n\n```text\n' + truncated + '```');
+    // The provider can still be writing a rollout record during a history poll.
+    await appendFile(filename, fresh.slice(0, 100));
+    await page.waitForResponse((response) => new URL(response.url()).pathname === '/api/history' && response.ok());
+    assert.equal(await transcript.getByText('New QR message', { exact: true }).count(), 0);
+    await appendFile(filename, fresh.slice(100));
+    const latest = transcript.locator('article.message').filter({ hasText: 'New QR message' });
+    assert.equal(await transcript.locator('pre code.language-js').textContent(), code);
+    assert.equal(await transcript.locator('pre code.language-text').last().textContent(), truncated);
+    await scanQR(page, latest.getByRole('img', { name: 'QR code', exact: true }));
+    assert.deepEqual(external, []);
+  });
+}
+
+for (const mobile of [false, true]) {
+  const width = mobile ? 'mobile' : 'desktop';
+  browserTest(width + ' shows the last observed route independently of configured model', { timeout: 30000 }, async (t) => {
+    const chat = await fixture(t, mobile, [agent('alpha', 'one', { chatFeatures: { model: true } })]);
+    chat.update({ lastRoute: { provider: 'astergate', served: 'actual-astra', requested: 'requested-sol', time: Date.now() } });
+    await chat.open('ALPHA');
+    const { page } = chat;
+    await page.locator('#chat-settings').click();
+    const note = page.locator('.model-route');
+    await note.waitFor();
+    assert.match(await note.innerText(), /astergate.*actual-astra.*requested-sol/s);
+    assert.equal(await page.locator('#chat-settings-label').textContent(), 'current');
+    assert.equal(await note.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+    if (process.env.ROUTE_EVIDENCE) await page.screenshot({path: join(process.env.ROUTE_EVIDENCE, width + '.png')});
+  });
+
+  browserTest(width + ' retains the draft when the same thread moves and reviews changed settings before sending', { timeout: 30000 }, async (t) => {
+    const original = agent('alpha', 'same-thread', { chatFeatures: { model: true } });
+    const chat = await fixture(t, mobile, [original]);
+    const { page, input, send } = chat;
+    await chat.open('ALPHA');
+    await page.locator('#chat-settings-label').getByText('current').waitFor();
+    await input.fill('Unsent browser draft');
+    const replacement = { ...original, pane: { ...original.pane, key: '1.2.7.8' } };
+    chat.update({ agents: [replacement], modelForThread: () => 'replacement' });
+    await page.locator('#chat').waitFor({ state: 'hidden' });
+    await chat.open('ALPHA');
+    await page.locator('#chat-settings-label').getByText('replacement').waitFor();
+    assert.equal(await input.inputValue(), 'Unsent browser draft');
+    await send.click();
+    await page.getByText('Review restored settings', {exact:true}).waitFor();
+    assert.deepEqual(chat.requests, []);
+    await page.getByRole('button', {name:'Keep editing'}).click();
+    assert.equal(await input.inputValue(), 'Unsent browser draft');
+    const pending = chat.hold(prompt);
+    await send.click();
+    assert.equal((await pending.started).pane, replacement.pane.key);
+    pending.resolve();
+  });
+}

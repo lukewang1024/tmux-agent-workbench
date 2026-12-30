@@ -1,9 +1,14 @@
-const selector = 'button, [role="button"], [data-tooltip], [data-tooltip-overflow]';
+import { media } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
+const selector = 'button, [role="button"], [data-tooltip], [data-tooltip-overflow], [data-tooltip-ref]';
 const hoverDelay = 120;
 const gap = 6;
 const inset = 8;
 
 function cleanLabel(text) { return text.trim().replace(/\s+/g, ' '); }
+
+function tooltipReference(owner) {
+  return owner.dataset.tooltipRef ? document.getElementById(owner.dataset.tooltipRef) : null;
+}
 
 function clippedLabels(owner) {
   const selector = owner.dataset.tooltipOverflow;
@@ -18,7 +23,7 @@ function tooltipLabel(owner) {
   const text = owner.innerText || '';
   const visible = new Set([cleanLabel(text), ...text.split('\n').map(cleanLabel)]);
   const clipped = clippedLabels(owner);
-  const explicit = owner.dataset.tooltip;
+  const explicit = owner.dataset.tooltip ?? tooltipReference(owner)?.textContent;
   if (explicit !== undefined) {
     const details = explicit.split('\n').map(cleanLabel).filter((part) => part && !visible.has(part));
     return [...new Set([...clipped, ...details])].join('\n');
@@ -31,7 +36,7 @@ function tooltipLabel(owner) {
 }
 
 export function mountTooltips() {
-  const hover = matchMedia('(hover: hover) and (pointer: fine)');
+  const hover = matchMedia(media.mouse);
   const tooltip = document.createElement('div');
   tooltip.id = 'workbench-tooltip';
   tooltip.className = 'tooltip';
@@ -40,8 +45,15 @@ export function mountTooltips() {
   let owner;
   let timer;
   let described;
-  const observer = new MutationObserver(() => {
-    if (owner && !owner.getClientRects().length) hide();
+  const observer = new MutationObserver((records) => {
+    if (!owner) return;
+    if (!owner.getClientRects().length) return hide();
+    if (records.some(({ target, attributeName }) => target === owner && attributeName === 'data-tooltip')
+        && tooltip.matches(':popover-open')) show(owner);
+    const reference = tooltipReference(owner);
+    if (reference && tooltip.matches(':popover-open') && records.some(({ target }) => reference.contains(target))) {
+      show(owner);
+    }
   });
   const find = (target) => {
     if (target instanceof Node && tooltip.contains(target)) return owner;
@@ -66,10 +78,10 @@ export function mountTooltips() {
     const label = tooltipLabel(target);
     if (!label || !target.getClientRects().length || getComputedStyle(target).visibility !== 'visible') return hide();
     const surface = target.closest('dialog[open], :popover-open') || document.body;
-    surface.append(tooltip);
+    if (tooltip.parentElement !== surface) surface.append(tooltip);
     tooltip.toggleAttribute('data-wide', target.hasAttribute('data-tooltip-wide'));
     tooltip.textContent = label;
-    tooltip.showPopover();
+    if (!tooltip.matches(':popover-open')) tooltip.showPopover();
     const anchor = target.getBoundingClientRect();
     const { width, height } = tooltip.getBoundingClientRect();
     const left = Math.max(inset, Math.min((anchor.left + anchor.right - width) / 2, innerWidth - width - inset));
@@ -93,7 +105,7 @@ export function mountTooltips() {
     hide();
     if (!target) return;
     owner = target;
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-tooltip', 'hidden'] });
     timer = setTimeout(() => show(target), delay);
   }
 
@@ -108,12 +120,33 @@ export function mountTooltips() {
     timer = setTimeout(hide, 90);
   });
   document.addEventListener('focusin', (event) => {
-    if (event.target.matches(':focus-visible')) request(find(event.target), 0);
+    if (!event.target.matches(':focus-visible')) return;
+    const target = find(event.target);
+    request(target, target?.hasAttribute('data-tooltip-ref') ? hoverDelay : 0);
   });
   document.addEventListener('focusout', (event) => { if (event.target === owner) hide(); });
-  document.addEventListener('pointerdown', hide, true);
-  document.addEventListener('scroll', hide, true);
-  document.addEventListener('keydown', (event) => { if (event.key === 'Escape') hide(); }, true);
+  document.addEventListener('pointerdown', (event) => {
+    if ((!hover.matches || event.pointerType === 'touch') && owner?.hasAttribute('data-tooltip-touch')
+        && find(event.target) === owner) return;
+    hide();
+  }, true);
+  document.addEventListener('click', (event) => {
+    if (!event.detail || (hover.matches && event.pointerType !== 'touch') || tooltip.contains(event.target)) return;
+    const target = find(event.target);
+    if (!target?.hasAttribute('data-tooltip-touch')) return;
+    if (owner === target && tooltip.matches(':popover-open')) hide();
+    else request(target, 0);
+  });
+  document.addEventListener('scroll', () => {
+    // Focus and pointer targeting can scroll an informational trigger into view.
+    if (owner?.hasAttribute('data-tooltip-ref') && !tooltip.matches(':popover-open')) return;
+    hide();
+  }, true);
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (owner?.hasAttribute('data-tooltip-ref') && tooltip.matches(':popover-open')) event.preventDefault();
+    hide();
+  }, true);
   window.addEventListener('resize', hide);
   hover.addEventListener('change', hide);
   return hide;

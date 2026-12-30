@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createChangelog } from '../changelog.mjs';
+
+test('changelog compares verified source history and fails closed on unknown revisions', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'workbench-release-history-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', directory, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+  const commit = async (title) => { await writeFile(join(directory, 'file'), title); git('add', 'file'); git('commit', '-qm', title); return git('rev-parse', 'HEAD'); };
+  const first = await commit('Initial'); await commit('Improve layout'); const last = await commit('Fix input');
+  const history = await createChangelog({ root: directory });
+  assert.equal(history.revision, last);
+  assert.deepEqual((await history.recent()).map((item) => item.title), ['Initial', 'Improve layout', 'Fix input']);
+  assert.deepEqual((await history.compare(first)).map((item) => item.title), ['Improve layout', 'Fix input']);
+  assert.deepEqual(await history.compare(last), []);
+  assert.equal(await history.compare('bad'), null);
+  assert.equal(await history.compare('0'.repeat(40)), null);
+  await writeFile(join(directory, 'file'), 'uncommitted');
+  assert.equal((await createChangelog({ root: directory })).revision, null);
+  const staged = join(directory, 'stage'); await import('node:fs/promises').then(({ mkdir }) => mkdir(staged));
+  await writeFile(join(staged, 'source-commit'), last);
+  assert.equal((await createChangelog({ root: staged, repository: directory })).revision, last);
+  await writeFile(join(staged, '.source-revision'), first);
+  assert.equal((await createChangelog({ root: staged, repository: directory })).revision, null);
+  await writeFile(join(staged, '.source-revision'), last);
+  assert.equal(await (await createChangelog({ root: staged, repository: join(directory, 'missing') })).compare(first), null);
+});

@@ -4,7 +4,9 @@ const interval = 60_000;
 
 export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite }) {
   const refresh = dialog.querySelector('#usage-refresh');
+  const codexHeading = dialog.querySelector('#usage-codex-heading');
   const target = dialog.querySelector('#usage-windows');
+  const usage = target.closest('.usage');
   const note = dialog.querySelector('#usage-note');
   const providers = dialog.querySelector('#usage-providers');
   const percentage = new Intl.NumberFormat(language, { style: 'percent' });
@@ -23,11 +25,24 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
     return reason ? ' · ' + t(reasons[reason] || 'usageProviderFailed') : '';
   };
 
+  function setSample(heading, text) {
+    const description = document.getElementById(heading.dataset.tooltipRef);
+    if (description.textContent !== text) description.textContent = text;
+    heading.tabIndex = text ? 0 : -1;
+  }
+
+  function sampleText(result, key) {
+    return t(key, { date: new Date(result.updated_at * 1_000).toLocaleString(language) });
+  }
+
   function status(result, failed = false) {
-    const date = new Date(result.updated_at * 1_000).toLocaleString(language);
-    const key = failed || result.refresh_failed ? 'usageRefreshFailed' : result.reset_expired ? 'usageResetExpired' : result.stale ? 'usageStaleAt' : 'usageUpdatedAt';
-    note.textContent = t(key, { date });
-    if (failed || result.refresh_failed) note.textContent += failureText(result.failure_reason);
+    const refreshFailed = failed || result.refresh_failed;
+    const tooltip = refreshFailed ? 'usageRefreshFailed'
+      : result.reset_expired ? 'usageResetExpired' : result.stale ? 'usageStaleAt' : 'usageUpdatedAt';
+    const reason = refreshFailed ? failureText(result.failure_reason) : '';
+    setSample(codexHeading, sampleText(result, tooltip) + reason);
+    note.textContent = refreshFailed ? t('usageProviderFailed') + reason
+      : result.reset_expired ? t('usageResetExpiredHelp') : result.stale ? t('usageSampleStale') : '';
   }
 
   function compactName(name) {
@@ -43,33 +58,41 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
   function quotaRow(name, shortName, remaining, resetsAt) {
     const timestamp = Number.isFinite(resetsAt) && resetsAt > 0 ? new Date(resetsAt * 1000) : null;
     const hasReset = timestamp && Number.isFinite(timestamp.getTime());
-    const expandable = hasReset || shortName !== name;
-    const row = make(expandable ? 'details' : 'div', 'quota-row');
-    const line = make(expandable ? 'summary' : 'div', 'quota-line');
+    const row = make('div', 'quota-row');
     const label = make('span', 'quota-label', shortName);
-    if (shortName !== name) {
-      label.setAttribute('aria-hidden', 'true');
-      line.append(label, make('span', 'sr-only', name));
-    } else line.append(label);
+    if (shortName === name) label.dataset.tooltipOverflow = '';
+    else label.dataset.tooltip = name;
+    label.setAttribute('data-tooltip-touch', '');
     const meter = make('meter'); meter.max = 100; meter.value = remaining;
     meter.setAttribute('aria-label', t('quotaMeter', { window: name }));
     const text = percentage.format(remaining / 100);
     meter.setAttribute('aria-valuetext', t('quotaRemaining', { percent: text }));
     const value = make('strong', 'quota-value', text);
     value.setAttribute('aria-label', t('quotaRemaining', { percent: text }));
-    const reset = make(hasReset ? 'time' : 'span', 'quota-reset', hasReset ? shortDate.format(timestamp) : '—');
+    const reset = make(hasReset ? 'time' : 'span', 'quota-reset', hasReset ? shortDate.format(timestamp) : '');
     if (hasReset) {
       reset.dateTime = timestamp.toISOString();
       reset.setAttribute('aria-label', t('quotaReset', { date: fullDate.format(timestamp) }));
-    } else reset.setAttribute('aria-label', t('usageResetUnknown'));
-    line.append(meter, value, reset); row.append(line);
-    if (expandable) {
-      const expanded = make('div', 'quota-detail');
-      if (shortName !== name) expanded.append(make('span', '', name));
-      expanded.append(make('span', '', hasReset ? t('quotaReset', { date: fullDate.format(timestamp) }) : t('usageResetUnknown')));
-      row.append(expanded);
+      reset.setAttribute('data-tooltip-touch', '');
+    } else {
+      const dash = make('span', '', '—');
+      dash.setAttribute('aria-hidden', 'true');
+      reset.append(dash, make('span', 'sr-only', t('usageResetUnknown')));
     }
+    row.append(label, meter, value, reset);
     return row;
+  }
+
+  function syncQuotaTooltips(container) {
+    for (const field of container.querySelectorAll('.quota-label, time.quota-reset')) {
+      const truncated = field.scrollWidth > field.clientWidth;
+      if (field.localName === 'time') {
+        if (truncated) field.dataset.tooltip = field.getAttribute('aria-label');
+        else delete field.dataset.tooltip;
+      }
+      if (truncated || field.dataset.tooltip) field.tabIndex = 0;
+      else field.removeAttribute('tabindex');
+    }
   }
 
   function paint(result) {
@@ -101,6 +124,7 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
           : t('usageMinutesShort', { count: count.format(minutes) });
       return quotaRow(title, shortName, remaining, window.resets_at);
     }));
+    syncQuotaTooltips(target);
     status(result);
   }
 
@@ -115,14 +139,17 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
     latest = undefined;
     target.replaceChildren();
     note.textContent = '';
+    setSample(codexHeading, '');
     for (const provider of ['agy', 'traex']) paintProvider(provider, { reason: 'not_sampled' });
   }
 
   function paintProvider(provider, result) {
     const section = providers.querySelector(`[data-provider="${provider}"]`);
+    const heading = section.querySelector('h4');
     const body = section.querySelector('.usage-provider-body');
     body.replaceChildren();
     if (result?.status !== 'ok' || !Array.isArray(result.windows) || !Number.isFinite(result.updated_at)) {
+      setSample(heading, '');
       const reasons = { not_installed: 'usageNotInstalled', unsupported: 'usageUnsupported', not_signed_in: 'usageNotSignedIn', timeout: 'usageTimeout', no_quota: 'usageNoQuota', authentication_or_upstream: 'usageAuthOrUpstream', not_sampled: 'usageNotSampled', invalid_response: 'usageInvalidResponse' };
       body.append(make('p', 'quota-note', t(reasons[result?.reason] || 'usageProviderFailed')));
       return;
@@ -134,13 +161,22 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
       grid.append(quotaRow(name, compactName(name), item.remaining, item.resets_at));
     }
     body.append(grid);
-    body.append(make('p', 'quota-note', t(result.stale ? 'usageResetExpired' : 'usageUpdatedAt', { date: new Date(result.updated_at * 1000).toLocaleString(language) })));
+    syncQuotaTooltips(grid);
+    setSample(heading, sampleText(result, result.stale ? 'usageResetExpired' : 'usageUpdatedAt'));
     if (result.stale) body.append(make('p', 'quota-note', t('usageResetExpiredHelp')));
   }
 
   for (const [provider, title] of [['agy', 'AGY'], ['traex', 'TraeX']]) {
     const section = make('section', 'usage-extra'); section.dataset.provider = provider;
-    section.append(make('h4', '', title), make('div', 'usage-provider-body'));
+    const heading = make('h4', 'usage-sample-title', title);
+    const sample = make('span');
+    sample.id = 'usage-' + provider + '-sample';
+    sample.hidden = true;
+    heading.tabIndex = -1;
+    heading.dataset.tooltipRef = sample.id;
+    heading.setAttribute('data-tooltip-touch', '');
+    heading.setAttribute('aria-describedby', sample.id);
+    section.append(heading, make('div', 'usage-provider-body'), sample);
     providers.append(section);
   }
 
@@ -204,6 +240,7 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
   }
 
   refresh.addEventListener('click', () => void load(true));
+  new ResizeObserver(() => syncQuotaTooltips(usage)).observe(usage);
   dialog.addEventListener('close', () => { if (!dialog.open) cancel(); });
   document.addEventListener('visibilitychange', update);
   return {

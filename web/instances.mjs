@@ -1,3 +1,4 @@
+import { readJson } from './state.mjs';
 import { createServer } from 'node:net';
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -168,7 +169,7 @@ export async function listInstances(directory = configDirectory()) {
       const config = JSON.parse(await readFile(join(directory, entry.name), 'utf8'));
       if (config.version === 1 && typeof config.instance === 'string' && typeof config.appName === 'string') {
         let brand;
-        try { brand = JSON.parse(await readFile(join(config.state, 'app-branding.json'), 'utf8')); }
+        try { brand = readJson(join(config.state, 'app-branding.json')); }
         catch (error) { if (error.code !== 'ENOENT') throw error; }
         instances.push({ instance: config.instance, purpose: config.purpose, appName: brand?.name || config.appName,
           profile: brand?.profile || config.profile, color: brand?.color || config.color, listen: config.listen,

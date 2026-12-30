@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { loadLaunchCatalog, modelCatalogCache, readTraeConversationModels } from '../launch-adapters.mjs';
+import { antigravityModelChoices } from '../public/antigravity-models.js';
 import { LocalNode } from '../tmux.mjs';
 import { CoreCapabilities, isUnsupportedNodeOperation } from '../node-compat.mjs';
 import { Failure } from '../state.mjs';
@@ -208,4 +209,40 @@ fi
   assert.deepEqual((await load(options, 'managed')).providers[0].models, expected);
   assert.deepEqual((await load(options, 'managed')).providers[0].models, expected);
   assert.equal((await readFile(attempts, 'utf8')).trim().split('\n').length, 4);
+});
+
+test('a new Agent receives the full goal via stdin independently of the session title', async (t) => {
+  const local = new LocalNode({ socket: '/unused' });
+  t.after(() => local.close());
+  const target = { newSession: 'Check this', role: 'direction' };
+  local.launchProfile = async () => [];
+  const goal = 'Check this: 2.0;\n--profile=example';
+  const calls = [];
+  local.coreCommand = async (args, { input }) => {
+    calls.push({ args, input });
+    return JSON.stringify({ pane: '%5' });
+  };
+  local.panes = async () => [];
+  for (const invalid of [' ', 'a\0b', 5, 'x'.repeat(16385)]) {
+    await assert.rejects(local.launch({ ...target, goal: invalid }), { status: 400 });
+  }
+  await local.launch({ ...target, goal });
+  assert.deepEqual(calls, [{ args: ['direction', 'create', '--name', target.newSession, '--goal-stdin', '--folder', '其他任务'], input: goal }]);
+  await local.launch({ ...target, goal: goal + '\nFix Workbench' });
+  assert.deepEqual(calls[1].args.slice(-2), ['--folder', '工作台']);
+});
+
+test('AGY groups only matching effort suffixes and retains distinct Orchestrators', () => {
+  const rows = [
+    { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+    { id: 'claude-opus-5-5-low', label: 'Claude Opus 5.5 (Low)' },
+    { id: 'orchestrator-neon', label: 'Orchestrator (Neon)' },
+    { id: 'orchestrator-carbon', label: 'Orchestrator (Carbon)' },
+  ];
+  const choices = antigravityModelChoices(rows);
+  assert.deepEqual(choices.map(({ label }) => label), ['Claude Opus 5.5', 'Orchestrator (Neon)', 'Orchestrator (Carbon)']);
+  assert.deepEqual(choices[0].efforts, ['low', 'high']);
+  assert.equal(choices[0].presets.low, rows[1].id);
+  assert.equal(choices[0].defaultEffort, 'high');
+  assert.equal(antigravityModelChoices([...rows, { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' }]).length, 5);
 });

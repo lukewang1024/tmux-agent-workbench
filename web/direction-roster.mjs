@@ -11,6 +11,7 @@ export class DirectionRoster {
   #members;
   #dismissals;
   #hosts;
+  #pendingForceExits = [];
 
   constructor(directory) {
     this.path = join(directory, 'direction-roster.json');
@@ -41,8 +42,8 @@ export class DirectionRoster {
 
   terminated(node, id, at, assignments = []) {
     const member = this.#members.find((member) => member.node === node && identity(member) === id);
-    if (this.#dismissals.some((entry) => entry.node === node && entry.instance
-        && (member ? entry.instance === member.id : entry.id === id))) return null;
+    if (this.#instanceClosures(node).some((entry) =>
+      member ? entry.instance === member.id : entry.id === id)) return null;
     if (member) return member.terminatedAt === at ? member : null;
     const assignment = assignments.find((entry) => entry.executorNode === node
       && entry.executorThread === id && entry.terminatedAt === at);
@@ -147,6 +148,17 @@ export class DirectionRoster {
       && member.thread === agent.thread && member.direction === agent.direction);
   }
 
+  // The close journal owns this intent. Hide the exact record from
+  // concurrent workspace reads while native close is still settling.
+  setPendingForceExits(targets) {
+    this.#pendingForceExits = targets.map(({ node, agent, thread }) => ({ node, instance: agent, id: thread }));
+  }
+
+  #instanceClosures(node) {
+    return [...this.#dismissals, ...this.#pendingForceExits]
+      .filter((entry) => entry.node === node && entry.instance);
+  }
+
   prepareExecutorExit(node, agent) {
     if (!this.#executorInstance(node, agent)) throw new Error('The original Executor history was not recorded.');
     writeJson(this.path, this.#members, { durable: true });
@@ -154,7 +166,8 @@ export class DirectionRoster {
 
   recordExecutorExit(node, agent, terminatedAt) {
     const record = this.#executorInstance(node, agent);
-    if (!record || record.terminatedAt) return false;
+    if (!record) return false;
+    if (record.terminatedAt) return true;
     const members = this.#members.map((member) => member === record ? { ...record, terminatedAt } : member);
     writeJson(this.path, members, { durable: true });
     this.#members = members;
@@ -162,16 +175,20 @@ export class DirectionRoster {
     return true;
   }
 
+  executorExited(node, agent) {
+    return Boolean(this.#executorInstance(node, agent)?.terminatedAt);
+  }
+
   #saveDismissals(additions) {
     if (!additions.length) return;
     const updated = [...this.#dismissals, ...additions];
-    writeJson(this.dismissalsPath, updated);
+    writeJson(this.dismissalsPath, updated, { durable: true });
     this.#dismissals = updated;
   }
 
   #terminationView(node, records) {
     const dismissals = this.#dismissals.filter((entry) => entry.node === node);
-    const manual = dismissals.filter(({ instance }) => instance);
+    const manual = this.#instanceClosures(node);
     const instances = new Set(manual.map(({ instance }) => instance));
     const identities = new Set(records.map(identity));
     const threads = new Set(manual.filter(({ id }) => !identities.has(id)).map(({ id }) => id));

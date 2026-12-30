@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { Failure, nodeName, readJson, writeJson } from './state.mjs';
 
 export const taskRequestLimit = 16 * 1024;
-const roles = new Set(['inbox', 'retrospective', 'owner', 'worker', 'observer']);
+const roles = new Set(['agent', 'inbox', 'retrospective', 'owner', 'worker', 'observer']);
 const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'queue-follow-up', 'confirmations', 'answer-confirmation',
   'dispatch-target', 'dispatch-owner', 'continue-target', 'continue-fallback', 'executor-profile-capabilities']);
 const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -178,9 +178,20 @@ export class SharedTasks {
       : this.lookup(node).request('kanban-call', input);
   }
 
+  // This entry is only called after the Web passkey and node grants are checked.
+  // Connector requests cannot supply a user role through taskBridgeRequest.
+  routeAsUser(title, direction, command) {
+    if (command.command !== 'route') throw new Failure(400, 'Expected a route request.');
+    return this.#run({ mode: 'run', actor: { role: 'user', direction, title }, command });
+  }
+
   async run(input, source, pendingRecovery) {
+    return this.#run(taskBridgeRequest(input, source), pendingRecovery);
+  }
+
+  async #run(call, pendingRecovery) {
     if (pendingRecovery && pendingRecovery.expiresAt <= Date.now()) return;
-    const call = taskBridgeRequest(input, source);
+
     if (call.mode === 'run') {
       const { actor, command } = call;
       const target = targetNode(command.node ?? actor.node);
@@ -201,12 +212,10 @@ export class SharedTasks {
         const { direction, name, session } = await this.#call(target, { mode: 'owner', direction: command.direction });
         call.owner = { direction, name, ...(session && { session }), ...(target && { node: target }) };
       }
-      if (['create', 'intake'].includes(command.command) && actor.role === 'owner' && actor.node && !command.preview) {
-        const { direction, name } = await this.#call(actor.node, { mode: 'owner', direction: actor.direction });
-        call.owner = { direction, name, node: actor.node };
+      if (command.command === 'create' && actor.role !== 'observer' && actor.node && !command.preview) {
         if (command.executor != null) {
           const { thread, title, direction } = await this.#call(actor.node, {
-            mode: 'executor', pane: command.executor, direction: actor.direction,
+            mode: 'executor', pane: command.executor,
           });
           call.executor = { thread, title, direction, node: actor.node };
         }
@@ -215,22 +224,32 @@ export class SharedTasks {
         const { thread, executorDefaults } = await this.#dispatchCheck(actor.node, {
           mode: 'dispatch-owner', direction: actor.direction,
         });
-        if (thread !== actor.thread || !executorDefaults) {
+        if (!thread || !executorDefaults) {
           throw new Failure(409, 'The paired Owner or its Executor defaults could not be verified. Update Workbench on both nodes and retry.');
         }
         call.executor_defaults = executorDefaults;
       };
-      if (actor.node && actor.role === 'owner'
-          && (['delegate', 'reassign', 'continue'].includes(command.command)
-            || command.command === 'create' && command.executor != null)) await ownerDefaults();
+      if (actor.node && actor.role !== 'observer'
+          && (command.command === 'continue')) await ownerDefaults();
+      if (command.command === 'update' && command.state === 'done') {
+if (typeof command.verification !== 'string' || !command.verification.trim()) throw new Failure(400, 'Include verification evidence for done.');
+        const card = await this.local.kanbanCall({ mode: 'run', actor, command: { command: 'show', id: command.id } });
+        const nodes = [actor.node, card.assignee?.node];
+        for (const participant of new Set(nodes.map(targetNode).filter(Boolean))) {
+          const { items } = await this.#call(participant, { mode: 'confirmations', task: command.id });
+          if (!Array.isArray(items) || items.some((item) => !item.skippedAt
+              && (!item.resolution || item.resolution.awaitingDelivery?.length !== 0))) {
+            throw new Failure(409, 'Settle pending confirmations before closing the task.');
+          }
+        }
+      }
       if (command.command === 'reassign') {
         const previous = await this.local.kanbanCall({ mode: 'run', actor, command: { command: 'show', id: command.id } });
-        if (actor.role !== 'owner' || previous.owner?.direction !== actor.direction
-            || (previous.owner.node ?? null) !== (actor.node ?? null) || previous.revision !== command.revision) {
-          throw new Failure(409, 'Only the current Owner can continue the active task. Refresh its card and retry.');
+        if (actor.role === 'observer' || !actor.thread || previous.revision !== command.revision) {
+          throw new Failure(409, 'Refresh the task and verify the calling Agent.');
         }
-        if (previous.executor?.node) {
-          const { items } = await this.#call(previous.executor.node, { mode: 'confirmations', task: command.id });
+        if (previous.assignee?.node) {
+          const { items } = await this.#call(previous.assignee.node, { mode: 'confirmations', task: command.id });
           if (!Array.isArray(items) || items.some((item) => !item.skippedAt
               && (!item.resolution || item.resolution.awaitingDelivery?.length !== 0))) {
             throw new Failure(409, 'Resolve or skip the task’s pending confirmations before changing its Executor.');
@@ -240,7 +259,7 @@ export class SharedTasks {
       }
       if (command.command === 'delegate' || command.command === 'reassign') {
         const { thread, title, direction } = await this.#call(target, {
-          mode: 'executor', pane: command.pane, ...(target === actor.node && actor.direction && { direction: actor.direction }),
+          mode: 'executor', pane: command.pane,
         });
         call.executor = { thread, title, direction, ...(target && { node: target }) };
       }
@@ -290,7 +309,7 @@ export class SharedTasks {
         if (observeTarget) {
           const settings = call.executor_defaults ?? executorDefaults;
           call.dispatch = await this.#dispatchCheck(target, {
-            mode: 'dispatch-target', pane: command.pane, ...(target === actor.node && { direction: actor.direction }),
+            mode: 'dispatch-target', pane: command.pane,
             ...(settings && { resolution: { direction: actor.direction, settings, choice: command } }),
           });
         }

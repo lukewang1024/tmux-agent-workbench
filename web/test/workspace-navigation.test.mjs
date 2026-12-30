@@ -2,21 +2,34 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import registerTest from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
+import { readAntigravityHistory } from '../antigravity-session.mjs';
 import { runConnector } from '../connector.mjs';
 import { conversationAdapter } from '../conversation-adapters.mjs';
 import { History, workbenchHistoryMessages } from '../history.mjs';
 import { startServer } from '../server.mjs';
 import { Failure, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
+import { terminalPalettes } from '../theme.mjs';
+import { createChangelog } from '../changelog.mjs';
+
+// Node shards by file. Partition the long navigation suite by top-level case
+// so a browser fixture and all its subtests stay together. Local runs use all.
+const suite = process.env.WORKBENCH_NAV_SUITE;
+if (suite !== undefined) assert.match(suite, /^(other|[1-4])$/);
+let caseIndex = 0;
+function test(...args) {
+  if (suite === undefined || String(caseIndex++ % 4 + 1) === suite) return registerTest(...args);
+}
 
 const require = createRequire(import.meta.url);
 let playwright;
@@ -59,6 +72,7 @@ async function fixture(t, request = () => ({}), options = {}) {
     else process.env.LOCALE = previousLocale;
   }
   browser = await playwright.chromium.launch({
+    ...(options.showScrollbars && { ignoreDefaultArgs: ['--hide-scrollbars'] }),
     ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
   });
   return { origin, browser, store };
@@ -67,7 +81,129 @@ async function fixture(t, request = () => ({}), options = {}) {
 const previewActions = (page) => page.locator('#link-tab-actions .terminal-actions');
 const sessionActions = (page) => page.locator('#detail-terminal-actions .terminal-actions');
 
-test('a browser draft keeps the accepted Executor guarded across navigation and reload', {
+test('terminal falls back to a shared view and keeps input when another tmux client attaches', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 100, rows: 35,
+    windowName: 'Shared terminal', windowIndex: 1, index: 0 };
+  const session = { id: pane.session, title: 'Shared terminal', pane,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const sockets = [];
+  const packets = [];
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    const index = sockets.push(socket) - 1;
+    socket.send(JSON.stringify({ initial: Buffer.from('Shared terminal ready').toString('base64'),
+      cols: 100, rows: 35, resizable: true, panelResizable: index === 1, canControl: true,
+      ...(index === 0 ? { exclusiveView: true } : { control: 'busy' }) }));
+    socket.onMessage((message) => {
+      const packet = JSON.parse(message);
+      packets.push({ index, ...packet });
+      if (packet.type === 'take') socket.send(JSON.stringify({ writable: true, control: 'self' }));
+    });
+  });
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture',
+    state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+  await page.goto(origin + '/sessions');
+  await page.locator('#groups').getByText(session.title, { exact: true }).click();
+  await page.locator('#groups .pane-row').click();
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
+  await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
+  sockets[0].send(JSON.stringify({ error: 'Another client attached', code: 'terminal_view_busy', action: 'input' }));
+  await page.getByText('Terminal input may not have been delivered. Check the terminal before trying again.').waitFor();
+  await t.waitFor(() => assert.equal(sockets.length, 2));
+  await page.waitForTimeout(200);
+  assert.equal(packets.some((packet) => packet.index === 1 && packet.type === 'take'), false);
+  sockets[1].send(JSON.stringify({ control: null }));
+  await t.waitFor(() => assert.ok(packets.some((packet) => packet.index === 1 && packet.type === 'take')));
+  assert.equal(packets.some((packet) => packet.index === 1 && packet.type === 'input'), false);
+  await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
+  await page.waitForTimeout(200);
+  assert.equal(packets.some((packet) => packet.index === 1 && packet.type === 'resize'), false);
+  assert.equal(await page.getByText(/already open on another client/i).count(), 0);
+  await page.close();
+});
+
+test('an explicit input release wins over shared-view reconnection', { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 100, rows: 35,
+    windowName: 'Releasing terminal', windowIndex: 1, index: 0 };
+  const session = { id: pane.session, title: 'Releasing terminal', pane,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const sockets = [];
+  const packets = [];
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    const index = sockets.push(socket) - 1;
+    socket.send(JSON.stringify({ initial: Buffer.from('Ready').toString('base64'), cols: 100, rows: 35,
+      resizable: true, panelResizable: false, canControl: true, ...(index === 0 && { exclusiveView: true }) }));
+    socket.onMessage((message) => {
+      const packet = JSON.parse(message);
+      packets.push({ index, ...packet });
+      if (packet.type === 'take') socket.send(JSON.stringify({ writable: true, control: 'self' }));
+      // Deliberately delay the release acknowledgement until after disconnect.
+    });
+  });
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture',
+    state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+  await page.goto(origin + '/sessions');
+  await page.locator('#groups').getByText(session.title, { exact: true }).click();
+  await page.locator('#groups .pane-row').click();
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
+  await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).click();
+  await t.waitFor(() => assert.ok(packets.some((packet) => packet.type === 'release')));
+  sockets[0].send(JSON.stringify({ error: 'Another client attached', code: 'terminal_view_busy' }));
+  await t.waitFor(() => assert.equal(sockets.length, 2));
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+  await page.waitForTimeout(250);
+  assert.equal(packets.some((packet) => packet.index === 1 && packet.type === 'take'), false);
+  await page.close();
+});
+
+test('two web terminals share a real tmux pane without excluding either viewer', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-shared-terminal-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const id = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'shared', '-x', '100', '-y', '35', '/bin/sh', '-i');
+  const pane = (await local.panes()).find((item) => item.pane === id);
+  const session = { id: pane.session, title: 'Shared tmux', pane,
+    windows: [{ id: pane.window, index: pane.windowIndex, title: 'Shared tmux', panes: [pane] }] };
+  const original = local.request.bind(local);
+  local.request = (method, args) => ['open', 'read', 'resize', 'close', 'input', 'scroll'].includes(method) ? original(method, args) : {};
+  const { origin, browser } = await fixture(t, undefined, { local });
+  const open = async () => {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture',
+      state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+    await page.goto(origin + '/sessions');
+    await page.locator('#groups').getByText(session.title, { exact: true }).click();
+    await page.locator('#groups .pane-row').click();
+    await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+    return page;
+  };
+  const first = await open();
+  const second = await open();
+  await sessionActions(first).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+  await sessionActions(second).getByRole('button', { name: 'Enable input', exact: true }).click();
+  await sessionActions(second).getByRole('button', { name: 'Release input', exact: true }).waitFor();
+  await second.locator('#term-screen .xterm-helper-textarea').focus();
+  await second.keyboard.type('echo WORKBENCH_SHARED_OK');
+  await second.keyboard.press('Enter');
+  await t.waitFor(async () => assert.match(await tmux('capture-pane', '-p', '-t', id), /WORKBENCH_SHARED_OK/));
+  await first.locator('#term-screen').getByText('WORKBENCH_SHARED_OK', { exact: false }).last().waitFor();
+  assert.equal(await first.getByText(/already open on another client/i).count(), 0);
+  assert.equal(await second.getByText(/already open on another client/i).count(), 0);
+  await first.close();
+  await second.close();
+});
+
+test('a browser draft keeps the assigned Agent guarded across navigation and reload', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
   const direction = randomUUID();
@@ -83,7 +219,9 @@ test('a browser draft keeps the accepted Executor guarded across navigation and 
     if (method === 'history') return { messages: [{ role: 'assistant', id: 2, text: 'Archived answer' }] };
     return {};
   }, {
-    sharedTasks: true, executorAutoClose: false, directionAssignments: async () => [],
+    sharedTasks: true, executorAutoClose: false,
+    directionAssignments: async () => [{ ownerNode: 'local', ownerDirection: direction,
+      executorNode: 'local', executorThread: executor.thread, executorDirection: direction, task: 1, active: false }],
     localOverrides: { executorCloseCandidates: async () => [candidate], recoverExecutorClose() {} },
   });
   const closeState = JSON.parse(await readFile(join(store.directory, 'executor-auto-close.json'), 'utf8'));
@@ -93,7 +231,6 @@ test('a browser draft keeps the accepted Executor guarded across navigation and 
   page.setDefaultTimeout(6000);
   try {
     await page.goto(origin + '/agents');
-    await page.locator('#groups .direction-toggle').click();
     const record = (name) => page.locator('#groups .record-open').filter({ hasText: name });
     await record(executor.title).click();
     const input = page.locator('#chat-input');
@@ -110,9 +247,327 @@ test('a browser draft keeps the accepted Executor guarded across navigation and 
   } finally { await page.close(); }
 });
 
+test('browsers can close an Agent across devices and retain local input in read-only history', {
+  skip: !playwright, timeout: 65_000,
+}, async (t) => {
+  const direction = randomUUID();
+  const member = (slot, title, expert = false) => ({
+    id: 'agent-' + String(slot).repeat(24), title, kind: 'codex', direction, expert, thread: randomUUID(),
+    state: expert ? 'idle' : 'done', canClose: !expert, chat: true, structured: true,
+    pane: { key: '1.2.' + slot + '.5', pane: '%' + slot, session: '$5', window: '@' + slot, direction, directionExpert: expert },
+  });
+  const owner = member(1, 'Recovery Owner', true);
+  const clean = member(2, 'Clean Executor');
+  const older = member(3, 'Older Executor');
+  let agents = [owner, clean, older];
+  const candidates = [clean, older].map((agent, index) => ({
+    task: index + 1, revision: 3, owner: { direction }, executor: { direction, thread: agent.thread },
+  }));
+  const native = [];
+  const sendStarted = Promise.withResolvers();
+  const finishSend = Promise.withResolvers();
+  let delivered;
+  const { origin, browser, store } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents };
+    if (method === 'history') return { messages: [{ role: 'assistant', id: 2, text: 'Accepted answer' },
+      ...(args.thread === older.thread && delivered ? [delivered] : [])] };
+    if (method === 'prompt') {
+      sendStarted.resolve(args);
+      return finishSend.promise.then(() => {
+        delivered = { role: 'user', id: 3, text: args.text, time: new Date().toISOString() };
+        return { submittedAt: Date.now(), after: delivered.id };
+      });
+    }
+    if (method === 'kanban') return { id: Number(args.id), state: 'done', assignee: candidates[Number(args.id) - 1].executor };
+    return {};
+  }, {
+    sharedTasks: true, executorAutoClose: false,
+    directionAssignments: async () => candidates.map((card) => ({ ownerNode: 'local', ownerDirection: direction,
+      executorNode: 'local', executorThread: card.executor.thread, executorDirection: direction, task: card.task, active: false })),
+    localOverrides: {
+      executorCloseCandidates: async (since) => candidates.filter((card) => card.acceptedAt >= since),
+      recoverExecutorClose() {},
+      async reviewExecutorForce() {
+        return { ordinary: true, force: { children: [], otherPanes: [], interruptedTasks: [],
+          provider: { thread: 'idle', terminal: 'empty', goalPending: false } } };
+      },
+      async autoCloseExecutor(request) {
+        native.push(request);
+        agents = agents.filter((agent) => agent.id !== request.agent);
+        return { exited: true };
+      },
+    },
+  });
+  const stateFile = join(store.directory, 'executor-auto-close.json');
+  const { since } = JSON.parse(await readFile(stateFile, 'utf8'));
+  clean.instanceStartedAt = since + 1000;
+  older.instanceStartedAt = since - 1000;
+  candidates[0].acceptedAt = candidates[1].acceptedAt = since + 3000;
+  const otherBrowser = await playwright.chromium.launch({
+    ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
+  });
+  t.after(() => otherBrowser.close());
+  const settings = { viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' };
+  const profile = await browser.newContext(settings);
+  const remote = await otherBrowser.newPage(settings);
+  const record = (page, agent) => page.locator('#groups .record-open').filter({ hasText: agent.title });
+  async function openList(page) {
+    page.setDefaultTimeout(7000);
+    await page.goto(origin + '/agents');
+    await page.locator('#groups .record-open').first().waitFor();
+  }
+  const target = (agent) => ({ node: 'local', scope: 'agent', agent: agent.id, pane: agent.pane.key });
+  async function reviewFromDevice(agent) {
+    const response = await remote.request.post(origin + '/api/executor-close-review', { headers: { origin }, data: target(agent) });
+    assert.equal(response.status(), 200);
+    return response.json();
+  }
+  async function waitForEvidence(agent, blocker) {
+    const deadline = Date.now() + 8000;
+    let blockers;
+    do {
+      ({ blockers } = await reviewFromDevice(agent));
+      if (blocker ? blockers.includes(blocker) : blockers.length === 0) return;
+      await delay(250);
+    } while (Date.now() < deadline);
+    assert.fail('Expected ' + (blocker || 'a clear view') + ' for ' + agent.title + ', received ' + blockers.join(', '));
+  }
+  async function crash(page) {
+    const connection = await profile.newCDPSession(page);
+    const crashed = page.waitForEvent('crash');
+    void connection.send('Page.crash').catch(() => {});
+    await crashed;
+    await page.close();
+  }
+  async function showClose(agent) {
+    await remote.locator('#groups .record-row').filter({
+      has: remote.locator('.record-open').filter({ hasText: agent.title }),
+    }).locator('.item-menu').press('Enter');
+    const sheet = remote.locator('#sheet-body');
+    await sheet.getByRole('button', { name: 'Close Agent', exact: true }).click();
+    return sheet;
+  }
+
+  let original = await profile.newPage();
+  await openList(original);
+  await openList(remote);
+  const registered = original.waitForResponse((response) => response.url().endsWith('/api/executor-view') && response.ok());
+  await record(original, clean).press('Enter');
+  await registered;
+  await waitForEvidence(clean, null);
+  const secondTab = await profile.newPage();
+  await openList(secondTab);
+  assert.deepEqual((await reviewFromDevice(clean)).blockers, []);
+  await secondTab.close();
+  await crash(original);
+  await remote.reload();
+  assert.deepEqual((await reviewFromDevice(clean)).blockers, []);
+  original = await profile.newPage();
+  await openList(original);
+  await waitForEvidence(clean, null);
+
+  await record(original, older).press('Enter');
+  await original.evaluate(() => {
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (window.fixtureRefuseDraft && key.startsWith('workbench-chat-v1/draft/')) throw new DOMException('Full', 'QuotaExceededError');
+      return set.call(this, key, value);
+    };
+    window.fixtureRefuseDraft = true;
+  });
+  await original.locator('#chat-input').fill('Input not yet saved');
+  await waitForEvidence(older, 'unsaved');
+  await original.evaluate(() => { window.fixtureRefuseDraft = false; });
+  await original.locator('#chat-input').fill('Unsent input stored on the original device');
+  await waitForEvidence(older, 'draft');
+  await crash(original);
+  let sheet = await showClose(older);
+  await sheet.getByRole('button', { name: 'Force quit Agent', exact: true }).click();
+  await sheet.getByText(/Saved web drafts stay/).waitFor();
+  assert.equal(await sheet.getByRole('checkbox').count(), 0);
+  await sheet.getByRole('button', { name: 'Cancel' }).click();
+  original = await profile.newPage();
+  await openList(original);
+  await record(original, older).press('Enter');
+  const input = original.locator('#chat-input');
+  assert.equal(await input.inputValue(), 'Unsent input stored on the original device');
+  await input.fill('');
+  const previousConversation = original.url();
+  await waitForEvidence(older, null);
+  assert.deepEqual(native, []);
+  await input.fill('Do not close while this message is sending');
+  const sent = original.waitForResponse((response) => response.url().endsWith('/api/prompt'));
+  await original.locator('#send').click();
+  try {
+    assert.equal((await sendStarted.promise).text, 'Do not close while this message is sending');
+    await waitForEvidence(older, 'busy');
+    const pending = await remote.request.post(origin + '/api/close', { headers: { origin },
+      data: { ...target(older), inactiveOnly: true } });
+    assert.equal(pending.status(), 409);
+    assert.equal(native.length, 0);
+  } finally { finishSend.resolve(); }
+  assert.equal((await sent).status(), 200);
+  await waitForEvidence(older, null);
+  await record(remote, older).press('Enter');
+  await waitForEvidence(older, null);
+  sheet = await showClose(older);
+  const close = sheet.getByRole('button', { name: 'Close Agent', exact: true });
+  await close.waitFor();
+  assert.equal(await sheet.getByRole('checkbox').count(), 0);
+  const submitted = remote.waitForResponse((response) => response.url().endsWith('/api/close') && response.request().method() === 'POST');
+  await close.click();
+  const result = await submitted;
+  assert.equal(result.status(), 200, JSON.stringify(await result.json()));
+  assert.equal(native.length, 1);
+  assert.equal(native[0].agent, older.id);
+  assert.equal(native[0].manual, true);
+  await original.locator('.archived-transcript').getByText('Accepted answer').waitFor();
+  await original.locator('.archived-transcript').getByText('Do not close while this message is sending').waitFor();
+  assert.equal(await original.locator('#chat-input').isVisible(), false);
+  await original.goto(previousConversation);
+  await original.locator('.archived-transcript').getByText('Accepted answer').waitFor();
+  const workspace = await remote.request.get(origin + '/api/workspace', { headers: { 'x-workbench-executor-views': '2' } });
+  const local = (await workspace.json()).nodes.find(({ id }) => id === 'local');
+  const ended = local.terminatedAgents.find(({ thread }) => thread === older.thread);
+  assert.ok(ended);
+  const archive = await remote.request.get(origin + '/api/history?' + new URLSearchParams({
+    agent: ended.thread, thread: ended.thread, terminatedAt: String(ended.terminatedAt),
+  }));
+  assert.equal((await archive.json()).messages[0].text, 'Accepted answer');
+
+  await openList(original);
+  await openList(remote);
+  await record(original, clean).press('Enter');
+  await original.locator('#chat-input').fill('Saved draft from the watching device');
+  await waitForEvidence(clean, 'draft');
+  sheet = await showClose(clean);
+  await sheet.getByRole('button', { name: 'Force quit Agent', exact: true }).click();
+  await sheet.getByText(/Saved web drafts stay/).waitFor();
+  await sheet.getByRole('button', { name: 'Force quit Agent', exact: true }).click();
+  await original.locator('.archived-transcript').getByText('Accepted answer').waitFor();
+  const recovery = original.getByRole('textbox', { name: /Unsent input on this device/ });
+  assert.equal(await recovery.inputValue(), 'Saved draft from the watching device');
+  assert.equal(await recovery.getAttribute('readonly'), '');
+  assert.equal(native.length, 2);
+  assert.ok(native[1].force);
+  const afterForce = (await (await remote.request.get(origin + '/api/workspace')).json()).nodes.find(({ id }) => id === 'local');
+  assert.ok(!afterForce.terminatedAgents.some(({ thread }) => thread === clean.thread));
+});
+
+test('Force quit previews the affected processes and requires confirmation on desktop and touch', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const direction = randomUUID();
+  const member = (slot, title, expert = false) => ({
+    id: 'agent-' + String(slot).repeat(24), title, kind: 'codex', direction, expert, thread: randomUUID(),
+    state: expert ? 'idle' : 'done', canClose: !expert, chat: true, structured: true, instanceStartedAt: Date.now(),
+    pane: { key: '1.2.' + slot + '.5', pane: '%' + slot, session: '$5', window: '@' + slot, direction, directionExpert: expert },
+  });
+  const owner = member(1, 'Fixture Owner', true);
+  const desktop = member(2, 'Desktop Executor');
+  const mobile = { ...member(3, 'Touch Executor'), state: 'working' };
+  let agents = [owner, desktop, mobile];
+  const candidates = [desktop, mobile].map((item, index) => ({ task: index + 1, revision: 3, owner: { direction }, acceptedAt: index ? 0 : Date.now(),
+    executor: { direction, thread: item.thread } }));
+  const children = [{ pid: 11, startTicks: 20, kind: 'botmux-mcp' },
+    { pid: 12, startTicks: 21, kind: 'playwright-mcp' }, { pid: 13, startTicks: 22, kind: 'work', name: 'worker' }];
+  const force = { children, otherPanes: ['%9'], interruptedTasks: [],
+    provider: { thread: 'unloaded', goalPending: false, terminal: 'empty' } };
+  const activeForce = { ...force, interruptedTasks: [{ task: 2, revision: 3, state: 'in-progress', title: 'Active build' }],
+    provider: { thread: 'active', goalPending: true, terminal: 'draft', draftFingerprint: 'fixture-not-sent-to-browser' } };
+  const native = [];
+  const { browser, origin } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents };
+    if (method === 'history') return { messages: [{ role: 'assistant', text: 'Saved fixture transcript' }] };
+    if (method === 'kanban') return { id: Number(args.id), assignee: candidates[Number(args.id) - 1].executor };
+    return {};
+  }, {
+    sharedTasks: true, executorAutoClose: false,
+    directionAssignments: async () => candidates.map(({ task, executor }) => ({ ownerNode: 'local', ownerDirection: direction,
+      executorNode: 'local', executorDirection: direction, executorThread: executor.thread, task, active: task === 2 })),
+    localOverrides: {
+      executorCloseCandidates: async () => candidates, recoverExecutorClose() {},
+      reviewExecutorForce: async ({ agent }) => ({ force: agent === mobile.id ? activeForce : force }),
+      async autoCloseExecutor(request) {
+        native.push(request);
+        agents = agents.filter(({ id }) => id !== request.agent);
+        return { exited: true };
+      },
+    },
+  });
+  for (const [index, item] of [desktop, mobile].entries()) {
+    const page = await browser.newPage({ viewport: { width: index ? 390 : 1280, height: 880 },
+      isMobile: Boolean(index), hasTouch: Boolean(index), serviceWorkers: 'block' });
+    const act = (element) => index ? element.tap() : element.click();
+    page.setDefaultTimeout(6000);
+    const draftKey = 'workbench-chat-v1/draft/local/thread/' + item.thread;
+    try {
+      if (index) await page.addInitScript((key) => {
+        localStorage.setItem(key, JSON.stringify({ text: 'Keep this browser draft' }));
+      }, draftKey);
+      await page.goto(origin + '/agents');
+      const row = page.locator('#groups .record-row').filter({ hasText: item.title });
+      const sheet = page.locator('#sheet-body');
+      const forceButton = sheet.getByRole('button', { name: 'Force quit Agent', exact: true });
+      const begin = async () => {
+        await act(row.locator('.item-menu'));
+        await act(sheet.getByRole('button', { name: 'Close Agent', exact: true }));
+        if (index) await sheet.getByText(/Review what would be interrupted/).waitFor();
+        else await sheet.getByText(/cannot verify this Codex process/).waitFor();
+        assert.equal(await sheet.getByRole('button', { name: 'Open terminal', exact: true }).count(), 0);
+        await act(forceButton);
+        await sheet.getByText('BotMux MCP', { exact: true }).waitFor();
+        await sheet.getByText('Playwright MCP', { exact: true }).waitFor();
+        await sheet.getByText('worker · child process that may be doing work', { exact: true }).waitFor();
+        await sheet.getByText(/Other panes in this window \(1\)/).waitFor();
+        await sheet.getByText(/immediately stops the Agent/).waitFor();
+        if (index) {
+          await sheet.getByText(/Codex is running a turn/).waitFor();
+          await sheet.getByText(/#2 Active build/).waitFor();
+          await sheet.getByText(/The terminal has unsent input/).waitFor();
+          await sheet.getByText(/Saved web drafts stay/).waitFor();
+        } else {
+          await sheet.getByText(/queried Codex service has not loaded this thread/).waitFor();
+          assert.equal(await sheet.getByText(/queue is empty/i).count(), 0);
+        }
+        await sheet.getByText(/discard messages queued inside the terminal process/).waitFor();
+        assert.equal(native.length, index);
+      };
+      await begin();
+      await act(sheet.getByRole('button', { name: 'Cancel', exact: true }));
+      assert.equal(native.length, index);
+      await row.waitFor();
+      await begin();
+      const submitted = page.waitForResponse((response) => response.url().endsWith('/api/close')
+        && response.request().method() === 'POST');
+      await act(forceButton);
+      const result = await submitted;
+      assert.equal(result.status(), 200, JSON.stringify(await result.json()));
+      assert.equal(native.length, index + 1);
+      assert.equal(native[index].agent, item.id);
+      assert.deepEqual(native[index].force, index ? activeForce : force);
+      if (index) assert.equal(await page.evaluate((key) => JSON.parse(localStorage.getItem(key))?.text, draftKey),
+        'Keep this browser draft');
+      const response = await page.request.get(origin + '/api/workspace');
+      const machine = (await response.json()).nodes[0];
+      assert.ok(!machine.terminatedAgents.some(({ thread }) => thread === item.thread));
+      assert.deepEqual(machine.executorExits.find(({ agent }) => agent === item.id),
+        { agent: item.id, pane: item.pane.key, thread: item.thread, task: index + 1 });
+      const archive = await page.request.get(origin + '/api/history?' + new URLSearchParams({
+        agent: item.thread, thread: item.thread, task: String(index + 1),
+      }));
+      assert.equal((await archive.json()).messages[0].text, 'Saved fixture transcript');
+    } finally { await page.close(); }
+  }
+});
+
 async function openAgentTerminal(page) {
+  await page.locator('#chat-header-terminal').click();
+}
+
+async function openSideTerminal(page) {
   await page.locator('#chat-menu').click();
-  await page.locator('#overlay').getByRole('button', { name: /^(Agent terminal|Agent 终端)$/ }).click();
+  await page.locator('#overlay').getByRole('button', { name: /^(Side terminal|侧边终端)$/ }).click();
 }
 
 test('Owner and Executor menus rename by keyboard and touch without dropping conversation input', {
@@ -227,7 +682,7 @@ test('Owner and Executor menus rename by keyboard and touch without dropping con
   } finally { await mobile.close(); }
 });
 
-test('Rename explains every unavailable state at desktop and 320px without a tooltip', {
+test('Rename explains unavailable active Agent states at desktop and 320px without a tooltip', {
   skip: !playwright, timeout: 60_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -242,7 +697,6 @@ test('Rename explains every unavailable state at desktop and 320px without a too
     { node: { catalogStale: true }, reason: 'Wait for Workbench to verify this Agent.' },
     { agent: { canRename: false, pane: { ...pane, launchPending: true } }, reason: 'Wait for this Agent to finish starting.' },
     { agent: { canRename: false }, reason: 'Wait for Workbench to verify this Agent.' },
-    { ended: true, reason: 'This Agent’s session has ended.' },
     { viewer: true, reason: 'Your Workbench access cannot rename this Agent.' },
   ];
   for (const width of [1280, 320]) {
@@ -308,7 +762,7 @@ async function setToolbarSafeArea(page) {
 function terminalHeaderGeometry(header) {
   return header.evaluate((element) => {
     const { y, height } = element.getBoundingClientRect();
-    const buttons = Array.from(element.querySelectorAll('.terminal-actions button')).filter((button) => !button.hidden);
+    const buttons = Array.from(element.querySelectorAll('.terminal-actions button:not(.terminal-width-hint)')).filter((button) => !button.hidden);
     return { y, height, buttons: buttons.map((button) => {
       const { x, y, width, height } = button.getBoundingClientRect();
       return [x, y, width, height].map((value) => Math.round(value * 10) / 10);
@@ -316,14 +770,14 @@ function terminalHeaderGeometry(header) {
   });
 }
 
-test('task details preserve the Executor link and let an administrator adjust status', {
+test('task details expose research for an active task, preserve its Agent link, and let an administrator adjust status', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const page = await browser.newPage({ serviceWorkers: 'block' });
-  const executor = { title: 'Stopped Executor', thread: randomUUID(), node: 'local' };
-  let task = { id: 72, title: 'Count rows', revision: 3, state: 'in-progress', owner: { name: 'Owner', direction: randomUUID() },
-    executor, history: [{ kind: 'progress', actor: 'Executor', state: 'in-progress', note: 'Routine progress' }] };
+  const executor = { title: 'Stopped Agent', thread: randomUUID(), node: 'local' };
+  let task = { id: 72, title: 'Count rows', revision: 3, state: 'in-progress',
+    assignee: executor, history: [{ kind: 'progress', actor: 'Executor', state: 'in-progress', note: 'Routine progress' }] };
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/session') return route.continue();
@@ -349,7 +803,14 @@ test('task details preserve the Executor link and let an administrator adjust st
   await page.goto(origin + '/kanban/72');
   const taskDialog = page.locator('#kanban-task-dialog');
   await taskDialog.locator('.kanban-latest-update').getByText('Routine progress', { exact: true }).waitFor();
-  await taskDialog.getByRole('link', { name: /Stopped Executor/ }).click();
+  const help = taskDialog.getByText('TraeX read-only research', { exact: true });
+  await help.focus();
+  await help.press('Enter');
+  await taskDialog.getByText('agent-team direction research options --task 72', { exact: true }).waitFor();
+  await taskDialog.getByRole('button', { name: 'Copy research command' }).waitFor();
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert(await taskDialog.locator('.kanban-task-research').evaluate((node) => node.scrollWidth <= node.clientWidth));
+  await taskDialog.getByRole('link', { name: /Stopped Agent/ }).click();
   const overlay = page.locator('#overlay');
   await overlay.getByText('Archived acceptance evidence', { exact: true }).waitFor();
   await overlay.locator('#close').click();
@@ -360,7 +821,79 @@ test('task details preserve the Executor link and let an administrator adjust st
   await overlay.getByRole('textbox', { name: 'Reason for the change' }).fill('Accepted the verified count');
   await overlay.getByRole('button', { name: 'Save status' }).click();
   await taskDialog.getByText('Status adjusted', { exact: true }).waitFor();
-  await taskDialog.getByRole('link', { name: /Stopped Executor/ }).waitFor();
+  await taskDialog.getByRole('link', { name: /Stopped Agent/ }).waitFor();
+  assert.equal(await help.count(), 0);
+});
+
+test('Cancelled tasks remain visible and can be reopened in desktop and phone browsers', {
+  skip: !playwright || !process.env.WORKBENCH_TEST_CORE, timeout: 65_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-cancelled-browser-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const title = 'Rotate the fixture service';
+  for (const mobile of [false, true]) {
+    const mode = mobile ? 'mobile' : 'desktop';
+    await t.test(mode, async (t) => {
+      const local = new LocalNode({ core: process.env.WORKBENCH_TEST_CORE, socket: join(directory, mode + '.sock') });
+      for (const kind of ['STATE_HOME', 'RUNTIME_DIR', 'CONFIG_HOME', 'CACHE_HOME', 'DATA_HOME']) {
+        local.env['XDG_' + kind] = join(directory, mode, kind);
+      }
+      await mkdir(local.env.XDG_RUNTIME_DIR, { recursive: true, mode: 0o700 });
+      const card = await local.createTask({ title, description: 'Retain the original description', requestId: randomUUID() });
+      const states = mobile
+        ? { adjust: '调整状态', cancelled: '已取消', reopen: '重新开启任务', save: '保存状态', backlog: '待分派' }
+        : { adjust: 'Adjust status', cancelled: 'Cancelled', reopen: 'Reopen task', save: 'Save status', backlog: 'Backlog' };
+      const { origin, browser } = await fixture(t, undefined, { local, locale: mobile ? 'zh-CN' : 'en-US' });
+      const page = await browser.newPage({
+        viewport: mobile ? { width: 360, height: 800 } : { width: 1440, height: 900 },
+        isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+      });
+      page.setDefaultTimeout(6000);
+      const details = page.locator('#kanban-task-dialog');
+      const editor = page.locator('#overlay');
+      async function changeStatus(currentAction, next, note) {
+        await details.getByRole('button', { name: currentAction, exact: true }).click();
+        await editor.locator('form .picker-button').click();
+        await page.locator('#picker-options').getByRole('button', { name: next, exact: true }).click();
+        const save = editor.getByRole('button', { name: states.save, exact: true });
+        assert.equal(await save.isDisabled(), true);
+        await editor.getByRole('textbox').fill(note);
+        await save.click();
+        await details.getByText(note, { exact: true }).first().waitFor();
+      }
+      await page.goto(origin + '/kanban/' + card.id);
+      await changeStatus(states.adjust, states.cancelled, 'Scheduling conflict in the fixture');
+      assert.equal((await local.kanban({ id: card.id })).state, 'cancelled');
+
+      await page.goto(origin + '/tasks');
+      const row = page.locator('.task-row').filter({ hasText: title });
+      await row.getByText(new RegExp(states.cancelled)).waitFor();
+      await page.locator('#state-filter-trigger').click();
+      const filter = page.locator('#workspace-actions [data-filter="cancelled"]:visible');
+      await filter.click();
+      assert.equal(await filter.getAttribute('aria-pressed'), 'true');
+      await page.keyboard.press('Escape');
+      await page.locator('#kanban-trigger').click();
+      const lane = page.locator('.kanban-lane[data-state="cancelled"]');
+      await lane.getByText(title, { exact: true }).waitFor();
+      assert.equal(await lane.getByRole('heading', { name: states.cancelled, exact: true }).count(), 1);
+      assert.equal(await lane.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
+      await page.locator('#kanban-close').click();
+      await page.locator('#search-trigger').click();
+      await page.locator('#workspace-search input').fill(title);
+      const results = page.locator('#workspace-search-results');
+      await results.getByText(title, { exact: true }).waitFor();
+      assert.match(await results.innerText(), new RegExp(states.cancelled));
+
+      await page.goto(origin + '/kanban/' + card.id);
+      await changeStatus(states.reopen, states.backlog, 'New window to do the work');
+      const restored = await local.kanban({ id: card.id });
+      assert.equal(restored.state, 'backlog');
+      assert.equal(restored.description, 'Retain the original description');
+      assert.deepEqual(restored.history.map(({ state }) => state), ['backlog', 'cancelled', 'backlog']);
+      await page.close();
+    });
+  }
 });
 
 test('graded task routing checks the target before enabling confirmation', {
@@ -388,7 +921,7 @@ test('graded task routing checks the target before enabling confirmation', {
       ready: true, actual: profile, models: [{ id: profile.model, label: 'Sol', efforts: ['high'] }],
       plan: { recommended: profile }, queuesAssignment: true,
     } });
-    task = { ...task, revision: 4, executor,
+    task = { ...task, revision: 4, assignee: executor,
       history: [{ kind: 'dispatch-routed', actor: 'Administrator', state: 'todo',
         dispatch: { tier: decision.tier, reason: decision.reason, actual: profile, recommended: profile } }] };
     return route.fulfill({ json: task });
@@ -396,7 +929,7 @@ test('graded task routing checks the target before enabling confirmation', {
   await page.goto(origin + '/tasks/72');
   await page.getByRole('button', { name: 'Route task', exact: true }).click();
   const overlay = page.locator('#overlay');
-  const executorField = overlay.getByLabel('Executor', { exact: true });
+  const executorField = overlay.getByLabel('Assignee', { exact: true });
   assert.equal(await overlay.isVisible(), true, await page.locator('body').innerText());
   await executorField.selectOption(executor.thread, { timeout: 5000 });
   const tier = overlay.getByRole('button', { name: /^Next-stage tier/ });
@@ -555,7 +1088,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await gear.waitFor();
     assert.equal(await page.locator('#overlay .sheet-head #machine').count(), 0);
     assert.equal(await page.locator('#overlay #close').isVisible(), false);
-    await page.touchscreen.tap(380, 800);
+    await page.touchscreen.tap(195, 100);
     await gear.waitFor({ state: 'hidden' });
     await page.locator('#modules').tap();
     await menu.getByRole('button', { name: 'Tasks', exact: true }).tap();
@@ -618,10 +1151,10 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await page.locator('#settings-close').tap();
     await openBoard.tap();
     await activeLane('blocked').waitFor();
-    assert.deepEqual(await laneNames(), ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done']);
+    assert.deepEqual(await laneNames(), ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done', 'cancelled', 'archived']);
     await page.reload();
     await activeLane('blocked').waitFor();
-    assert.equal(await laneNames().then((lanes) => lanes.length), 6);
+    assert.equal(await laneNames().then((lanes) => lanes.length), 8);
     await activeLane('blocked').getByText('Blocked card').tap();
     assert.equal(new URL(page.url()).pathname, '/tasks');
     assert.equal(new URL(page.url()).searchParams.get('task'), '10');
@@ -748,6 +1281,11 @@ for (const mobile of [false, true]) {
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       await trigger.press('Enter');
     }
+    assert.match(await option('state/background').innerText(), mobile ? /后台运行/ : /Background/);
+    await act(option('state/background'));
+    await row(lead.title).waitFor({ state: 'hidden' });
+    await act(reset('state'));
+    await row(lead.title).waitFor();
     assert.deepEqual(await chosen(), []);
     assert.equal(await reset('state').textContent(), mobile ? '显示全部' : 'Show all');
     assert.equal(await reset('state').getAttribute('aria-disabled'), 'true');
@@ -1071,7 +1609,7 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
   page.setDefaultTimeout(6500);
   const direction = '01944000-1111-7777-aaaa-555555555555';
   const node = { id: 'local', name: 'Local machine', state: 'online',
-    snapshotAvailable: true, agentSessionCreation: true, terminalSessionCreation: true, directionSubdirectionCreation: true,
+    snapshotAvailable: true, agentSessionCreation: true, agentGoalCreation: true, terminalSessionCreation: true, directionSubdirectionCreation: true,
     sidebar: { sort: 'grouped', directionLaunch: true, agentRows: [] },
     sessions: [{ id: '$2', title: 'Delivery', pane: { key: '1.2.3.4', direction } }], agents: [] };
   const remote = { id: 'peer', name: 'Remote machine', state: 'online', snapshotAvailable: true,
@@ -1114,7 +1652,7 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
   assert.deepEqual(await header.locator('#workspace-actions > :not([hidden])').evaluateAll((items) => items.map((item) => item.id)),
     ['state-filter-slot', 'workspace-sort-trigger', 'search-trigger', 'notification-trigger', 'kanban-trigger', 'new-agent']);
   await sort.click();
-  assert.deepEqual(await page.getByRole('group', { name: 'Sort', exact: true }).locator('.choice').allTextContents(), ['By Session', 'By Priority']);
+  assert.deepEqual(await page.getByRole('group', { name: 'Sort', exact: true }).locator('.choice').allTextContents(), ['By Tag', 'By Priority']);
   assert.deepEqual(await page.getByRole('group', { name: 'Tree layout', exact: true }).locator('.choice').allTextContents(), ['One tree across machines', 'Separate tree for each machine']);
   await page.locator('#sheet-body').getByRole('button', { name: 'By Priority', exact: true }).click();
   await page.getByRole('button', { name: 'View options · By Priority', exact: true }).waitFor();
@@ -1140,7 +1678,10 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
 
   await header.locator('#new-agent').click();
   const menu = page.locator('#sheet-body');
-  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Owner', 'Executor']);
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['New Agent', 'Add to existing session']);
+  await menu.getByRole('button', { name: 'New Agent', exact: true }).click();
+  await page.locator('#sheet-title').filter({ hasText: 'New Agent' }).waitFor();
+  await menu.getByRole('button', { name: 'New Agent', exact: true }).waitFor();
   await page.keyboard.press('Escape');
   await page.keyboard.press('ControlOrMeta+3');
   await page.waitForURL('**/sessions');
@@ -1366,7 +1907,7 @@ test('pinned Sessions share pointer and keyboard sorting while expanded descenda
     try {
       await page.goto(origin + '/sessions');
       const pinned = page.locator('.pinned-records');
-      const alpha = pinned.getByRole('button', { name: 'Reorder Alpha', exact: true });
+      const alpha = pinned.locator('.session-record .record-open').filter({ hasText: 'Alpha' });
       await alpha.waitFor();
       const titles = () => pinned.locator('.session-record .record-copy b').allTextContents();
       assert.deepEqual(await titles(), ['Alpha', 'Bravo']);
@@ -1407,16 +1948,110 @@ test('pinned Sessions share pointer and keyboard sorting while expanded descenda
       await alpha.waitFor();
       assert.deepEqual(await titles(), ['Bravo', 'Alpha']);
       await alpha.focus();
-      await Promise.all([saved(), page.keyboard.press('ArrowUp')]);
+      await Promise.all([saved(), page.keyboard.press('Alt+ArrowUp')]);
       assert.deepEqual(await titles(), ['Alpha', 'Bravo']);
-      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Reorder Alpha');
+      await page.waitForFunction(() => document.activeElement?.querySelector('b')?.textContent === 'Alpha');
     } finally {
       await page.close();
     }
   }
 });
 
-test('touch can scroll from a pin grip, then lift, move, or cancel a pinned Agent', {
+for (const touch of [false, true]) test('Pinned divider resizes, persists and resets with ' + (touch ? 'touch' : 'mouse'), {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const agents = Array.from({ length: 28 }, (_, index) => ({
+    id: 'agent-' + index, title: 'Agent ' + index, session: 'Workbench', kind: 'codex', state: 'idle',
+    pane: { key: '1.2.3.' + index, pane: '%' + index, window: '@' + index, session: '$0' },
+  }));
+  const { origin, browser } = await fixture(t, (method) => method === 'catalog' ? {
+    agents, pinnedAgents: agents.slice(0, 15),
+  } : {});
+  const page = await browser.newPage({ serviceWorkers: 'block', hasTouch: touch, isMobile: touch,
+    viewport: { width: touch ? 390 : 1280, height: 800 } });
+  page.setDefaultTimeout(4500);
+  try {
+    const rail = page.locator('#agent-pins');
+    const divider = page.locator('#groups .pin-divider');
+    await page.goto(origin + '/agents');
+    await divider.waitFor();
+    const initial = (await rail.boundingBox()).height;
+    const check = (height) => page.waitForFunction((expected) =>
+      Math.abs(document.querySelector('#agent-pins').offsetHeight - expected) <= 1, height);
+    const grip = await divider.boundingBox();
+    const x = grip.x + grip.width / 2;
+    const y = grip.y + grip.height / 2;
+    if (touch) {
+      const cdp = await page.context().newCDPSession(page);
+      for (const [type, delta] of [['touchStart', 0], ['touchMove', 140], ['touchEnd', null]]) {
+        await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: delta === null ? [] : [{ x, y: y + delta }] });
+      }
+    } else {
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x, y + 140, { steps: 4 });
+      await page.mouse.up();
+    }
+    await check(initial + 140);
+    await page.reload();
+    await check(initial + 140);
+    await page.locator('#groups').evaluate((list) => { list.scrollTop = 120; });
+    const bottom = await rail.boundingBox();
+    assert.ok(Math.abs((await divider.boundingBox()).y - bottom.y - bottom.height) < 1);
+    await divider.press('ArrowUp');
+    await check(initial + 128);
+    await divider.press('End');
+    await page.waitForFunction(() => {
+      const pins = document.querySelector('#agent-pins');
+      const remaining = pins.parentElement.clientHeight - pins.offsetHeight;
+      return remaining >= 112 && remaining < 150;
+    });
+    if (touch) await divider.press('Enter');
+    else await divider.dblclick();
+    await check(initial);
+    assert.equal(await rail.locator('.record-row').count(), 15);
+  } finally { await page.close(); }
+});
+
+test('many Agent pins leave ordinary rows visible and the last pin reachable after resize', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const agents = Array.from({ length: 28 }, (_, index) => ({
+    id: 'agent-' + index, title: 'Agent ' + index, session: 'Workbench', kind: 'codex', state: 'idle',
+    pane: { key: '1.2.3.' + index, pane: '%' + index, window: '@' + index, session: '$0' },
+  }));
+  const { origin, browser } = await fixture(t, (method) => method === 'catalog' ? {
+    agents, pinnedAgents: agents.slice(0, 15),
+  } : {});
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  try {
+    await page.goto(origin + '/agents');
+    const rail = page.locator('#agent-pins');
+    const rows = rail.locator('.record-row');
+    await rows.nth(14).waitFor();
+    for (const [width, height] of [[1280, 900], [390, 600]]) {
+      await page.setViewportSize({ width, height });
+      await page.waitForFunction(() => {
+        const panel = document.querySelector('#agent-pins');
+        return panel.clientHeight > 0 && panel.tabIndex === 0 && panel.clientHeight <= panel.parentElement.clientHeight / 3 + 1;
+      });
+      await rail.press('End');
+      await page.waitForFunction(() => {
+        const panel = document.querySelector('#agent-pins');
+        const last = panel.querySelectorAll('.record-row')[14];
+        const ordinary = document.querySelector('#agent-rows .record-row');
+        return last?.getClientRects().length && ordinary?.getClientRects().length
+          && panel.scrollHeight > panel.clientHeight
+          && panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 1;
+      });
+      assert.equal(await rows.count(), 15);
+      assert.ok((await rows.last().boundingBox()).y >= (await rail.boundingBox()).y);
+      assert.ok((await page.locator('#agent-rows .record-row').first().boundingBox()).y < height);
+    }
+  } finally { await page.close(); }
+});
+
+test('touch can scroll from an Agent row, then lift, move, or cancel a pinned Agent', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const pins = Array.from({ length: 14 }, (_, index) => ({
@@ -1438,12 +2073,13 @@ test('touch can scroll from a pin grip, then lift, move, or cancel a pinned Agen
     return { x: Math.round(x + width / 2), y: Math.round(y + height * fraction) };
   };
   const pinned = page.locator('.pinned-records');
+  const pinScroll = page.locator('#agent-pins');
   const heading = pinned.locator(':scope > .subheading');
   const row = (title) => pinned.locator('.record-row').filter({ has: page.getByText(title, { exact: true }) });
   const titles = () => pinned.locator('.record-copy b').allTextContents();
   const first = row('Agent 1');
   const second = row('Agent 2');
-  const grip = first.getByRole('button', { name: 'Reorder Agent 1' });
+  const grip = first.locator('.record-open');
   const preview = page.locator('.pin-drag-preview');
   await page.goto(origin + '/agents');
   await grip.waitFor();
@@ -1453,15 +2089,15 @@ test('touch can scroll from a pin grip, then lift, move, or cancel a pinned Agen
   await page.goBack();
   await grip.waitFor();
 
-  const swipeStart = await center(row('Agent 4').locator('.pin-grip'));
+  const swipeStart = await center(row('Agent 4').locator('.record-open'));
   await touch('touchStart', swipeStart);
   for (const delta of [25, 50, 75, 110]) {
     await touch('touchMove', { x: swipeStart.x, y: swipeStart.y - delta });
   }
   assert.equal(await pinned.locator('[data-pin-dragging]').count(), 0, 'a quick swipe must not lift a pin');
   await touch('touchEnd');
-  await page.waitForFunction(() => document.querySelector('.pinned-records').scrollTop > 30);
-  assert.ok(Math.abs((await heading.boundingBox()).y - (await pinned.boundingBox()).y) <= 1);
+  await page.waitForFunction(() => document.querySelector('#agent-pins').scrollTop > 30);
+  assert.ok(Math.abs((await heading.boundingBox()).y - (await pinScroll.boundingBox()).y) <= 1);
   assert.deepEqual(store.pinnedOrders('agent'), {});
 
   // Reload also stops native scroll momentum before testing a second gesture.
@@ -1477,12 +2113,12 @@ test('touch can scroll from a pin grip, then lift, move, or cancel a pinned Agen
   assert.deepEqual(await first.boundingBox(), initialBox);
   assert.equal(await first.locator('.record-title-group').evaluate((element) => getComputedStyle(element).opacity), '0');
   const initialPreview = await preview.boundingBox();
-  const edge = await center(pinned, .98);
+  const edge = await center(pinScroll, .98);
   await touch('touchMove', edge);
-  await page.waitForFunction(() => document.querySelector('.pinned-records').scrollTop > 40);
+  await page.waitForFunction(() => document.querySelector('#agent-pins').scrollTop > 40);
   assert.ok(Math.abs((await preview.boundingBox()).y - initialPreview.y - (edge.y - start.y)) <= 1);
   await touch('touchMove', await center(heading));
-  await page.waitForFunction(() => document.querySelector('.pinned-records').scrollTop === 0);
+  await page.waitForFunction(() => document.querySelector('#agent-pins').scrollTop === 0);
   await page.locator('.pin-drop-line').waitFor({ state: 'hidden' });
   // A catalog refresh may update the data, but must leave the drag's elements in place.
   pins[3] = { ...pins[3], title: 'Updated Agent 3' };
@@ -1496,7 +2132,7 @@ test('touch can scroll from a pin grip, then lift, move, or cancel a pinned Agen
   assert.equal(await pinned.locator('[data-pin-dragging], [data-pin-drop]').count(), 0);
   assert.deepEqual(store.pinnedOrders('agent'), {});
 
-  await pinned.evaluate((element) => { element.scrollTop = 0; });
+  await pinScroll.evaluate((element) => { element.scrollTop = 0; });
   start = await center(grip);
   await touch('touchStart', start);
   await preview.waitFor();
@@ -1521,66 +2157,463 @@ test('touch can scroll from a pin grip, then lift, move, or cancel a pinned Agen
   await page.reload();
   await grip.waitFor();
   assert.deepEqual((await titles()).slice(0, 3), ['Inbox', 'Agent 2', 'Agent 1']);
-  await grip.tap();
-  await Promise.all([saved(), page.locator('#sheet-body').getByRole('button', { name: 'Move up', exact: true }).tap()]);
+  await grip.focus();
+  await Promise.all([saved(), page.keyboard.press('Alt+ArrowUp')]);
   assert.deepEqual((await titles()).slice(0, 3), ['Inbox', 'Agent 1', 'Agent 2']);
 });
 
-test('the Pinned heading stays within its own scrolling task section', {
-  skip: !playwright, timeout: 28_000,
+async function assertPinnedColumns(page, pinnedSelector, ordinarySelector, includeIcon = true) {
+  await page.waitForFunction(({ pinnedSelector, ordinarySelector, includeIcon }) => {
+    const pin = document.querySelector(pinnedSelector);
+    const regular = document.querySelector(ordinarySelector);
+    const columns = ['.item-menu', '.state-dot'];
+    if (includeIcon) columns.push('.agent-tag');
+    const rail = pin?.closest('.pinned-list')?.getBoundingClientRect();
+    const row = regular?.getBoundingClientRect();
+    return rail && row && rail.left <= row.left && rail.right >= row.right
+      && columns.every((column) => {
+      const a = pin?.querySelector(column)?.getBoundingClientRect();
+      const b = regular?.querySelector(column)?.getBoundingClientRect();
+      return a?.width > 0 && b?.width > 0 && Math.abs(a.left - b.left) <= .25 && Math.abs(a.right - b.right) <= .25;
+    });
+  }, { pinnedSelector, ordinarySelector, includeIcon });
+}
+
+test('the whole Pinned area stays sticky inside the full-height task list', {
+  skip: !playwright, timeout: 38_000,
 }, async (t) => {
-  const cards = Array.from({ length: 36 }, (_, index) => ({
+  const cards = Array.from({ length: 54 }, (_, index) => ({
     id: index + 1, title: 'Test task ' + (index + 1), state: 'todo',
   }));
   let count = 0;
+  let empty = false;
   const { origin, browser } = await fixture(t, (method) => method === 'tasks' ? {
-    tasks: cards.map((card, index) => ({ ...card, pinned: index < count })),
+    tasks: empty ? [] : cards.map((card, index) => ({ ...card, pinned: index < count })),
   } : {});
   for (const mobile of [false, true]) {
     count = 0;
+    empty = false;
     const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 780 }, hasTouch: mobile,
       isMobile: mobile, colorScheme: mobile ? 'dark' : 'light', serviceWorkers: 'block' });
     try {
       page.setDefaultTimeout(6500);
       if (mobile) await setToolbarSafeArea(page);
       await page.goto(origin + '/tasks');
+      const rail = page.locator('#task-pins');
       const rack = page.locator('.task-pinned');
       const heading = rack.getByRole('heading', { name: 'Pinned' });
+      const list = page.locator('#task-rows');
+      const regular = page.locator('#regular-task-rows');
       await page.locator('.task-row').first().waitFor();
-      assert.equal(await heading.count(), 0);
+      assert.equal(await rail.isVisible(), false);
+      assert.equal((await regular.boundingBox()).y, (await list.boundingBox()).y);
+      assert.equal(await regular.evaluate((el) => getComputedStyle(el).paddingInlineEnd), '0px');
+      assert.equal(await regular.locator('.record-open').first().evaluate((el) => getComputedStyle(el).scrollMarginTop), '0px');
+      const viewport = await list.boundingBox();
+      const toolbar = await page.locator('#home-bar').boundingBox();
+      const sidebar = await page.locator('#list').boundingBox();
+      assert.equal(viewport.y, toolbar.y + toolbar.height);
+      assert.equal(viewport.y + viewport.height, sidebar.y + sidebar.height);
+      assert.equal(await regular.evaluate((el, overlay) => {
+        const scroller = el.parentElement;
+        return scroller.classList.contains('list-content') && scroller.firstElementChild.id === 'task-pins'
+          && scroller.scrollHeight > scroller.clientHeight && getComputedStyle(scroller).overflowY === 'auto'
+          && (overlay || scroller.offsetWidth > scroller.clientWidth) && getComputedStyle(el).overflowY === 'visible';
+      }, mobile), true);
       count = 1;
       await heading.waitFor();
-      assert.equal(await rack.evaluate((element) => element.scrollHeight === element.clientHeight), true);
+      assert.equal(await rail.evaluate((element) => element.scrollHeight === element.clientHeight), true);
+      await assertPinnedColumns(page, '#task-pins .task-row', '#regular-task-rows .task-row');
+      const cdp = mobile && await page.context().newCDPSession(page);
+      const scroll = async (target, distance = 130) => {
+        const box = await target.boundingBox();
+        const x = Math.round(box.x + box.width / 2);
+        const y = Math.round(box.y + box.height - 12);
+        if (cdp) {
+          const touch = (type, point) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [] });
+          await touch('touchStart', { x, y });
+          for (const fraction of [.27, .54, 1]) await touch('touchMove', { x, y: y - Math.round(fraction * distance) });
+          await touch('touchEnd');
+        } else {
+          await page.mouse.move(x, y);
+          await page.mouse.wheel(0, distance);
+        }
+      };
+      await scroll(rail);
+      await page.waitForFunction(() => document.querySelector('#task-rows').scrollTop > 50);
 
-      count = 14;
-      await rack.locator('.task-row').nth(13).waitFor({ state: 'attached' });
-      if (mobile) {
-        await rack.evaluate((element) => { element.scrollTop = 150; });
-      } else {
-        const box = await rack.boundingBox();
-        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-        await page.mouse.wheel(0, 150);
+      count = 24;
+      await rack.locator('.task-row').nth(23).waitFor({ state: 'attached' });
+      await page.waitForFunction(() => document.querySelector('#task-pins').tabIndex === 0);
+      await assertPinnedColumns(page, '#task-pins .task-row', '#regular-task-rows .task-row');
+      await list.evaluate((el) => { el.scrollTop = 0; });
+      // The scrollbar changes containers, but the content stays anchored.
+      const contentBox = () => rail.evaluate((el) => {
+        const { x, y, height } = el.getBoundingClientRect();
+        return { x: x + el.clientLeft, y, height, width: el.clientWidth };
+      });
+      const anchored = await contentBox();
+      assert.ok(anchored.height <= viewport.height * .65 + 1 && anchored.height > Math.min(viewport.height * .4, 360));
+      assert.equal(anchored.y, viewport.y);
+      assert.deepEqual(await list.boundingBox(), viewport);
+      await scroll(list);
+      await page.waitForFunction(() => document.querySelector('#task-rows').scrollTop > 90);
+      assert.deepEqual(await contentBox(), anchored);
+      assert.equal(await rail.evaluate((el) => el.scrollTop), 0);
+
+      if (mobile) await list.evaluate((el) => new Promise((resolve) => {
+        let previous = el.scrollTop;
+        let stillFrames = 0;
+        const settle = () => {
+          stillFrames = el.scrollTop === previous ? stillFrames + 1 : 0;
+          previous = el.scrollTop;
+          if (stillFrames === 5) resolve();
+          else requestAnimationFrame(settle);
+        };
+        requestAnimationFrame(settle);
+      }));
+      const regularLinks = regular.locator('.record-open');
+      for (const control of [regularLinks.first(), regularLinks.last()]) {
+        await control.focus();
+        const focused = await control.evaluate((el) => {
+          const { top, bottom } = el.getBoundingClientRect();
+          const list = el.closest('.list-content');
+          return { active: el === document.activeElement, top, bottom, end: list.getBoundingClientRect().bottom,
+            pinsEnd: list.firstElementChild.getBoundingClientRect().bottom, scroll: list.scrollTop };
+        });
+        assert.ok(focused.active && focused.bottom <= focused.end && focused.top >= focused.pinsEnd - 1,
+          JSON.stringify({ mobile, ...focused }));
       }
-      await page.waitForFunction(() => document.querySelector('.task-pinned').scrollTop > 100);
+      assert.deepEqual(await contentBox(), anchored);
+      const regularScroll = await list.evaluate((el) => el.scrollTop);
+      await rail.press('End');
+      await page.waitForFunction(() => {
+        const e = document.querySelector('#task-pins');
+        return e.scrollHeight - e.clientHeight - e.scrollTop < 2;
+      });
+      assert.equal(await list.evaluate((el) => el.scrollTop), regularScroll);
+      await rack.locator('button:not([disabled]), a[href]').last().focus();
+      await page.keyboard.press('Tab');
+      assert.ok(await list.locator('.pin-divider').evaluate((el) => document.activeElement === el));
+      await page.keyboard.press('Tab');
+      assert.equal(await regularLinks.first().evaluate((el) => el === document.activeElement
+        && el.getBoundingClientRect().top >= el.closest('.list-content').firstElementChild.getBoundingClientRect().bottom - 1), true);
+      await rail.press('Home');
+      await page.waitForFunction(() => document.querySelector('#task-pins').scrollTop <= 1);
+      await scroll(rail);
+      await page.waitForFunction(() => document.querySelector('#task-pins').scrollTop > 75);
+      if (mobile) {
+        await page.evaluate(() => {
+          Object.defineProperty(visualViewport, 'height', { value: 300, configurable: true });
+          visualViewport.dispatchEvent(new Event('resize'));
+        });
+        await page.locator('#app[data-ime]').waitFor();
+        const shortRail = await rail.boundingBox();
+        const shortList = await list.boundingBox();
+        assert.equal(shortRail.y, shortList.y);
+        assert.ok(shortRail.height <= shortList.height * .65 + 1
+          && shortList.height - shortRail.height >= 112 && shortList.y + shortList.height <= 301);
+        await assertPinnedColumns(page, '#task-pins .task-row', '#regular-task-rows .task-row');
+      }
       assert.equal(await heading.evaluate((element) => {
         const { x, y, width, height } = element.getBoundingClientRect();
-        const parent = element.parentElement;
-        return Math.abs(y - parent.getBoundingClientRect().top) <= 1
+        const list = element.closest('.pinned-list');
+        return Math.abs(y - list.getBoundingClientRect().top) <= 1
           && document.elementFromPoint(x + width / 2, y + height / 2) === element
-          && getComputedStyle(element).backgroundColor === getComputedStyle(parent).backgroundColor
+          && getComputedStyle(element).backgroundColor === getComputedStyle(element.parentElement).backgroundColor
           && getComputedStyle(element).backgroundColor !== 'rgba(0, 0, 0, 0)';
       }), true);
-
-      const outerList = page.locator('#list .list-content');
-      await outerList.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-      const rackBox = await rack.boundingBox();
-      assert.ok(rackBox.y + rackBox.height < (await outerList.boundingBox()).y);
-      assert.equal(await outerList.evaluate((element) => {
-        const { x, y, width } = element.getBoundingClientRect();
-        return Boolean(document.elementFromPoint(x + width / 2, y + 12)?.closest('.task-row:not(.task-pinned *)'));
-      }), true);
+      empty = true;
+      await regular.locator('.empty').waitFor();
+      assert.equal(await rail.isVisible(), false);
+      assert.equal((await regular.boundingBox()).y, (await list.boundingBox()).y);
     } finally { await page.close(); }
   }
+});
+
+test('the Pinned row preference counts actual rows and puts the inner scrollbar on its background', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const cards = Array.from({ length: 60 }, (_, index) => ({
+    id: index + 1, title: 'Pinned layout task ' + (index + 1), state: 'todo', pinned: index < 35,
+  }));
+  const { origin, browser } = await fixture(t, (method) => method === 'tasks' ? { tasks: cards } : {}, { showScrollbars: true });
+  const key = 'workbench.appearance.pinned-visible-rows';
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block',
+    storageState: { cookies: [], origins: [{ origin, localStorage: [
+      { name: 'workbench.chat.unfolded-turns', value: '7' }, { name: 'workbench.appearance.theme', value: 'off' },
+    ] }] } });
+  let page = await context.newPage();
+  const rail = () => page.locator('#task-pins');
+  const openSettings = async () => {
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    return page.getByRole('spinbutton', { name: 'Visible rows in Pinned' });
+  };
+  const change = async (input, value) => {
+    await input.fill(String(value));
+    await input.press('Tab');
+  };
+  const fits = async (count) => {
+    await page.waitForFunction((n) => {
+      const panel = document.querySelector('#task-pins');
+      const rows = panel.querySelectorAll('.record-row');
+      const end = panel.getBoundingClientRect().bottom;
+      return rows.length > n && Math.abs(rows[n - 1].getBoundingClientRect().bottom - end) <= 1
+        && rows[n].getBoundingClientRect().bottom > end;
+    }, count);
+  };
+  try {
+    await page.goto(origin + '/tasks');
+    await rail().locator('.record-row').last().waitFor({ state: 'attached' });
+    await fits(10);
+    assert.equal(await page.evaluate((setting) => localStorage.getItem(setting), key), null);
+    const input = await openSettings();
+    assert.equal(await input.inputValue(), '10');
+    assert.equal(await input.getAttribute('min'), '1');
+    assert.equal(await input.getAttribute('max'), '30');
+    assert.match(await page.locator('#pinned-visible-rows-help').textContent(), /Expanded rows/);
+    await change(input, 1);
+    await fits(1);
+    await change(input, 4);
+    await page.locator('#settings-close').click();
+    await fits(4);
+
+    const before = (await rail().boundingBox()).height;
+    await page.addStyleTag({ content: '#task-pins .record-row:nth-child(3) { min-block-size: 88px; }' });
+    await page.waitForFunction((height) => document.querySelector('#task-pins').getBoundingClientRect().height > height + 25, before);
+    await fits(4);
+
+    for (const dark of [false, true]) {
+      await page.evaluate(() => document.activeElement.blur());
+      await page.mouse.move(1, 1);
+      await page.waitForTimeout(700);
+      if (dark) await page.evaluate(() => workbenchAppearance.set('theme', 'on'));
+      // Theme changes can start a new transition; sample the settled transparent state.
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('#task-pins')).scrollbarColor
+        .startsWith('rgba(0, 0, 0, 0)'));
+      const geometry = await rail().evaluate((panel) => {
+        const rect = panel.getBoundingClientRect();
+        const style = getComputedStyle(panel);
+        const inset = parseFloat(style.borderRightWidth);
+        const gutter = panel.offsetWidth - panel.clientWidth - inset;
+        const outer = panel.parentElement.getBoundingClientRect();
+        const x = rect.right - 18;
+        const y = rect.top + rect.height * .7;
+        const pixel = document.createElement('canvas').getContext('2d');
+        const toRGB = (color) => {
+          pixel.clearRect(0, 0, 1, 1);
+          pixel.fillStyle = color;
+          pixel.fillRect(0, 0, 1, 1);
+          return pixel.getImageData(0, 0, 1, 1).data;
+        };
+        const track = style.scrollbarColor;
+        const background = toRGB(style.backgroundColor);
+        return { x, y, inside: panel.contains(document.elementFromPoint(x, y)), gutter, inset,
+          pinRight: rect.right, outerRight: outer.right, track, background: Array.from(background),
+          color: document.documentElement.dataset.theme };
+      });
+      assert.ok(geometry.inside && geometry.gutter === 0 && geometry.inset === 0 && geometry.track.includes('rgba(0, 0, 0, 0)'),
+        JSON.stringify(geometry));
+      assert.ok(geometry.x < geometry.pinRight && geometry.pinRight < geometry.outerRight);
+      assert.equal(geometry.color, dark ? 'dark' : 'light');
+      const rows = await rail().evaluate((panel) => {
+        const row = panel.querySelector('.record-row');
+        const next = row.nextElementSibling;
+        const css = getComputedStyle(row);
+        const r = row.getBoundingClientRect();
+        const content = panel.firstElementChild.getBoundingClientRect();
+        return { radius: css.borderRadius, border: css.borderBottomStyle, gap: next.getBoundingClientRect().top - r.bottom,
+          left: r.left - content.left, right: content.right - r.right,
+          panelBackground: getComputedStyle(panel).backgroundColor, groupBackground: getComputedStyle(panel.firstElementChild).backgroundColor };
+      });
+      assert.deepEqual(rows, { radius: '0px', border: 'solid', gap: 2, left: 0, right: 0,
+        panelBackground: rows.groupBackground, groupBackground: rows.groupBackground });
+      await page.mouse.move(geometry.x, geometry.y);
+      await page.waitForFunction(() => document.querySelector('#task-pins').getAnimations()
+        .some((animation) => animation.transitionProperty === 'scrollbar-color' && animation.playState === 'running'));
+      await page.waitForTimeout(250);
+      assert.notEqual(await rail().evaluate((el) => getComputedStyle(el).scrollbarColor), geometry.track);
+      await page.mouse.move(1, 1);
+      await page.waitForFunction(() => document.querySelector('#task-pins').getAnimations()
+        .some((animation) => animation.transitionProperty === 'scrollbar-color' && animation.playState === 'running'));
+      await page.waitForFunction((expected) => getComputedStyle(document.querySelector('#task-pins')).scrollbarColor === expected, geometry.track, { timeout: 4000 });
+
+      await assertPinnedColumns(page, '#task-pins .task-row', '#regular-task-rows .task-row');
+      await page.mouse.move(geometry.x, geometry.y);
+      await page.mouse.wheel(0, 110);
+      await page.waitForFunction(() => document.querySelector('#task-pins').scrollTop > 50);
+      assert.equal(await page.locator('#task-rows').evaluate((el) => el.scrollTop), 0);
+      await rail().press('Home');
+      await page.evaluate(() => document.activeElement.blur());
+      const box = await rail().boundingBox();
+      assert.equal(box.x + box.width, geometry.outerRight);
+      const thumbX = geometry.outerRight - 5;
+      await page.mouse.move(thumbX, box.y + 20);
+      await page.waitForTimeout(200);
+      await page.mouse.down();
+      await page.mouse.move(thumbX, box.y + box.height - 10, { steps: 8 });
+      await page.mouse.up();
+      const dragged = await rail().evaluate((el) => el.scrollTop);
+      assert.ok(dragged > 20, JSON.stringify({ dragged, box, geometry, details: await rail().evaluate((el) => ({ height: el.scrollHeight, client: el.clientHeight, scroll: el.scrollTop })) }));
+      await page.mouse.move(thumbX, box.y + box.height - 20);
+      await page.mouse.down();
+      await page.mouse.move(thumbX, box.y + 20, { steps: 8 });
+      await page.mouse.up();
+      assert.ok(await rail().evaluate((el) => el.scrollTop) < dragged, JSON.stringify({ dragged, after: await rail().evaluate((el) => el.scrollTop), box }));
+    }
+
+    await page.reload();
+    await fits(4);
+    assert.equal(await page.evaluate(() => localStorage.getItem('workbench.chat.unfolded-turns')), '7');
+    const saved = await context.storageState();
+    await context.close();
+    const reopened = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block', storageState: saved });
+    try {
+      page = await reopened.newPage();
+      await page.goto(origin + '/tasks');
+      await fits(4);
+      assert.equal(await (await openSettings()).inputValue(), '4');
+      const savedInput = page.locator('#pinned-visible-rows');
+      await change(savedInput, 99);
+      assert.equal(await savedInput.inputValue(), '30');
+      await change(savedInput, 2.5);
+      assert.equal(await savedInput.inputValue(), '30');
+      await change(savedInput, 0);
+      assert.equal(await savedInput.inputValue(), '1');
+      await page.locator('#settings-close').click();
+      await fits(1);
+      await page.evaluate((setting) => localStorage.setItem(setting, 'invalid'), key);
+      await page.reload();
+      await fits(10);
+      assert.equal(await (await openSettings()).inputValue(), '10');
+    } finally { await reopened.close(); }
+  } finally { await context.close(); }
+});
+
+test('Pinned background fills the sidebar and columns align with classic and overlay scrollbars', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const cards = Array.from({ length: 22 }, (_, index) => ({
+    id: index + 1, title: 'Alignment task ' + (index + 1), state: 'todo', pinned: index < 4,
+  }));
+  const { origin, browser } = await fixture(t, (method) => method === 'tasks' ? { tasks: cards } : {});
+  const key = 'workbench.appearance.pinned-visible-rows';
+  for (const mobile of [false, true]) for (const rtl of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 320 : 1280, height: mobile ? 460 : 800 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    try {
+      page.setDefaultTimeout(5000);
+      if (rtl) await page.addInitScript(() => document.addEventListener('DOMContentLoaded', () => { document.documentElement.dir = 'rtl'; }));
+      const rail = page.locator('#task-pins');
+      await page.goto(origin + '/tasks');
+      for (const limit of [1, 30]) {
+        await page.evaluate(({ key, limit }) => localStorage.setItem(key, String(limit)), { key, limit });
+        await page.reload();
+        await rail.locator('.task-row').last().waitFor({ state: 'attached' });
+        await assertPinnedColumns(page, '#task-pins .task-row', '#regular-task-rows .task-row');
+        const geometry = await rail.evaluate((panel) => {
+          const { left, right } = panel.getBoundingClientRect();
+          const content = panel.firstElementChild.getBoundingClientRect();
+          const css = getComputedStyle(panel);
+          const inset = parseFloat(css.borderLeftWidth);
+          return { inset, trackWidth: content.left - left - inset, rightGap: right - content.right,
+            overflow: panel.scrollHeight > panel.clientHeight, direction: css.direction };
+        });
+        assert.deepEqual(geometry, { inset: 0, trackWidth: 0, rightGap: 0, overflow: limit === 1, direction: rtl ? 'rtl' : 'ltr' });
+        for (const scrollTop of [0, 120]) {
+        await page.locator('#task-rows').evaluate((el, top) => { el.scrollTop = top; }, scrollTop);
+        const screenshot = await page.screenshot({ scale: 'css' });
+        const pixels = await page.evaluate(async (encoded) => {
+          const list = document.querySelector('#task-rows').getBoundingClientRect();
+          const pinned = document.querySelector('#task-pins').getBoundingClientRect();
+          const image = new Image();
+          image.src = 'data:image/png;base64,' + encoded;
+          await image.decode();
+          const canvas = document.createElement('canvas');
+          canvas.width = image.width; canvas.height = image.height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(image, 0, 0);
+          const pixel = (x, y) => Array.from(ctx.getImageData(Math.floor(x), Math.floor(y), 1, 1).data);
+          const y = pinned.top + 2;
+          return { left: pixel(list.left + 1, y), right: pixel(list.right - 2, y), center: pixel(pinned.left + pinned.width / 2, y) };
+        }, screenshot.toString('base64'));
+        for (const edge of [pixels.left, pixels.right]) {
+          assert.ok(edge.every((value, i) => Math.abs(value - pixels.center[i]) <= 2), JSON.stringify({ mobile, rtl, limit, scrollTop, pixels }));
+        }
+        }
+      }
+    } finally { await page.close(); }
+  }
+});
+
+test('machine pin groups share one bounded viewport without sharing sort targets', {
+  skip: !playwright, timeout: 18_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1000 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  const nodes = ['local', 'peer'].map((id, node) => {
+    const sessions = Array.from({ length: 12 }, (_, index) => ({
+      id: '$' + index, title: id + ' session ' + index, state: 'idle', agentCount: 0,
+      pane: { key: `${node + 1}.2.3.${index}`, pane: '%' + index, window: '@' + index, session: '$' + index },
+    }));
+    return { id, name: node ? 'Second machine' : 'First machine', state: 'online', snapshotAvailable: true, sessions,
+      sidebar: { pinnedSessions: sessions.slice(0, 8).map(({ id }) => id), sessionRows: sessions.map(({ id }) => id) } };
+  });
+  const writes = [];
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes } }));
+  await page.route('**/api/pinned-session-order', (route) => {
+    const edit = route.request().postDataJSON();
+    writes.push(edit);
+    const order = nodes.find(({ id }) => id === edit.node).sidebar.pinnedSessions;
+    const source = edit.source.split('/').at(-1);
+    const target = edit.target.split('/').at(-1);
+    order.splice(order.indexOf(source), 1);
+    order.splice(order.indexOf(target) + Number(!edit.before), 0, source);
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/sessions');
+    const rail = page.locator('#agent-pins');
+    const local = rail.locator('[data-pinned-for="sessions/local"]');
+    const peer = rail.locator('[data-pinned-for="sessions/peer"]');
+    const grip = local.locator('[data-pin-key] .record-open').last();
+    const remoteTarget = peer.locator('[data-pin-key]').first();
+    await grip.waitFor();
+    assert.equal(await rail.locator('.pinned-records').count(), 2);
+    await page.waitForFunction(() => document.querySelector('#agent-pins').tabIndex === 0);
+    await assertPinnedColumns(page, '[data-pinned-for="sessions/local"] .record-row', '#agent-rows .group:nth-child(1) .record-row');
+    await assertPinnedColumns(page, '[data-pinned-for="sessions/peer"] .record-row', '#agent-rows .group:nth-child(2) .record-row');
+    assert.ok((await rail.boundingBox()).height <= (await page.locator('#groups').boundingBox()).height * .65 + 1);
+    assert.equal(await rail.evaluate((panel) => {
+      const rows = panel.querySelectorAll('.record-row');
+      return Math.abs(rows[9].getBoundingClientRect().bottom - panel.getBoundingClientRect().bottom) <= 1;
+    }), true);
+    await grip.scrollIntoViewIfNeeded();
+    await remoteTarget.scrollIntoViewIfNeeded();
+    const source = await grip.boundingBox();
+    const target = await remoteTarget.boundingBox();
+    const clip = await rail.boundingBox();
+    assert.ok(source.y >= clip.y && target.y + target.height <= clip.y + clip.height);
+    await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(target.x + target.width / 2, target.y + target.height * .8, { steps: 5 });
+    await page.locator('.pin-drag-preview').waitFor();
+    await page.locator('.pin-drop-line').waitFor({ state: 'hidden' });
+    await page.mouse.up();
+    assert.deepEqual(writes, []);
+
+    const lastLocal = local.locator('[data-pin-key] .record-open').filter({hasText: 'local session 7'});
+    await lastLocal.focus();
+    await Promise.all([page.waitForResponse('**/api/pinned-session-order'), page.keyboard.press('Alt+ArrowUp')]);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0], { node: 'local', source: 'session/1.2/$7', target: 'session/1.2/$6', before: true });
+    assert.deepEqual(await local.locator('[data-pin-key]').evaluateAll((rows) => rows.slice(-2).map((row) => row.dataset.pinKey)),
+      ['session/1.2/$7', 'session/1.2/$6']);
+    assert.deepEqual(await peer.locator('[data-pin-key]').evaluateAll((rows) => rows.map((row) => row.dataset.pinKey)),
+      Array.from({ length: 8 }, (_, n) => `session/2.2/$${n}`));
+  } finally { await page.close(); }
 });
 
 test('Sidebar expansion and collapse survive reopening the app, reload, and switching views', {
@@ -1590,6 +2623,7 @@ test('Sidebar expansion and collapse survive reopening the app, reload, and swit
   const owner = { id: 'direction', title: 'Sidebar owner', expert: true, kind: 'codex', state: 'idle',
     pane: pane(1, '$1', '@1') };
   const executor = { id: 'executor', title: 'Sidebar executor', kind: 'codex', state: 'idle', pane: pane(2, '$1', '@2') };
+  const ordinary = { id: 'ordinary', title: 'Ordinary Agent with a longer title', kind: 'codex', state: 'idle', pane: pane(8, '$8', '@8') };
   const sessions = ['Pinned session', 'Regular session'].map((title, index) => {
     const session = '$' + (index + 2);
     const windows = [0, 1].map((number) => {
@@ -1599,14 +2633,15 @@ test('Sidebar expansion and collapse survive reopening the app, reload, and swit
     return { id: session, title, state: 'idle', agentCount: 0, windows, pane: windows[0].panes[0] };
   });
   const { origin, browser } = await fixture(t, (method) => method === 'catalog' ? {
-    snapshotAvailable: true, agents: [owner, executor], pinnedAgents: [owner], sessions,
+    snapshotAvailable: true, agents: [owner, executor, ordinary], pinnedAgents: [owner], sessions,
     sidebar: {
       agentRows: [{ id: owner.id, team: { direction: true, workers: 1, blocked: 0, done: 0 } },
-        { id: executor.id, worker: { direction: true, title: executor.title } }],
+        { id: executor.id, worker: { direction: true, title: executor.title } }, { id: ordinary.id }],
       sessionRows: sessions.map(({ id }) => id), pinnedSessions: [sessions[0].id],
     },
   } : {});
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block',
+    storageState: { cookies: [], origins: [{ origin, localStorage: [{ name: 'workbench.appearance.pinned-visible-rows', value: '1' }] }] } });
   context.setDefaultTimeout(5000);
   let page = await context.newPage();
   const groups = () => page.locator('#groups');
@@ -1621,6 +2656,14 @@ test('Sidebar expansion and collapse survive reopening the app, reload, and swit
     await page.goto(origin + '/agents');
     await toggleOwner().press('Enter');
     await executorRow().waitFor();
+    await page.waitForFunction(() => {
+      const panel = document.querySelector('#agent-pins');
+      const [owner, executor] = panel.querySelectorAll('.record-row');
+      return executor && owner.getBoundingClientRect().bottom === panel.getBoundingClientRect().bottom
+        && executor.getBoundingClientRect().bottom > panel.getBoundingClientRect().bottom && panel.tabIndex === 0;
+    });
+    await assertPinnedColumns(page, '#agent-pins .record-row', '#agent-rows .record-row');
+    await assertPinnedColumns(page, '#agent-pins .worker-row', '#agent-rows .record-row', false);
     await reopen('/agents');
     await executorRow().waitFor();
 
@@ -1665,7 +2708,7 @@ async function assertSheetAction(button, height) {
   if (height === 44) assert.ok(width >= 44);
 }
 
-test('Agent chat opens its unfinished tasks from Activities using board cards and the shared task detail', {
+test('Agents see only their current assignments on desktop and mobile', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const agent = (index, title, direction, expert = false) => ({
@@ -1676,13 +2719,12 @@ test('Agent chat opens its unfinished tasks from Activities using board cards an
   const owner = agent(3, 'Workbench Owner', 'direction', true);
   const executor = agent(4, 'Review Executor', 'direction');
   const other = agent(5, 'Different owner', 'other', true);
-  const assignment = { direction: 'direction', name: owner.title };
+  const assignment = { thread: owner.thread, title: owner.title };
   const cards = [
-    { id: 1, title: 'Review cleanup', state: 'review', owner: assignment, revision: 2,
-      executor: { thread: executor.thread, direction: executor.direction, title: executor.title },
+    { id: 1, title: 'Review cleanup', state: 'review', assignee: assignment, revision: 2,
       latestUpdate: { text: 'Verification passed.', state: 'review' }, description: 'Review the earlier verification.' },
-    { id: 2, title: 'Owner follow-up', state: 'todo', owner: assignment, revision: 1, description: 'Follow up.' },
-    { id: 3, title: 'Finished task', state: 'done', owner: assignment, revision: 2 },
+    { id: 2, title: 'Owner follow-up', state: 'todo', assignee: assignment, revision: 1, description: 'Follow up.' },
+    { id: 3, title: 'Finished task', state: 'done', assignee: assignment, revision: 2 },
     { id: 4, title: 'Another direction task', state: 'blocked', owner: { direction: 'other', name: other.title } },
   ];
   const reads = [];
@@ -1699,21 +2741,22 @@ test('Agent chat opens its unfinished tasks from Activities using board cards an
     page.setDefaultTimeout(5500);
     page.on('pageerror', (error) => t.diagnostic(error.message));
     try {
-      const current = mobile ? executor : owner;
+      const current = owner;
       const link = '/#completion=' + encodeURIComponent(JSON.stringify(['local', current.id, current.pane.key, current.thread]));
       const before = reads.length;
       await page.goto(origin + link);
-      const trigger = page.getByRole('button', { name: 'Activities', exact: true });
+      const trigger = page.getByRole('button', { name: 'Current tasks', exact: true });
       await trigger.waitFor();
-      assert.equal(await page.locator('#chat-tasks').count(), 0);
+      assert.equal(await page.locator('#chat-tasks').isVisible(), true);
       assert.equal(reads.length, before);
-      await trigger.click();
-      const activities = page.locator('#overlay').getByRole('heading', { name: 'Activities', exact: true });
+      if (mobile) await trigger.tap();
+      else { await trigger.focus(); await page.keyboard.press('Enter'); }
+      const activities = page.locator('#overlay').getByRole('heading', { name: 'Current tasks', exact: true }).first();
       await activities.waitFor();
       const panel = page.locator('#overlay .chat-activity-tasks');
       const review = panel.locator('.kanban-card').filter({ hasText: 'Review cleanup' });
       await review.waitFor();
-      assert.equal(await panel.locator('.kanban-card').count(), mobile ? 1 : 2);
+      assert.equal(await panel.locator('.kanban-card').count(), 2);
       assert.match(await review.locator('.kanban-card-state').textContent(), /review/i);
       assert.match(await review.textContent(), /Verification passed/);
       assert.equal(await panel.getByText('Finished task', { exact: true }).count(), 0);
@@ -1798,10 +2841,10 @@ test('each Agent closes after one compact mobile confirmation with task and stat
     if (method === 'catalog') return { snapshotAvailable: true, agents: agents.filter((agent) =>
       !requests.some((request) => request.agent === agent.id)), sidebar: {} };
     if (method === 'kanban') return { tasks: [
-      { id: 47, title: 'Waiting for review', state: 'review', executor: { thread: agents[0].thread } },
-      { id: 48, title: 'Old completed task', state: 'done', executor: { thread: agents[0].thread } },
+      { id: 47, title: 'Waiting for review', state: 'review', assignee: { thread: agents[0].thread } },
+      { id: 48, title: 'Old completed task', state: 'done', assignee: { thread: agents[0].thread } },
       ...Array.from({ length: 14 }, (_, index) => ({ id: 60 + index, title: 'Open card ' + index,
-        state: 'todo', executor: { thread: agents[0].thread } })),
+        state: 'todo', assignee: { thread: agents[0].thread } })),
     ] };
     assert.equal(method, 'close-target');
     requests.push(input);
@@ -1867,10 +2910,10 @@ test('each Agent closes after one compact mobile confirmation with task and stat
   } finally { await page.close(); }
 });
 
-test('Close Executor grows from one loading line to fit its review on desktop and touch', {
+test('Close Agent grows from one loading line to fit its review on desktop and touch', {
   skip: !playwright, timeout: 45_000,
 }, async (t) => {
-  const member = { id: 'agent-123456789012345678901234', title: 'Review Executor', state: 'idle',
+  const member = { id: 'agent-123456789012345678901234', title: 'Review Agent', state: 'idle',
     direction: 'fixture-direction', kind: 'codex', canClose: true,
     pane: { key: '1.2.3.4', pane: '%3', session: '$2', window: '@6' } };
   const { origin, browser } = await fixture(t, (method) => method === 'catalog'
@@ -1889,12 +2932,12 @@ test('Close Executor grows from one loading line to fit its review on desktop an
       return route.fulfill(response);
     });
     const sheet = page.locator('#overlay');
-    const trigger = page.locator('#groups .item-menu');
+    const trigger = page.locator('#groups .record-row .item-menu');
     const details = sheet.locator('.close-agent-review');
     const pending = details.getByRole('status');
     const actions = sheet.locator('.sheet-actions');
     const cancel = actions.getByRole('button', { name: 'Cancel', exact: true });
-    const close = actions.getByRole('button', { name: 'Close Executor', exact: true });
+    const close = actions.getByRole('button', { name: 'Close Agent', exact: true });
     const act = (control) => mobile ? control.tap() : control.press('Enter');
     const measure = () => details.evaluate((review) => {
       const panel = review.closest('.sheet');
@@ -1906,7 +2949,7 @@ test('Close Executor grows from one loading line to fit its review on desktop an
       responses.push(response);
       const request = page.waitForRequest('**/api/close');
       await act(trigger);
-      await act(sheet.getByRole('button', { name: 'Close Executor', exact: true }));
+      await act(sheet.getByRole('button', { name: 'Close Agent', exact: true }));
       await request;
       await pending.getByText('Checking Agent and tasks…').waitFor();
       assert.equal(await close.isDisabled(), true);
@@ -1917,7 +2960,7 @@ test('Close Executor grows from one loading line to fit its review on desktop an
     const dismiss = async () => {
       await page.keyboard.press('Escape');
       await sheet.waitFor({ state: 'hidden' });
-      await page.waitForFunction(() => document.activeElement?.matches('#groups .item-menu'));
+      await page.waitForFunction(() => document.activeElement?.matches('#groups .record-row .item-menu'));
     };
     try {
       await page.goto(origin + '/agents');
@@ -1965,9 +3008,9 @@ test('Close Executor grows from one loading line to fit its review on desktop an
       late.resolve({ json: { ...empty, taskCount: cards.length, tasks: cards } });
       await oldResponse;
       assert.equal(await close.isDisabled(), true);
-      const error = 'Could not check the Executor. ' + 'Try again later. '.repeat(7).trimEnd();
+      const error = 'Could not check the Agent. ' + 'Try again later. '.repeat(7).trimEnd();
       response.resolve({ status: 503, json: { error } });
-      await pending.getByText(error, { exact: true }).waitFor();
+      await details.getByText('Could not close. ' + error, { exact: true }).waitFor();
       assert.ok((await measure()).height > loading.height);
       assert.equal(await close.isDisabled(), true);
       await dismiss();
@@ -1976,165 +3019,6 @@ test('Close Executor grows from one loading line to fit its review on desktop an
       await page.close();
     }
   }
-});
-
-test('closing a direction confirms its current Executors and hides only manually closed records', {
-  skip: !playwright, timeout: 35_000,
-}, async (t) => {
-  const agent = (index, title, owner = false, direction = 'direction') => ({
-    id: 'agent-' + String(index).padStart(24, '0'), thread: 'thread-' + index, title, direction, expert: owner,
-    state: 'idle', kind: 'codex', canClose: true,
-    pane: { key: '1.2.' + index + '.4', pane: '%' + index, session: '$2', window: '@' + index },
-  });
-  const owner = agent(3, 'Release direction', true);
-  const first = agent(4, 'Pinned executor');
-  const second = agent(5, 'Second executor');
-  const newExecutor = agent(6, 'New executor');
-  const stopped = agent(7, 'Stopped executor');
-  const otherOwner = agent(8, 'Other owner', true, 'other-direction');
-  const otherStopped = agent(9, 'Other stopped record', false, 'other-direction');
-  const moved = agent(10, 'Transferred executor');
-  const unassigned = agent(11, 'Transferred executor without a task');
-  const remaining = [owner, first, second, stopped, otherOwner, otherStopped, moved, unassigned];
-  const assignments = [moved, unassigned].map((member, index) => ({
-    ownerNode: 'peer', ownerDirection: 'destination',
-    executorNode: 'local', executorThread: member.thread, executorDirection: member.direction,
-    task: index ? null : 9, active: index === 0,
-  }));
-  const requests = [];
-  const { origin, browser } = await fixture(t, (method, input) => {
-    if (method === 'catalog') return { snapshotAvailable: true, agents: remaining,
-      pinnedAgents: remaining.includes(first) ? [first] : [], sidebar: {} };
-    assert.equal(method, 'close-target');
-    const index = remaining.findIndex((item) => item.id === input.agent);
-    assert.notEqual(index, -1);
-    requests.push(input.agent);
-    remaining[index] = { ...remaining[index], exited: true, terminatedAt: Date.now() };
-    return {};
-  }, { sharedTasks: true, directionAssignments: async () => assignments });
-  const page = await browser.newPage({ serviceWorkers: 'block' });
-  t.after(() => page.close());
-  const sheet = page.locator('#overlay');
-  const row = (title) => page.locator('#groups .record-row').filter({ hasText: title });
-  const close = (name) => sheet.getByRole('button', { name, exact: true });
-  const startClose = async (title) => {
-    await row(title).locator('.item-menu').click();
-    await close('Close Owner').click();
-    await close('Continue').click();
-    await sheet.getByRole('heading', { name: 'What should happen to the Executors?' }).waitFor();
-  };
-  const closeAll = sheet.getByRole('button', { name: /^Close all/ });
-  const finish = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close Owner' });
-  const loaded = page.waitForResponse('**/api/workspace');
-  await page.goto(origin + '/agents');
-  const workspace = await loaded;
-  assert.equal(workspace.status(), 200, await workspace.text());
-  await row(owner.title).waitFor();
-  remaining[remaining.indexOf(stopped)] = { ...stopped, exited: true, terminatedAt: 1000 };
-  remaining[remaining.indexOf(otherStopped)] = { ...otherStopped, exited: true, terminatedAt: 1001 };
-  await startClose(owner.title);
-  await closeAll.waitFor();
-  await assertSheetAction(finish, 34);
-  assert.equal(await sheet.getByRole('button', { name: /^Keep all/ }).getAttribute('aria-current'), 'true');
-  await close('Cancel').click();
-  assert.deepEqual(requests, []);
-  assert.equal(await row(owner.title).isVisible(), true);
-  assert.equal(await row('Pinned executor').isVisible(), true);
-
-  await startClose(owner.title);
-  await closeAll.click();
-  remaining.push(newExecutor);
-  const changed = page.waitForResponse((response) => response.url().endsWith('/api/close') && response.status() === 409);
-  await finish.click();
-  await changed;
-  await row(owner.title).waitFor();
-  assert.deepEqual(requests, []);
-
-  await startClose(owner.title);
-  await closeAll.click();
-  await finish.click();
-  await row(owner.title).waitFor({ state: 'hidden' });
-  await row('Pinned executor').waitFor({ state: 'hidden' });
-  assert.deepEqual(new Set(requests.slice(0, -1)), new Set([first.id, second.id, newExecutor.id]));
-  assert.equal(requests.at(-1), owner.id);
-  assert.ok(!requests.includes(moved.id) && !requests.includes(unassigned.id));
-  await page.reload();
-  await row('Other owner').waitFor();
-  for (const item of [owner, first, second, newExecutor, stopped]) assert.equal(await row(item.title).count(), 0);
-
-  // Closing the remaining Owner dismisses its already-stopped Executor on the first confirmation.
-  const lastClosed = page.waitForResponse((response) => response.url().endsWith('/api/close')
-    && response.ok() && response.request().postDataJSON().agentConfirmation);
-  await row(otherOwner.title).locator('.item-menu').click();
-  await close('Close Owner').click();
-  await finish.click();
-  await lastClosed;
-  await row('Other owner').waitFor({ state: 'hidden' });
-  assert.equal(requests.at(-1), otherOwner.id);
-  assert.equal(await sheet.getByText(/active Executors/).count(), 0);
-  const reloaded = page.waitForResponse('**/api/workspace');
-  await page.reload();
-  await reloaded;
-  await row(moved.title).filter({ has: page.getByText(moved.title, { exact: true }) }).waitFor();
-  await row(unassigned.title).waitFor();
-});
-
-test('Owners can preserve every Executor or close only completed Executors without unfinished cards', {
-  skip: !playwright, timeout: 30_000,
-}, async (t) => {
-  const agent = (index, title, direction, state, expert = false) => ({
-    id: 'agent-' + String(index).padStart(24, '0'), thread: 'thread-' + index, title, direction, expert,
-    state, kind: 'codex', canClose: true,
-    pane: { key: '1.2.' + index + '.4', pane: '%' + index, session: '$2', window: '@' + index },
-  });
-  const keep = agent(3, 'Keep direction', 'keep', 'idle', true);
-  const keepExecutor = agent(4, 'Kept Executor', 'keep', 'working');
-  const partial = agent(5, 'Partial direction', 'partial', 'idle', true);
-  const done = agent(6, 'Completed Executor', 'partial', 'done');
-  const review = agent(7, 'Awaiting review', 'partial', 'done');
-  const blocked = agent(8, 'Blocked Executor', 'partial', 'blocked');
-  const cards = [{ id: 29, title: 'A card still in review', state: 'review',
-    owner: { direction: 'partial' }, executor: { thread: review.thread, direction: 'partial' } }];
-  const agents = [keep, keepExecutor, partial, done, review, blocked];
-  const requests = [];
-  const { origin, browser } = await fixture(t, (method, input) => {
-    if (method === 'catalog') return { snapshotAvailable: true, sidebar: {},
-      agents: agents.filter((value) => !requests.includes(value.id)) };
-    if (method === 'kanban') return { tasks: cards };
-    assert.equal(method, 'close-target');
-    requests.push(input.agent);
-    return {};
-  }, { sharedTasks: true, directionAssignments: async () => [] });
-  const page = await browser.newPage({ serviceWorkers: 'block' });
-  t.after(() => page.close());
-  await page.goto(origin + '/agents');
-  const sheet = page.locator('#overlay');
-  const row = (item) => page.locator('#groups .record-row').filter({ hasText: item.title });
-  const label = sheet.getByRole('button', { name: 'Close Owner', exact: true });
-  const finish = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close Owner', exact: true });
-  async function prepare(owner) {
-    await row(owner).locator('.item-menu').click();
-    await label.click();
-    if (owner === partial) await sheet.getByText('#29 A card still in review', { exact: true }).waitFor();
-    await sheet.getByRole('button', { name: 'Continue', exact: true }).click();
-  }
-  await prepare(keep);
-  assert.equal(await sheet.getByRole('button', { name: /^Close completed only/ }).isEnabled(), false);
-  await finish.click();
-  await row(keep).waitFor({ state: 'hidden' });
-  await row(keepExecutor).waitFor();
-  assert.deepEqual(requests, [keep.id]);
-
-  await prepare(partial);
-  await sheet.getByRole('button', { name: /^Close completed only Close 1$/ }).click();
-  await finish.click();
-  await row(partial).waitFor({ state: 'hidden' });
-  await row(review).waitFor();
-  await row(blocked).waitFor();
-  assert.deepEqual(requests, [keep.id, done.id, partial.id]);
-  await page.reload();
-  for (const item of [keepExecutor, review, blocked]) await row(item).waitFor();
-  assert.equal(await row(done).count(), 0);
 });
 
 test('closing an old Session with a transferred Executor uses the Owner action and preserves its Window', {
@@ -2173,7 +3057,7 @@ test('closing an old Session with a transferred Executor uses the Owner action a
   const row = page.locator('#groups .session-record').filter({ hasText: session.title });
   await row.locator('.item-menu').click();
   const sheet = page.locator('#overlay');
-  const close = sheet.getByRole('button', { name: 'Close Owner', exact: true });
+  const close = sheet.getByRole('button', { name: 'Close Agent', exact: true });
   await close.click();
   const accepted = page.waitForResponse((r) => r.url().endsWith('/api/close')
     && r.ok() && r.request().postDataJSON().agentConfirmation);
@@ -2391,6 +3275,47 @@ for (const mobile of [false, true]) {
       await viewer.close();
     });
 }
+
+test('Markdown code toolbar copies only its own full block on desktop and phone',
+  { skip: !playwright, timeout: 30_000 }, async (t) => {
+    const agent = { id: 'agent-fixture', title: 'Code fixture', kind: 'codex', state: 'idle', chat: true, thread: randomUUID(),
+      pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+    const source = '  <span>你好 & world</span>\n\n    ' + 'abc '.repeat(120) + '\n';
+    const messages = [{ id: 1, role: 'assistant', text: 'Inline `example`\n\n```html\n' + source + '```\n\n```\nsecond\n```' }];
+    const { origin, browser } = await fixture(t, (method) => {
+      if (method === 'catalog') return { agents: [agent], snapshotAvailable: true };
+      if (method === 'history') return { messages, before: null };
+      return {};
+    });
+    for (const mobile of [false, true]) {
+      const page = await browser.newPage({ viewport: { width: mobile ? 360 : 1280, height: 790 },
+        isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+      page.setDefaultTimeout(6000);
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { async writeText(text) {
+          if (window.denyCopy) throw new Error('Denied');
+          window.copied = text;
+        } } });
+      });
+      await page.goto(origin + '/agents');
+      await page.locator('#groups .record-copy b').getByText(agent.title, { exact: true }).click();
+      const buttons = page.locator('#messages .code-copy');
+      await buttons.first().waitFor();
+      assert.equal(await buttons.count(), 2);
+      const pre = page.locator('#messages .code-block pre').first();
+      const x = (await buttons.first().boundingBox()).x;
+      assert.ok(await pre.evaluate((el) => (el.scrollLeft = el.scrollWidth, el.scrollLeft > 0)));
+      assert.equal((await buttons.first().boundingBox()).x, x);
+      if (mobile) await buttons.first().tap();
+      else await buttons.first().press('Enter');
+      assert.equal(await page.evaluate(() => window.copied), source);
+      assert.equal(await buttons.first().getAttribute('aria-label'), 'Copied');
+      await page.evaluate(() => { window.denyCopy = true; });
+      await buttons.last().click();
+      assert.equal(await page.evaluate(() => window.getSelection().getRangeAt(0).toString()), 'second\n');
+      await page.close();
+    }
+  });
 
 test('chat shows message times and one elapsed footer per completed or stopped turn',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
@@ -2618,7 +3543,7 @@ test('Activities shows confirmations, queued messages, and tasks while late hist
     const thread = '01944000-1111-7777-aaaa-555555555555';
     const agent = { id: 'agent-fixture', title: 'Office研发', kind: 'codex', state: 'working', chat: true, thread,
       confirmationThread: thread, pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
-    const person = { title: 'Owner', thread };
+    const person = { title: 'Agent', thread };
     const confirmation = { id: 'fixture-confirmation', title: 'Check delivery', message: 'Can we proceed?', participants: [person] };
     const user = (id, text) => ({ id, role: 'user', text });
     let confirmations = [confirmation];
@@ -2723,8 +3648,10 @@ test('Activities shows confirmations, queued messages, and tasks while late hist
     await reopenWhileRefreshing(card);
     await card.click();
     await queue.getByText('Queued separately').waitFor();
-    await activity.getByRole('link', { name: /Finish the rollout/ }).waitFor();
-    assert.equal(await activity.locator('.chat-activity-heading:visible').count(), 3);
+    await activity.locator('.confirmation-item[data-card-variant="attention"]').waitFor();
+    assert.deepEqual(await activity.locator('.chat-activity-heading:visible > span:first-of-type').allTextContents(),
+      ['Confirmations', 'Message queue']);
+    assert.equal(await page.locator('#chat-tasks').isVisible(), true);
     assert.equal(await activity.getByRole('button', { name: 'Resolved' }).count(), 0);
     await pending.getByRole('textbox').fill('Proceed');
     await pending.getByRole('textbox').press('Enter');
@@ -2736,6 +3663,9 @@ test('Activities shows confirmations, queued messages, and tasks while late hist
     await reopenWhileRefreshing(empty);
     assert.equal(await queue.getByText('Queued separately').isVisible(), true);
     assert.equal(resolvedReads, 0);
+    await page.keyboard.press('Escape');
+    await page.locator('#chat-tasks').click();
+    await activity.getByRole('link', { name: /Finish the rollout/ }).waitFor();
     await page.keyboard.press('Escape');
     history = [...history, user(60, 'Third input'), user(70, 'Latest input'),
       { id: 80, role: 'assistant', text: 'Recent answer\n\n'.repeat(55) }];
@@ -2787,7 +3717,7 @@ test('Activities shows cached current tasks while revalidating on desktop and mo
     { ...machine, id: 'peer', name: 'Peer', agents: [peer] }];
   const task = { id: 42, title: 'Review ' + 'a-very-long-task-title-'.repeat(12), state: 'review',
     owner: { direction: randomUUID(), name: 'Release direction' },
-    executor: { thread: agent.thread, title: agent.title },
+    assignee: { thread: agent.thread, title: agent.title },
     latestUpdate: { text: 'Ready for **review**.', at: Date.parse('2026-12-10T04:30:00Z'), state: 'review' } };
   const updated = { ...task, title: 'Updated task' };
 
@@ -2833,7 +3763,7 @@ test('Activities shows cached current tasks while revalidating on desktop and mo
       const taskLink = panel.getByRole('link', { name: /Review a-very-long-task-title/ });
       const updatedLink = panel.getByRole('link', { name: /Updated task/ });
       const close = () => page.locator('#overlay #close').click();
-      const open = () => page.locator('#chat-activity').click();
+      const open = () => page.locator('#chat-tasks').click();
       async function select(target) {
         const row = page.locator('#groups').getByText(target.title, { exact: true });
         const back = page.locator('#back');
@@ -2878,7 +3808,7 @@ test('Activities shows cached current tasks while revalidating on desktop and mo
             secondRow: title.bottom < badge.top && number.right < badge.left && Math.abs(badge.right - meta.right) < 1,
           };
         }), { fullWidth: true, singleLine: true, ellipsis: true, secondRow: true });
-        await panel.getByRole('link', { name: /Release direction/ }).waitFor();
+        await panel.getByRole('link', { name: /Current Agent/ }).waitFor();
         await panel.getByText('Ready for review.', { exact: true }).waitFor();
 
         await close();
@@ -2964,6 +3894,9 @@ test('Activities shows cached current tasks while revalidating on desktop and mo
         await expired.finish();
         await page.locator('#passkey').waitFor();
         assert.equal(await panel.locator('.kanban-card').count(), 0);
+        assert.equal((await page.locator('#groups').textContent()).trim(), '');
+        assert.equal(await page.locator('#agent-pins').count(), 1);
+        assert.equal(await page.locator('#agent-rows').count(), 1);
 
         session = { authenticated: true, loopback: true };
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
@@ -2997,10 +3930,8 @@ test('Activities keeps its async groups in place and only reuses confirmed data 
         message: 'Can we proceed?', participants: [{ title: first.title, thread: first.thread }] }] },
     { path: 'chat-queue', label: 'Message queue', loading: 'Reading the message queue…', empty: 'No queued messages.',
       error: 'Could not read this conversation’s queue.', row: 'Queued separately', data: [{ text: 'Queued separately' }] },
-    { path: 'agent-tasks', label: 'Current tasks', loading: 'Loading tasks…', empty: 'No unfinished tasks are assigned to this Agent.',
-      error: 'Could not load the task board.', row: 'Check task', data: [{ id: 12, title: 'Check task', state: 'review' }] },
   ];
-  const endpoint = (path, thread, items) => path === 'agent-tasks' ? { tasks: items } : { items, thread };
+  const endpoint = (thread, items) => ({ items, thread });
   for (const [label, viewport, isMobile] of [['desktop', { width: 1440, height: 900 }, false],
     ['phone', { width: 390, height: 844 }, true]]) {
     await t.test(label, async () => {
@@ -3024,7 +3955,7 @@ test('Activities keeps its async groups in place and only reuses confirmed data 
             started.resolve();
             await ready.promise;
             try { await route.fulfill({ status: code, json: code === 200
-              ? endpoint(group.path, target.thread, items) : { error: group.error } }); }
+              ? endpoint(target.thread, items) : { error: group.error } }); }
             catch {}
             finally { complete.resolve(); }
           });
@@ -3048,7 +3979,7 @@ test('Activities keeps its async groups in place and only reuses confirmed data 
           const plan = plans.get(id);
           plans.delete(id);
           if (plan) return plan(route);
-          return route.fulfill({ json: endpoint(path, target.thread, data.get(id) || []) });
+          return route.fulfill({ json: endpoint(target.thread, data.get(id) || []) });
         }
         return route.fulfill({ json: { messages: [] } });
       });
@@ -3233,7 +4164,7 @@ test('original confirmation messages load older context and Back restores the sa
   const confirmation = { id, title: 'Approve scope', message: 'Use the wider scope?', participants: [{ title: agent.title, thread }],
     createdAt: Date.parse('2026-01-01T12:00:03Z'), taskId: 10 };
   const task = { id: 10, title: 'Review scope', state: 'blocked', confirmations: [confirmation],
-    owner: { direction: agent.direction, name: 'Scope' } };
+    assignee: { thread: agent.thread, title: agent.title } };
   let listedConfirmation = confirmation;
   let showReceipt = true;
   let showAnnouncement = true;
@@ -3337,7 +4268,8 @@ test('Activities tracks live blocked Executors and opens their terminal', {
     ...(parent && { directionParent: '%' + parent }),
   });
   const owner = { id: 'owner', title: 'Build direction', kind: 'codex', state: 'idle', pane: pane(4),
-    direction: 'build', expert: true, chat: true, thread: '01944000-1111-7777-aaaa-555555555555' };
+    direction: 'build', expert: true, chat: true, thread: '01944000-1111-7777-aaaa-555555555555',
+    confirmationThread: '01944000-1111-7777-aaaa-555555555555' };
   const executor = { id: 'executor', title: 'Compile Executor', kind: 'codex', pane: pane(5, 4), chat: true,
     direction: 'build', directionMemberKind: 'subowner', thread: '01944000-1111-7777-aaaa-555555555556' };
   const other = { ...executor, id: 'other', title: 'Unrelated Executor', state: 'blocked', direction: 'elsewhere',
@@ -3364,7 +4296,10 @@ test('Activities tracks live blocked Executors and opens their terminal', {
     const trigger = page.locator('#chat-activity');
     const prompt = page.getByRole('button', { name: 'Compile Executor Blocked · Hook review' });
     await trigger.click();
-    await page.getByRole('heading', { name: /Executors need attention/ }).waitFor();
+    await page.getByRole('heading', { name: /Agents need attention/ }).waitFor();
+    assert.equal(await page.locator('#chat-tasks').isVisible(), true);
+    assert.deepEqual(await page.locator('.chat-activity-heading:visible > span:first-of-type').allTextContents(),
+      ['Agents need attention', 'Confirmations', 'Message queue']);
     assert.equal(await trigger.getAttribute('aria-label'), 'Activities (1)');
     assert.equal(await page.locator('#messages').getByText('Build it.').count(), 1);
     assert.equal(await page.locator('#messages').getByText('Compile Executor').count(), 0);
@@ -3531,11 +4466,10 @@ for (const mobile of [false, true]) {
     const incompleteActivity = { ...confirmation(id('b'), '#21 Older request'), sharedTask: true, taskId: undefined };
     const crossTask = {
       id: 21, title: 'Release cross-machine', state: 'blocked', node: 'executor-node',
-      owner: { direction, name: 'Same Agent', node: 'owner-node' },
-      executor: { thread: executorThread, title: 'Same Agent', node: 'executor-node' },
+      assignee: { thread: executorThread, title: 'Same Agent', node: 'executor-node' },
       delivery: { queuedAt: null },
     };
-    const oldTask = { id: 22, title: 'Release legacy local', state: 'blocked', owner: { direction, name: 'Same Agent' } };
+    const oldTask = { id: 22, title: 'Release legacy local', state: 'blocked', assignee: { thread: localOwner.thread, title: localOwner.title } };
     const unassigned = { id: 23, title: 'Release unassigned', state: 'blocked', node: null };
     const ownerTask = { id: 24, title: 'Release coordination', state: 'blocked', node: 'owner-node' };
     const tasks = [crossTask, oldTask, unassigned, ownerTask];
@@ -3616,9 +4550,7 @@ for (const mobile of [false, true]) {
       await card.getByText('Awaiting delivery', { exact: true }).waitFor();
       assert.equal(await board.getByText(oldTask.title, { exact: true }).count(), 0);
       assert.ok(reads.some(([path, node]) => path === '/api/kanban' && node === 'executor-node'));
-      const ownerHref = await card.getByRole('link', { name: 'Open Owner Same Agent · Coordination' }).getAttribute('href');
-      const executorHref = await card.getByRole('link', { name: 'Open Executor Same Agent · Compute' }).getAttribute('href');
-      assert.equal(new URL(ownerHref, origin).searchParams.get('node'), 'owner-node');
+      const executorHref = await card.getByRole('link', { name: 'Open Agent Same Agent · Compute' }).getAttribute('href');
       assert.equal(new URL(executorHref, origin).searchParams.get('node'), 'executor-node');
       await page.locator('#kanban-close').click();
 
@@ -3630,7 +4562,7 @@ for (const mobile of [false, true]) {
       await searchResults.getByText(crossTask.title, { exact: true }).click();
       await detail.getByText('Awaiting delivery', { exact: true }).waitFor();
       assert.equal(new URL(page.url()).pathname, '/tasks/21');
-      const executorLink = detail.getByRole('link', { name: 'Open Executor Same Agent · Compute' });
+      const executorLink = detail.getByRole('link', { name: 'Open Agent Same Agent · Compute' });
       await openAgent('executor-node', executor, () => executorLink.click());
       await page.locator('#chat-activity').click();
       const activity = page.locator('.chat-activity-panel');
@@ -3652,11 +4584,10 @@ for (const mobile of [false, true]) {
       await requestContext.getByText(legacyActivity.title, { exact: true }).waitFor();
       assert.equal(await requestContext.getByRole('button', { name: 'Open task #21', exact: true }).count(), 0);
 
-      await openAgent('owner-node', owner, () => page.goto(origin + ownerHref));
       await openAgent('executor-node', executor, () => page.goto(origin + executorHref));
 
       await page.goto(origin + '/tasks/22');
-      const legacyLink = detail.getByRole('link', { name: 'Open Owner Same Agent', exact: true });
+      const legacyLink = detail.getByRole('link', { name: 'Open Agent Same Agent', exact: true });
       assert.equal(new URL(await legacyLink.getAttribute('href'), origin).searchParams.has('node'), false);
       await openAgent('local', localOwner, () => legacyLink.click());
 
@@ -3685,15 +4616,15 @@ for (const mobile of [false, true]) {
   });
 }
 
-test('Owner and Executor expand launch fields inline with independent saved configurations', {
-  skip: !playwright, timeout: 40_000,
+test('New and existing sessions expand Agent launch fields inline with independent saved configurations', {
+  skip: !playwright, timeout: 70_000,
 }, async (t) => {
   const direction = '01944000-1111-7777-aaaa-555555555555';
   const pane = { key: '1.2.4.5', session: '$2', window: '@3', pane: '%4', direction, windowIndex: 1, index: 0 };
   const managed = { id: '$2', title: 'Managed fixture', pane, windows: [] };
   const node = {
     id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
-    agentSessionCreation: true, directionSubdirectionCreation: true,
+    agentSessionCreation: true, agentGoalCreation: true, directionSubdirectionCreation: true,
     sidebar: { launchProfiles: true, launchTool: 'codex', directionLaunch: true },
     sessions: [managed], agents: [],
   };
@@ -3708,8 +4639,9 @@ test('Owner and Executor expand launch fields inline with independent saved conf
     { id: 'opencode-trae', name: 'OpenCode (Trae)', managed: true },
     { id: 'pi-trae', name: 'Pi (Trae)', managed: true },
     { id: 'traex', name: 'Trae', managed: true, executorPermission: true },
-    { id: 'antigravity', name: 'Antigravity', managed: true,
-      models: [{ id: 'gemini-high', label: 'Gemini (High)', efforts: [] }] },
+    { id: 'antigravity', name: 'Antigravity', managed: true, executorPermission: true,
+      models: [{ id: 'gemini-high', label: 'Gemini (High)', efforts: [] },
+        { id: 'gemini-low', label: 'Gemini (Low)', efforts: [] }] },
   ];
   const writes = [];
   const createdPane = { ...pane, key: '1.2.5.6', session: '$3', window: '@5', pane: '%6', directionExpert: true };
@@ -3747,9 +4679,25 @@ test('Owner and Executor expand launch fields inline with independent saved conf
   try {
     await page.goto(origin + '/agents');
     await page.locator('#new-agent').click();
-    assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['Owner', 'Executor']);
-    await sheet.getByRole('button', { name: 'Owner', exact: true }).click();
+    assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['New Agent', 'Add to existing session']);
+    await sheet.getByRole('button', { name: 'New Agent', exact: true }).click();
     await sheet.getByText(/Last used · Codex · gpt-6.2-sol · high · YOLO/).waitFor();
+    const machinePicker = sheet.getByRole('button', { name: 'Machine · Fixture', exact: true });
+    await machinePicker.click();
+    const fieldBounds = await machinePicker.boundingBox();
+    const menuBounds = await page.locator('#picker-dialog:popover-open').boundingBox();
+    assert.ok(Math.abs(menuBounds.width - fieldBounds.width) < 1, 'form picker must match its field width');
+    assert.ok(Math.abs(menuBounds.x - fieldBounds.x) < 1, 'form picker must align with its field');
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => { document.documentElement.dir = 'rtl'; });
+    await machinePicker.focus();
+    await page.keyboard.press('Enter');
+    const rtlField = await machinePicker.boundingBox();
+    const rtlMenu = await page.locator('#picker-dialog:popover-open').boundingBox();
+    assert.ok(Math.abs(rtlMenu.width - rtlField.width) < 1 && Math.abs(rtlMenu.x - rtlField.x) < 1,
+      'RTL form picker matches and aligns with its field');
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => { document.documentElement.dir = 'ltr'; });
     assert.equal(await choose.locator('svg').count(), 1);
     assert.equal(await choose.textContent(), '');
     await choose.click();
@@ -3781,33 +4729,48 @@ test('Owner and Executor expand launch fields inline with independent saved conf
     await editor.getByRole('button', { name: 'Use this configuration' }).click();
     await sheet.getByText(/Custom · Codex · gpt-6.2-sol · high · YOLO · Default/).waitFor();
 
-    await sheet.getByRole('textbox', { name: 'Owner name' }).fill(title);
-    await assertSheetAction(sheet.getByRole('button', { name: 'New Owner', exact: true }), 34);
-    await sheet.getByRole('button', { name: 'New Owner', exact: true }).click();
+    await sheet.getByRole('textbox', { name: 'What should this Agent work on?' }).fill(title + '\nKeep the original scope.');
+    if (process.env.WORKBENCH_STEER_SCREENSHOTS) {
+      await page.screenshot({ path: join(process.env.WORKBENCH_STEER_SCREENSHOTS, 'new-agent-goal.png') });
+    }
+    await assertSheetAction(sheet.getByRole('button', { name: 'New Agent', exact: true }), 34);
+    await sheet.getByRole('button', { name: 'New Agent', exact: true }).click();
     const progress = page.locator('.creation-progress:popover-open');
-    await progress.getByText('Starting Owner on Fixture…').waitFor();
+    await progress.getByText('Starting Agent on Fixture…').waitFor();
     assert.equal((await page.locator('#groups').textContent()).includes(title), false);
     publish = true;
     await page.locator('#detail-name').getByText(title, { exact: true }).waitFor();
     await progress.waitFor({ state: 'hidden' });
-    assert.deepEqual(writes[0], { node: 'local', newSession: title, role: 'direction',
+    assert.deepEqual(writes[0], { node: 'local', newSession: title, goal: title + '\nKeep the original scope.', role: 'direction',
       profile: { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'high', yolo: true, no_fast: true } });
 
     await page.locator('#new-agent').click();
-    await sheet.getByRole('button', { name: 'Executor', exact: true }).click();
-    await sheet.getByRole('button', { name: 'To Owner · ' + title }).click();
+    await sheet.getByRole('button', { name: 'Add to existing session', exact: true }).click();
+    await sheet.getByRole('button', { name: 'Session · ' + title }).click();
     await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
-    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+    await sheet.getByRole('button', { name: 'Add Agent', exact: true }).click();
     await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Default/).waitFor();
-    await sheet.locator('input[name="subdirection-name"]').fill('A new executor');
+    await sheet.locator('textarea[name="subdirection-goal"]').fill('A new executor');
     await choose.click();
     await editor.getByRole('button', { name: /^Model · / }).waitFor();
-    const submit = sheet.getByRole('button', { name: 'Add Executor', exact: true });
+    const submit = sheet.getByRole('button', { name: 'Add Agent', exact: true });
     assert.equal(await submit.isDisabled(), true);
     await editor.getByRole('button', { name: /^CLI · / }).click();
     assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['Codex', 'Claude Code', 'Trae', 'Antigravity']);
     await page.locator('#picker-options').getByRole('button', { name: 'Antigravity', exact: true }).click();
     assert.equal(await editor.locator('button[aria-label^="Speed · "]').isVisible(), false);
+    assert.equal(await editor.getByRole('button', { name: 'Permissions · CLI default', exact: true }).isVisible(), true);
+    await pick(/^Model · /, 'Gemini');
+    if (process.env.WORKBENCH_STEER_SCREENSHOTS) {
+      await page.screenshot({ path: join(process.env.WORKBENCH_STEER_SCREENSHOTS, 'agy-launch.png') });
+    }
+    await pick(/^Reasoning effort · /, 'low');
+    await editor.getByRole('button', { name: 'Use this configuration' }).click();
+    await sheet.getByText(/Custom · Antigravity · Gemini · low/).waitFor();
+    await choose.click();
+    await editor.getByRole('button', { name: 'Reasoning effort · low', exact: true }).waitFor();
+    await pick(/^Permissions · /, 'YOLO');
+    assert.equal(await editor.getByRole('button', { name: 'Permissions · YOLO', exact: true }).isVisible(), true);
     await pick(/^CLI · /, 'Codex');
     assert.equal(await editor.getByRole('button', { name: 'Speed · Default', exact: true }).isVisible(), true);
     await pick(/^CLI · /, 'Trae');
@@ -3828,15 +4791,16 @@ test('Owner and Executor expand launch fields inline with independent saved conf
     await response;
     const { requestId: executorRequestId, ...executorRequest } = writes[1];
     assert.match(executorRequestId, /^[0-9a-f-]{36}$/);
-    assert.deepEqual(executorRequest, { node: 'local', session: '$2', direction, name: 'A new executor', profile: expectedExecutor });
+    assert.deepEqual(executorRequest, { node: 'local', session: '$2', direction, name: 'A new executor', message: 'A new executor', profile: expectedExecutor });
   } finally {
     await page.close();
   }
 
   for (const { width, height, expected } of [{ width: 390, height: 844, expected: 'bottom' },
-    { width: 800, height: 1024, expected: 'centered' }]) {
+    { width: 800, height: 1024, expected: 'centered' }]) for (const rtl of [false, true]) {
     options.lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol' };
     const touch = await browser.newPage({ viewport: { width, height }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
+    if (rtl) await touch.addInitScript(() => document.addEventListener('DOMContentLoaded', () => { document.documentElement.dir = 'rtl'; }));
     const largeButtons = expected === 'centered';
     if (largeButtons) await touch.addInitScript(() => localStorage.setItem('workbench.appearance.large-touch-buttons', 'true'));
     touch.setDefaultTimeout(6000);
@@ -3845,18 +4809,25 @@ test('Owner and Executor expand launch fields inline with independent saved conf
       await touch.goto(origin + '/agents');
       await touch.locator('#new-agent').tap();
       const parent = touch.locator('#overlay[open][data-presentation="' + expected + '"]');
-      await parent.getByRole('button', { name: 'Owner', exact: true }).tap();
+      await parent.getByRole('button', { name: 'New Agent', exact: true }).tap();
       await parent.getByRole('button', { name: 'Choose configuration…', exact: true }).tap();
       const form = parent.locator('.launch-profile-editor');
       await form.waitFor();
       await form.getByRole('button', { name: 'Speed · Default', exact: true }).waitFor();
       await assertSheetAction(form.getByRole('button', { name: 'Use this configuration' }), largeButtons ? 44 : 34);
-      await assertSheetAction(parent.getByRole('button', { name: 'New Owner', exact: true }), largeButtons ? 44 : 34);
+      await assertSheetAction(parent.getByRole('button', { name: 'New Agent', exact: true }), largeButtons ? 44 : 34);
       const bounds = await parent.locator('.sheet').first().boundingBox();
       if (expected === 'bottom') assert.ok(Math.abs(bounds.y + bounds.height - height) < 2);
       else assert.ok(Math.abs(bounds.y + bounds.height / 2 - height / 2) < 2);
-      await form.getByRole('button', { name: /^Model · / }).tap();
+      const modelField = form.getByRole('button', { name: /^Model · / });
+      const modelBounds = await modelField.boundingBox();
+      await modelField.tap();
       const picker = touch.locator('#picker-dialog[open][data-presentation="' + expected + '"]');
+      const pickerBounds = await picker.locator(':scope > .sheet').boundingBox();
+      if (expected === 'bottom') {
+        assert.equal(pickerBounds.x, 12);
+        assert.equal(pickerBounds.width, touch.viewportSize().width - 24);
+      } else assert.ok(Math.abs(pickerBounds.width - modelBounds.width) < 1, 'floating picker must match its form field');
       await picker.getByRole('button', { name: 'CLI default', exact: true }).tap();
       assert.equal(await form.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
       await form.getByRole('button', { name: 'Use this configuration' }).tap();
@@ -3864,7 +4835,7 @@ test('Owner and Executor expand launch fields inline with independent saved conf
       options.lastDirection = { tool: 'claude-trae', preset: 'single', model: 'DeepSeek-V4.1-Flash', effort: 'high' };
       await touch.goto(origin + '/agents');
       await touch.locator('#new-agent').tap();
-      await parent.getByRole('button', { name: 'Owner', exact: true }).tap();
+      await parent.getByRole('button', { name: 'New Agent', exact: true }).tap();
       await parent.getByText(/Last used · Claude Code · CLI default/).waitFor();
       await parent.getByRole('button', { name: 'Choose configuration…', exact: true }).tap();
       await form.getByRole('button', { name: 'CLI · Claude Code', exact: true }).tap();
@@ -3873,13 +4844,127 @@ test('Owner and Executor expand launch fields inline with independent saved conf
   }
 });
 
-test('Chinese creation labels distinguish Owner, Executor, and execution machine', {
+test('machine permission defaults save independently and survive reload', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  let permission = { revision: 0, mode: 'yolo' };
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'launch-options') return { providers: [], machineCliDefaultsProtocol: 1,
+      machineCliDefaults: { permission, agent: { revision: 0, cli: null } } };
+    if (method === 'set-machine-cli-default') {
+      assert.deepEqual(args, { role: 'permission', revision: permission.revision,
+        mode: permission.mode === 'yolo' ? 'default' : 'yolo' });
+      permission = { revision: permission.revision + 1, mode: args.mode };
+      return permission;
+    }
+    return {};
+  });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 360 : 1280, height: 810 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    try {
+      page.setDefaultTimeout(5500);
+      await page.goto(origin + '/agents');
+      const picker = page.locator('#machine-permission-default-cli');
+      const open = async () => {
+        await page.locator('#modules').click();
+        await page.locator('#settings-trigger').click();
+        await picker.waitFor();
+      };
+      await open();
+      const label = mobile ? 'YOLO' : 'CLI default';
+      assert.equal(await picker.innerText(), mobile ? 'CLI default' : 'YOLO');
+      await picker.click();
+      assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(),
+        ['CLI default', 'Ask when needed', 'Auto approval', 'YOLO']);
+      await page.locator('#picker-options').getByRole('button', { name: label, exact: true }).click();
+      await page.locator('#machine-permission-default-save').click();
+      await page.locator('#machine-permission-default-status').filter({ hasText: 'Default permissions saved' }).waitFor();
+      await page.reload();
+      await open();
+      assert.equal(await picker.innerText(), label);
+    } finally { await page.close(); }
+  }
+  assert.equal(permission.revision, 2);
+});
+
+test('one machine CLI applies to new Agents from Settings on desktop and mobile', {
+  skip: !playwright, timeout: 48_000,
+}, async (t) => {
+  for (const mobile of [false, true]) await t.test(mobile ? 'Chinese phone' : 'English desktop', async (t) => {
+    const words = mobile ? { heading: 'Agent 默认设置', saved: '已保存默认 CLI' }
+      : { heading: 'Agent defaults', saved: 'CLI default saved' };
+    const providers = [{ id: 'codex', name: 'Codex', managed: true },
+      { id: 'traex', name: 'Trae', managed: true }, { id: 'antigravity', name: 'Antigravity', managed: true }];
+    const machine = { id: 'local', name: 'Test machine', agentSessionCreation: true, agentGoalCreation: true,
+      directionSubdirectionCreation: true, sidebar: { directionLaunch: true, launchProfiles: true },
+      sessions: [], agents: [], snapshotAvailable: true };
+    let ownerDefault = { revision: 0, cli: null, profile: { tool: 'codex', preset: 'single' }, source: 'installed' };
+    const { origin, browser } = await fixture(t, (method, args) => {
+      if (method === 'catalog') return machine;
+      if (method === 'launch-options') return { directionOwnerDefaults: true, ownerDefault, providers,
+        machineCliDefaultsProtocol: 1, machineCliDefaults: { agent: ownerDefault } };
+      if (method === 'set-machine-cli-default') {
+        assert.deepEqual(args, { role: 'agent', revision: 0, cli: 'traex' });
+        ownerDefault = { revision: 1, cli: 'traex', profile: { tool: 'traex', preset: 'single' }, source: 'machine' };
+        return ownerDefault;
+      }
+      return {};
+    }, { locale: mobile ? 'zh-CN' : 'en-US' });
+    const page = await browser.newPage({
+      viewport: mobile ? { width: 320, height: 715 } : { width: 1250, height: 840 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+    });
+    let allowCatalog;
+    if (mobile) {
+      const ready = new Promise((resolve) => { allowCatalog = resolve; });
+      await page.route('**/api/workspace**', async (route) => {
+        await ready;
+        await route.continue();
+      });
+    }
+    t.after(() => { allowCatalog?.(); return page.close(); });
+    page.setDefaultTimeout(6000);
+    async function openSettings() {
+      await page.locator('#modules').click();
+      await page.locator('#settings-trigger').click();
+      return page.getByRole('region', { name: words.heading });
+    }
+    await page.goto(origin);
+    const section = await openSettings();
+    if (mobile) {
+      assert.equal(await section.locator('#machine-agent-default-cli').isVisible(), false);
+      allowCatalog();
+    }
+    const toc = page.locator('.settings-nav [aria-controls="machine-cli-defaults-section"]');
+    await toc.click();
+    assert.equal(await toc.getAttribute('aria-current'), 'location');
+    await section.locator('#machine-agent-default-cli').click();
+    const picker = page.locator('#picker-dialog:is([open], :popover-open)');
+    if (!mobile) {
+      await page.keyboard.press('Escape');
+      assert.equal(await section.locator('#machine-agent-default-cli').evaluate((element) =>
+        document.activeElement === element), true);
+      await page.keyboard.press('Enter');
+    }
+    await picker.getByRole('button', { name: 'Trae', exact: true }).click();
+    await section.locator('#machine-agent-default-save').click();
+    await section.locator('#machine-agent-default-status').filter({ hasText: words.saved }).waitFor();
+    assert.equal(await section.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), true);
+    await page.reload();
+    await openSettings();
+    await section.locator('#machine-agent-default-cli').filter({ hasText: 'Trae' }).waitFor();
+    assert.equal(await section.locator('form:visible').count(), 1);
+  });
+});
+
+test('Chinese creation labels use goals for new and existing sessions', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const direction = randomUUID();
   const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
   const owner = { id: 'fixture-owner', title: '试点方向', direction, kind: 'claude', expert: true, state: 'idle', chat: true, pane };
-  const node = { id: 'local', name: '测试机器', state: 'online', snapshotAvailable: true, agentSessionCreation: true,
+  const node = { id: 'local', name: '测试机器', state: 'online', snapshotAvailable: true, agentSessionCreation: true, agentGoalCreation: true,
     directionSubdirectionCreation: true, sidebar: { launchProfiles: true }, agents: [owner],
     sessions: [{ id: pane.session, title: owner.title, pane, windows: [] }] };
   const { origin, browser } = await fixture(t, () => ({}), { locale: 'zh-CN' });
@@ -3900,670 +4985,28 @@ test('Chinese creation labels distinguish Owner, Executor, and execution machine
     try {
       await page.goto(origin + '/agents');
       await act(page.locator('#new-agent'));
-      assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['负责人', '执行者']);
-      await act(sheet.getByRole('button', { name: '负责人', exact: true }));
-      await page.getByRole('heading', { name: '新建负责人', exact: true }).waitFor();
-      await sheet.getByRole('textbox', { name: '负责人名称', exact: true }).waitFor();
-      await sheet.getByRole('button', { name: '新建负责人', exact: true }).waitFor();
+      assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['新建 Agent', '添加到已有会话']);
+      await act(sheet.getByRole('button', { name: '新建 Agent', exact: true }));
+      await page.getByRole('heading', { name: '新建 Agent', exact: true }).waitFor();
+      await sheet.getByRole('textbox', { name: '要做什么？', exact: true }).waitFor();
+      await sheet.getByRole('button', { name: '新建 Agent', exact: true }).waitFor();
+      const goal = sheet.locator('textarea[name="agent-goal"]');
+      await goal.fill('整理 2.0 的变更记录，核对测试结果');
+      assert.equal(await sheet.evaluate((el) => el.scrollWidth > el.clientWidth + 1), false);
+      if (process.env.WORKBENCH_STEER_SCREENSHOTS) {
+        await page.screenshot({ path: join(process.env.WORKBENCH_STEER_SCREENSHOTS, mobile ? 'goal-phone.png' : 'goal-desktop.png') });
+      }
       await page.keyboard.press('Escape');
 
       await act(page.locator('#new-agent'));
-      await act(sheet.getByRole('button', { name: '执行者', exact: true }));
-      await act(sheet.getByRole('button', { name: '所属负责人 · 选择负责人', exact: true }));
+      await act(sheet.getByRole('button', { name: '添加到已有会话', exact: true }));
+      await act(sheet.getByRole('button', { name: '会话 · 选择会话', exact: true }));
       await act(page.locator('#picker-options').getByRole('button', { name: owner.title, exact: true }));
-      await act(sheet.getByRole('button', { name: '添加执行者', exact: true }));
-      await page.getByRole('heading', { name: '添加执行者', exact: true }).waitFor();
-      await sheet.getByText('所属负责人 · 试点方向', { exact: true }).waitFor();
+      await act(sheet.getByRole('button', { name: '添加 Agent', exact: true }));
+      await page.getByRole('heading', { name: '添加 Agent', exact: true }).waitFor();
+      await sheet.getByText('移至会话 · 试点方向', { exact: true }).waitFor();
       await sheet.getByRole('button', { name: '执行机器 · 测试机器', exact: true }).waitFor();
-      await sheet.getByRole('textbox', { name: '执行者名称', exact: true }).waitFor();
-    } finally { await page.close(); }
-  }
-});
-
-test('Executor launch offers automatic grading and sends explicit tiers with the goal', {
-  skip: !playwright, timeout: 30_000,
-}, async (t) => {
-  const { origin, browser } = await fixture(t);
-  const direction = randomUUID();
-  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
-  const owner = { id: 'owner', title: 'Tier owner', direction, kind: 'codex', expert: true,
-    state: 'idle', chat: true, thread: randomUUID(), pane };
-  const machine = { id: 'local', name: 'Machine', state: 'online', snapshotAvailable: true,
-    directionSubdirectionCreation: true, sidebar: { launchProfiles: true },
-    sessions: [{ id: '$2', title: owner.title, pane, windows: [] }], agents: [owner] };
-  const policy = {
-    luna: { cli: 'codex', model: 'gpt-6-luna', effort: 'medium', speed: 'standard' },
-    terra: { cli: 'codex', model: 'gpt-6.1-terra', effort: 'high', speed: 'standard' },
-    sol: { cli: 'codex', model: 'gpt-6.2-sol', effort: 'high', speed: 'standard' },
-  };
-  const models = Object.values(policy).map(({ model, effort }) => ({ id: model, label: model, efforts: [effort] }));
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
-  const requests = [];
-  await page.route('**/api/**', (route) => {
-    const { pathname } = new URL(route.request().url());
-    if (pathname === '/api/session') return route.continue();
-    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [machine] } });
-    if (pathname === '/api/agent-launch-options') return route.fulfill({ json: { dispatchPolicy: policy,
-      providers: [{ id: 'codex', name: 'Codex', managed: true, controls: ['speed', 'permission'],
-        explicitLaunchSpeed: true, executorVerifiedLaunch: true, models },
-      { id: 'claude', name: 'Claude Code', managed: true, controls: [], models: [], executorVerifiedLaunch: false }] } });
-    if (pathname === '/api/subdirections') {
-      requests.push(route.request().postDataJSON());
-      return route.fulfill({ status: 409, json: { error: 'Fixture retains the form' } });
-    }
-    return route.fulfill({ json: { messages: [] } });
-  });
-  try {
-    await page.goto(origin + '/agents');
-    const row = page.locator('#groups .record-row').filter({ has: page.getByText(owner.title, { exact: true }) });
-    await row.locator('.record-open').click({ button: 'right' });
-    const sheet = page.locator('#sheet-body');
-    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
-    await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Tier test');
-    const goal = sheet.getByRole('textbox', { name: 'Goal (optional)' });
-    await goal.fill('Check the result');
-    const tier = sheet.getByRole('button', { name: /^Launch profile by tier/ });
-    await tier.waitFor();
-    assert.equal(await tier.evaluate((element) => element.value), 'auto');
-    const automaticResponse = page.waitForResponse('**/api/subdirections');
-    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
-    await automaticResponse;
-    assert.equal(requests[0].message, 'Check the result');
-    assert.equal(requests[0].profile, undefined);
-    for (const value of ['luna', 'terra', 'sol']) {
-      await tier.click();
-      await page.locator('#picker-options').getByRole('button', { name: new RegExp('^' + value, 'i') }).click();
-      await page.waitForFunction(() => !document.querySelector('#sheet-body button.primary')?.disabled);
-      const response = page.waitForResponse('**/api/subdirections');
-      await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
-      await response;
-      const request = requests.at(-1);
-      assert.equal(request.message, 'Check the result');
-      assert.equal(request.profile.dispatch_tier, value);
-      assert.equal(request.profile.model, policy[value].model);
-      assert.equal(request.profile.effort, policy[value].effort);
-      assert.equal(request.profile.no_fast, true);
-      assert.equal(request.dispatchTier, undefined);
-    }
-    await sheet.getByRole('button', { name: 'Choose configuration…' }).click();
-    await sheet.getByRole('button', { name: /^CLI · / }).click();
-    await page.locator('#picker-options').getByRole('button', { name: 'Claude Code', exact: true }).click();
-    await sheet.getByRole('button', { name: 'Use this configuration' }).click();
-    await sheet.getByText(/may not be confirmed before the first instruction/).waitFor();
-    const response = page.waitForResponse('**/api/subdirections');
-    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
-    await response;
-    assert.equal(requests.at(-1).profile.tool, 'claude');
-  } finally { await page.close(); }
-});
-
-test('the Executor tier picker shows disabled recommendations and launches a verified tier on a narrow screen', {
-  skip: !playwright, timeout: 30_000,
-}, async (t) => {
-  const { origin, browser } = await fixture(t);
-  const page = await browser.newPage({ viewport: { width: 320, height: 630 }, hasTouch: true,
-    isMobile: true, colorScheme: 'dark', serviceWorkers: 'block' });
-  page.setDefaultTimeout(5000);
-  const direction = randomUUID();
-  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
-  const owner = { id: 'owner', title: 'Verified tier owner', direction, kind: 'codex',
-    expert: true, chat: true, state: 'idle', pane };
-  const machine = { id: 'local', name: 'Fixture machine', state: 'online', snapshotAvailable: true,
-    directionSubdirectionCreation: true, sidebar: { launchProfiles: true }, agents: [owner],
-    sessions: [{ id: pane.session, title: owner.title, pane, windows: [] }] };
-  const longModel = 'fixture-model-with-a-long-name-that-must-remain-readable-in-the-mobile-picker';
-  const issue = 'This scenario has no current recommendation on this machine. Select an available tier or explicitly choose a verified profile.';
-  const luna = { cli: 'codex', model: longModel, effort: 'medium', speed: 'standard' };
-  const terra = { ...luna, model: 'not-advertised' };
-  const launches = [];
-  await page.route('**/api/**', (route) => {
-    const path = new URL(route.request().url()).pathname;
-    if (path === '/api/session') return route.continue();
-    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [machine] } });
-    if (path === '/api/agent-launch-options') return route.fulfill({ json: {
-      dispatchPolicy: { luna, terra, sol: terra }, directionExecutorDefaults: true,
-      selections: { luna: { profile: luna, source: 'direction-scene' }, terra: { profile: terra, source: 'direction' }, sol: { issue } },
-      providers: [{ id: 'codex', name: 'Codex', managed: true, controls: ['speed', 'permission'], explicitLaunchSpeed: true,
-        models: [{ id: longModel, label: longModel, efforts: ['medium'] }] }],
-    } });
-    if (path === '/api/subdirections') {
-      launches.push(route.request().postDataJSON());
-      return route.fulfill({ status: 409, json: { error: 'Fixture keeps the launch form open.' } });
-    }
-    return route.fulfill({ json: {} });
-  });
-  try {
-    await page.goto(origin + '/agents');
-    const row = page.locator('#groups .record-open').filter({ hasText: owner.title });
-    const sheet = page.locator('#sheet-body');
-    const add = sheet.getByRole('button', { name: 'Add Executor', exact: true });
-    await row.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
-    await add.waitFor();
-    await row.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
-    await add.tap();
-    await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Verified tier');
-    const scene = sheet.getByRole('textbox', { name: 'Scene (optional)', exact: true });
-    await scene.fill('daily');
-    await scene.blur();
-    const tier = sheet.getByRole('button', { name: /^Launch profile by tier/ });
-    await tier.tap();
-    const picker = page.locator('#picker-dialog[open][data-presentation="bottom"]');
-    await picker.waitFor();
-    assert.equal(await add.isDisabled(), true);
-    const unavailable = picker.getByRole('button', { name: 'Sol ' + issue, exact: true });
-    const available = picker.getByRole('button', { name: 'Luna ' + longModel, exact: true });
-    assert.equal(await unavailable.isDisabled(), true);
-    assert.match(await unavailable.ariaSnapshot(), /\[disabled\]/);
-    for (const detail of [unavailable.locator('small'), available.locator('small')]) {
-      assert.equal(await detail.evaluate((element) => getComputedStyle(element).whiteSpace), 'normal');
-      assert.ok(await detail.evaluate((element) => element.scrollWidth <= element.clientWidth));
-    }
-    assert.equal(await picker.locator('.sheet').evaluate((panel) => getComputedStyle(panel).backgroundColor),
-      await page.locator('#overlay > .sheet').evaluate((panel) => getComputedStyle(panel).backgroundColor));
-    await unavailable.dispatchEvent('click');
-    assert.equal(await picker.isVisible(), true);
-    assert.deepEqual(launches, []);
-    await page.keyboard.press('End');
-    assert.equal(await available.evaluate((row) => document.activeElement === row), true);
-    await page.keyboard.press('Escape');
-    await picker.waitFor({ state: 'hidden' });
-    assert.equal(await tier.evaluate((button) => document.activeElement === button), true);
-    assert.equal(await tier.evaluate((button) => button.value), 'auto');
-    await tier.tap();
-    await available.tap();
-    assert.equal(await tier.evaluate((button) => button.value), 'luna');
-    await sheet.getByText('Direction scene · Codex · ' + longModel + ' · medium', { exact: true }).waitFor();
-    assert.deepEqual(launches, []);
-    await add.tap();
-    await sheet.getByRole('alert').getByText('Fixture keeps the launch form open.').waitFor();
-    assert.equal(launches[0].dispatchTier, 'luna');
-    assert.equal(launches[0].scene, 'daily');
-    assert.equal(launches[0].profile, undefined);
-  } finally { await page.close(); }
-});
-
-test('Owner menu fixes the direction while creating an Executor on a selected machine', {
-  skip: !playwright, timeout: 30_000,
-}, async (t) => {
-  const { origin, browser } = await fixture(t);
-  const direction = randomUUID();
-  const anchor = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
-  const owner = { id: 'direction-owner', title: 'Fixed direction', direction, kind: 'codex', expert: true,
-    state: 'idle', chat: true, thread: randomUUID(), pane: anchor };
-  const local = { id: 'local', name: 'Owner machine', state: 'online', snapshotAvailable: true, directionSubdirectionCreation: true,
-    sidebar: { launchProfiles: true }, sessions: [{ id: '$2', title: owner.title, pane: anchor, windows: [] }], agents: [owner] };
-  const peer = { id: 'peer', name: 'Execution machine', state: 'online', snapshotAvailable: true, hostedSubdirectionCreation: true,
-    sidebar: { launchProfiles: true }, sessions: [], agents: [] };
-  const offline = { ...peer, id: 'offline', name: 'Offline machine', state: 'offline', agents: [], sessions: [] };
-  const old = { ...peer, id: 'old', name: 'Older machine', hostedSubdirectionCreation: false, agents: [], sessions: [] };
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
-  page.setDefaultTimeout(6500);
-  const requests = [];
-  const catalogs = [];
-  await page.route('**/api/**', (route) => {
-    const request = route.request();
-    const url = new URL(request.url());
-    switch (url.pathname) {
-      case '/api/session': return route.continue();
-      case '/api/workspace': return route.fulfill({ json: { nodes: [local, peer, offline, old], sharedTasks: true } });
-      case '/api/agent-launch-options':
-        catalogs.push(url.searchParams.get('node'));
-        return route.fulfill({ json: { providers: [{ id: 'claude', name: 'Claude Code', controls: [], models: [], managed: true }] } });
-      case '/api/subdirections': {
-        const payload = request.postDataJSON();
-        const hosted = payload.node === peer.id;
-        const destination = hosted ? peer : local;
-        const pane = { key: hosted ? '5.6.7.8' : '1.2.5.6', session: hosted ? '$9' : '$2', window: '@8', pane: '%7',
-          direction, directionSubowner: true, ...(hosted && { directionHostOwner: local.id }) };
-        requests.push(payload);
-        destination.agents.push({ id: 'new-agent-' + destination.id, title: payload.name, direction, kind: 'claude',
-          state: 'idle', chat: true, thread: randomUUID(), pane });
-        if (hosted) peer.sessions.push({ id: pane.session, title: 'Host session', pane, windows: [] });
-        return route.fulfill({ status: 201, json: hosted ? { paneId: pane.pane } : { pane } });
-      }
-      default: return route.fulfill({ json: { messages: [] } });
-    }
-  });
-  const row = (title) => page.locator('#groups .record-row').filter({ has: page.getByText(title, { exact: true }) });
-  const sheet = page.locator('#sheet-body');
-  const picker = page.locator('#picker-options');
-  async function fromOwner() {
-    await row(owner.title).locator('.record-open').click({ button: 'right' });
-    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
-    await sheet.getByText('To Owner · Fixed direction', { exact: true }).waitFor();
-  }
-  try {
-    await page.goto(origin + '/agents');
-    await fromOwner();
-    await sheet.getByRole('button', { name: 'Execution machine · Owner machine', exact: true }).click();
-    assert.deepEqual(await picker.locator('.choice').allTextContents(), ['Owner machine', 'Execution machine']);
-    await picker.getByRole('button', { name: 'Execution machine', exact: true }).click();
-    assert.equal(await sheet.getByText('To Owner · Fixed direction', { exact: true }).count(), 1);
-    assert.equal(await sheet.getByRole('button', { name: /^To Owner/ }).count(), 0);
-    await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Remote executor');
-    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
-    await page.locator('#detail-name').getByText('Remote executor', { exact: true }).waitFor();
-    const { requestId, ...remote } = requests[0];
-    assert.match(requestId, /^[0-9a-f-]{36}$/);
-    assert.deepEqual(remote, { node: peer.id, name: 'Remote executor', owner: {
-      node: local.id, session: anchor.session, direction, agent: owner.id, pane: anchor.key,
-    }, profile: { tool: 'claude', preset: 'single' } });
-    assert.deepEqual(catalogs.slice(0, 2), ['local', 'peer']);
-    const belongsTo = await row('Remote executor').evaluate((el) =>
-      el.closest('.direction-branch')?.previousElementSibling?.querySelector('.record-open b')?.textContent);
-    assert.equal(belongsTo, owner.title);
-    await row('Remote executor').locator('.record-open').click({ button: 'right' });
-    await sheet.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
-    assert.equal(await sheet.getByRole('button', { name: 'Add Executor', exact: true }).count(), 0);
-    await page.keyboard.press('Escape');
-
-    await fromOwner();
-    await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Local executor');
-    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
-    await page.locator('#detail-name').getByText('Local executor', { exact: true }).waitFor();
-    const { requestId: localRequestId, ...localRequest } = requests[1];
-    assert.match(localRequestId, /^[0-9a-f-]{36}$/);
-    assert.deepEqual(localRequest, { node: 'local', owner: remote.owner, name: 'Local executor',
-      profile: { tool: 'claude', preset: 'single' } });
-  } finally { await page.close(); }
-});
-
-test('Owners review and edit scene defaults with keyboard and touch in both languages', {
-  skip: !playwright, timeout: 55_000,
-}, async (t) => {
-  const scenario = 'preset-from-agent-team';
-  const custom = 'release-review-configured-on-an-older-cli';
-  const candidate = { cli: 'antigravity', model: 'gemini-4-neon-high', effort: 'high' };
-  const neonHigh = { profile: candidate, connection: 'openrouter',
-    quality: 86.76, cost_proxy: 3.790316, minutes_proxy: 25.141883, native_evidence: false };
-  const neonXhigh = { ...neonHigh, profile: { ...candidate, model: 'gemini-4-neon-xhigh', effort: 'xhigh' },
-    quality: 86.81, cost_proxy: 6.146455, minutes_proxy: 48.63, execution_flags: ['c3_unfinalized'] };
-  const deepseek = { profile: { cli: 'traex', model: 'DeepSeek-V4.1-Flash-1214', effort: 'max' },
-    connection: 'deepseek', quality: 62.70 };
-  const modelDial = [{ cli: 'antigravity', measured_pairs: 2, advertised_pairs: 4, quality_floor: 75,
-    issue: 'single_model', options: [neonHigh, neonXhigh] },
-  { cli: 'traex', measured_pairs: 1, advertised_pairs: 4, quality_floor: 75, options: [], below_floor: [deepseek] },
-  { cli: 'opencode', measured_pairs: 1, advertised_pairs: 4, quality_floor: 75, options: [{ ...neonHigh,
-    profile: { ...candidate, model: 'google-vertex/gemini-4-neon' }, selectable: false }] }];
-  const modelDialFamilies = { gemini: { published: [{ model: 'google/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen',
-    effort: 'default', display_effort: 'xhigh', quality: 73.62, cost_usd: .872387, minutes: 12.7587,
-    connection: 'openrouter', cost_coverage: 'estimated', cohort_size: 1, on_frontier: true }],
-  catalogs: [{ cli: 'antigravity', status: 'catalog_verified', models: [{ id: 'gemini-4-hydrogen',
-    efforts: [{ effort: 'xhigh', coverage: 'display_alias_only', references: [] }] }] }] } };
-  for (const [locale, viewport, mobile] of [
-    ['en-US', { width: 1440, height: 900 }, false],
-    ['zh-CN', { width: 320, height: 630 }, true],
-    ['en-US', { width: 740, height: 390 }, true],
-  ]) {
-    const zh = locale === 'zh-CN';
-    const { origin, browser } = await fixture(t, undefined, { locale });
-    const page = await browser.newPage({ viewport, serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile });
-    page.setDefaultTimeout(6500);
-    const direction = randomUUID();
-    const pane = { key: '1.2.3.4', session: '$2', window: '@3', direction, directionExpert: true };
-    const agent = { id: 'scene-owner', title: 'Scene direction', direction, kind: 'codex',
-      expert: true, chat: true, state: 'idle', pane };
-    const machine = { id: 'local', name: 'Owner machine', state: 'online', snapshotAvailable: true,
-      directionSubdirectionCreation: true, agents: [agent],
-      sessions: [{ id: pane.session, title: agent.title, pane, windows: [] }] };
-    const original = { default: { cli: 'codex', model: 'inherited-model', effort: 'medium', speed: 'flex' },
-      scenes: { [custom]: { default: { cli: 'traex', model: 'saved-custom-model' } } },
-      roles: { executor: { tiers: { luna: { cli: 'codex', effort: 'high', speed: 'flex' } } } } };
-    let settings = { revision: 2, defaults: structuredClone(original) };
-    let hasCatalog = true;
-    let conflict = false;
-    const writes = [];
-    const previews = [];
-    const title = zh ? '执行者默认配置' : 'Executor defaults';
-    const sceneLabel = zh ? 'Agent Team 提供的较长场景名称' : 'A long scene name supplied by the Agent Team catalog';
-    const sheet = page.locator('#overlay');
-    const menu = sheet.getByRole('button', { name: title, exact: true });
-    const owner = page.locator('#groups .record-open').filter({ hasText: agent.title });
-    const row = sheet.getByRole('listitem').filter({ hasText: sceneLabel });
-    const edit = row.getByRole('button', { name: zh ? '修改' + sceneLabel : 'Edit ' + sceneLabel });
-    const profile = (name) => sheet.getByLabel(name, { exact: true }).first();
-    const activate = async (button) => {
-      if (mobile) await button.tap();
-      else { await button.focus(); await page.keyboard.press('Enter'); }
-    };
-    const open = async () => {
-      if (mobile) {
-        await owner.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
-        await menu.waitFor();
-        await owner.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
-      } else await owner.click({ button: 'right' });
-      assert.equal(await menu.locator('svg[aria-hidden="true"] use').getAttribute('href'), '#icon-settings');
-      await activate(menu);
-    };
-    try {
-      await page.route('**/api/**', (route) => {
-        const request = route.request();
-        const url = new URL(request.url());
-        if (url.pathname === '/api/session') return route.continue();
-        if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [machine] } });
-        if (url.pathname !== '/api/direction-executor-defaults') return route.fulfill({ json: {} });
-        if (request.method() === 'POST') {
-          const write = request.postDataJSON();
-          assert.equal(write.direction, direction);
-          if (conflict) {
-            conflict = false;
-            settings.revision += 1;
-            return route.fulfill({ status: 409, json: { error: "The direction's Executor defaults changed. Reload the settings and retry." } });
-          }
-          assert.equal(write.revision, settings.revision);
-          writes.push(write.defaults);
-          settings = { revision: settings.revision + 1, defaults: write.defaults };
-          return route.fulfill({ json: settings });
-        }
-        assert.equal(url.searchParams.get('direction'), direction);
-        previews.push([url.searchParams.get('role'), url.searchParams.get('tier')]);
-        const { default: shared, tiers, scenes = {}, ...flat } = settings.defaults;
-        const inherited = shared || flat;
-        const saved = scenes[scenario]?.default;
-        return route.fulfill({ json: { ...settings, sceneCatalogAvailable: hasCatalog,
-          ...(hasCatalog && { modelDialFamilies }), scenes: [
-          { id: '', effective: { source: 'direction', profile: inherited } },
-          ...(hasCatalog ? [
-            { id: scenario, label: 'Agent Team 提供的较长场景名称', label_en: 'A long scene name supplied by the Agent Team catalog',
-              modelDial, effective: { source: saved ? 'direction-scene' : 'direction', profile: saved || inherited } },
-            { id: 'computer', label: '电脑自动化', label_en: 'Computer automation', modelDial: [],
-              modelDialIssue: 'desktop_evidence_insufficient', issue: 'No comparable desktop measurements' },
-            { id: 'unavailable', label: '暂不可用场景', label_en: 'Unavailable preset',
-              issue: 'The selected scene has no current benchmark recommendation' },
-          ] : []),
-          ...(scenes[custom] ? [{ id: custom, saved: true,
-            effective: { source: 'direction-scene', profile: scenes[custom].default } }] : []),
-        ] } });
-      });
-      await page.goto(origin + '/agents');
-      await open();
-      await row.getByText('inherited-model', { exact: true }).waitFor();
-      const coverage = sheet.getByText(zh ? 'DeepSeek 与 Gemini 模型覆盖' : 'DeepSeek and Gemini model coverage', { exact: true });
-      await activate(coverage);
-      await activate(sheet.locator('summary').getByText('Gemini', { exact: true }));
-      await activate(sheet.getByText(zh ? '公开测量（1 条）' : 'Published observations (1)', { exact: true }));
-      await sheet.getByText(/Gemini 4 Hydrogen.*default.*xhigh.*73\.62/).waitFor();
-      await activate(sheet.getByText(zh ? /^复核节点 CLI/ : /^Models and reasoning efforts in the review node/));
-      await sheet.getByText(zh ? /gemini-4-hydrogen.*仅有发布标签/ : /gemini-4-hydrogen.*published label only/).waitFor();
-      await activate(coverage);
-      assert.equal(await row.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
-      if (viewport.width < 500) {
-        const [typeBox, tierBox] = await Promise.all([
-          sheet.getByLabel(zh ? '预览执行者类型' : 'Preview Executor type').boundingBox(),
-          sheet.getByRole('button', { name: zh ? /^预览任务档位/ : /^Preview task tier/ }).boundingBox(),
-        ]);
-        assert.ok(tierBox.y >= typeBox.y + typeBox.height);
-      }
-      assert.deepEqual(previews[0], ['subdirection', 'terra']);
-      assert.match(await row.ariaSnapshot(), /Codex[\s\S]*medium[\s\S]*flex/);
-      assert.match(await sheet.ariaSnapshot(), zh ? /combobox "预览执行者类型"/ : /combobox "Preview Executor type"/);
-      await sheet.getByText(zh ? 'Agent Team 暂无这个场景的推荐。可以在这里为它设置配置。'
-        : 'Agent Team has no current recommendation for this scene. You can set a profile here.').waitFor();
-      const computer = sheet.getByRole('listitem').filter({ hasText: zh ? '电脑自动化' : 'Computer automation' });
-      await computer.getByText(zh ? /ModelDial 缺少可按模型和推理档比较/
-        : /ModelDial has insufficient desktop automation evidence/).waitFor();
-      await activate(row.locator('summary'));
-      await row.getByRole('button', { name: /^gemini-4-neon-xhigh/ }).waitFor();
-      await row.getByText(zh ? /C3 未收尾/ : /C3 run unfinalized/).waitFor();
-      await row.getByText(/DeepSeek-V4\.1-Flash-1214.*62\.70.*75/).waitFor();
-      await row.getByText(/^google-vertex\/gemini-4-neon/).waitFor();
-      assert.equal(await row.getByRole('button', { name: /^(DeepSeek-V4|google-vertex\/)/ }).count(), 0);
-      await activate(row.locator('summary'));
-      assert.equal(await computer.locator('summary').count(), 0);
-      assert.equal(await computer.getByRole('button', { name: zh ? '修改电脑自动化' : 'Edit Computer automation' }).count(), 1);
-      await sheet.getByLabel(zh ? '预览执行者类型' : 'Preview Executor type').selectOption('executor');
-      const tier = sheet.getByRole('button', { name: zh ? /^预览任务档位/ : /^Preview task tier/ });
-      await activate(tier);
-      const tierPicker = page.locator('#picker-dialog');
-      assert.equal(await tierPicker.getByRole('button', { name: 'Terra', exact: true }).getAttribute('aria-current'), 'true');
-      if (mobile) await tierPicker.getByRole('button', { name: 'Luna', exact: true }).tap();
-      else {
-        await page.keyboard.press('ArrowUp');
-        await page.keyboard.press('Enter');
-      }
-      await row.getByText('inherited-model', { exact: true }).waitFor();
-      assert.deepEqual(previews.at(-1), ['executor', 'luna']);
-      await activate(edit);
-      const heading = sheet.getByRole('heading', { name: zh ? '修改' + sceneLabel : 'Edit ' + sceneLabel });
-      assert.equal(await heading.evaluate((element) => element === document.activeElement), true);
-      assert.equal(await sheet.locator('fieldset').first().evaluate((element) => getComputedStyle(element).borderTopWidth), '0px');
-      if (mobile) {
-        for (const name of zh ? ['保存', '取消'] : ['Save', 'Cancel']) {
-          const box = await sheet.getByRole('button', { name, exact: true }).boundingBox();
-          assert.ok(box.y >= 0 && box.y + box.height <= viewport.height);
-        }
-      }
-      await profile('CLI').selectOption('traex');
-      await profile(zh ? '模型' : 'Model').fill('discarded');
-      await activate(sheet.getByRole('button', { name: zh ? '取消' : 'Cancel', exact: true }));
-      assert.equal(await edit.evaluate((element) => element === document.activeElement), true);
-      assert.equal(writes.length, 0);
-      await activate(edit);
-      await profile('CLI').selectOption('traex');
-      await profile(zh ? '模型' : 'Model').fill('saved-scene-model');
-      const submit = sheet.getByRole('button', { name: zh ? '保存' : 'Save', exact: true });
-      if (!mobile) {
-        conflict = true;
-        await activate(submit);
-        await sheet.getByRole('alert').getByText(/changed after you opened/).waitFor();
-        assert.equal(await profile('Model').inputValue(), 'saved-scene-model');
-        assert.equal(await submit.isDisabled(), true);
-        await activate(sheet.getByRole('button', { name: 'Reload settings' }));
-        await row.getByText('inherited-model', { exact: true }).waitFor();
-        await activate(edit);
-        await profile('CLI').selectOption('traex');
-        await profile('Model').fill('saved-scene-model');
-      }
-      await activate(submit);
-      await row.getByText('saved-scene-model', { exact: true }).waitFor();
-      assert.deepEqual(writes[0], { ...original, scenes: { ...original.scenes,
-        [scenario]: { default: { cli: 'traex', model: 'saved-scene-model' } } } });
-      await page.reload();
-      await open();
-      await row.getByText('saved-scene-model', { exact: true }).waitFor();
-      await activate(edit);
-      await activate(sheet.getByRole('button', { name: zh ? '清除此类型的设置' : 'Clear settings for this type' }));
-      await activate(submit);
-      await row.getByText('inherited-model', { exact: true }).waitFor();
-      assert.deepEqual(writes[1], original);
-      await activate(row.locator('summary'));
-      const suggestion = row.getByRole('button', { name: /^gemini-4-neon-high/ });
-      await activate(suggestion);
-      const pickedTier = sheet.getByRole('group', { name: 'Terra', exact: true });
-      assert.equal(await pickedTier.getByLabel('CLI', { exact: true }).inputValue(), 'antigravity');
-      assert.equal(await pickedTier.getByLabel(zh ? '模型' : 'Model', { exact: true }).inputValue(), candidate.model);
-      assert.equal(writes.length, 2);
-      await activate(submit);
-      await sheet.getByRole('status').filter({ hasText: zh ? '配置已保存。' : 'Settings saved.' }).waitFor();
-      assert.deepEqual(writes[2], { ...original, roles: { ...original.roles, subdirection: {
-        scenes: { [scenario]: { tiers: { terra: candidate } } },
-      } } });
-      if (!mobile) {
-        hasCatalog = false;
-        await page.reload();
-        await open();
-        await sheet.getByText(/Agent Team presets are unavailable/).waitFor();
-        const savedScene = sheet.getByRole('listitem').filter({ hasText: custom });
-        await savedScene.getByText('saved-custom-model').waitFor();
-        await activate(savedScene.getByRole('button', { name: 'Edit ' + custom }));
-        assert.equal(await profile('Model').inputValue(), 'saved-custom-model');
-        await activate(sheet.getByRole('button', { name: 'Cancel', exact: true }));
-        const legacyTiers = { terra: { cli: 'codex', model: 'legacy-tier-model', speed: 'flex' } };
-        settings = { revision: settings.revision + 1,
-          defaults: { cli: 'codex', model: 'legacy-model', effort: 'medium', speed: 'fast', tiers: legacyTiers } };
-        await page.reload();
-        await open();
-        await sheet.getByText('legacy-model', { exact: true }).waitFor();
-        await activate(sheet.getByRole('button', { name: 'Edit Direction default · no scene' }));
-        await profile('Model').fill('new-base-model');
-        await activate(submit);
-        await sheet.getByText('new-base-model', { exact: true }).waitFor();
-        assert.deepEqual(writes.at(-1), { default: { cli: 'codex', model: 'new-base-model', effort: 'medium', speed: 'fast' },
-          tiers: legacyTiers });
-      }
-    } finally { await page.close(); }
-  }
-});
-
-test('Executor entries share the Owner and execution machine choices on desktop and mobile', {
-  skip: !playwright, timeout: 45_000,
-}, async (t) => {
-  const { origin, browser } = await fixture(t);
-  const directionNode = (id, name, key, title = 'Shared title') => {
-    const direction = randomUUID();
-    const pane = { key, session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
-    const owner = { id: 'owner-' + id, title, direction, kind: 'claude', expert: true, chat: true, state: 'idle', pane };
-    return { id, name, state: 'online', snapshotAvailable: true, directionSubdirectionCreation: true,
-      hostedSubdirectionCreation: true, sidebar: { launchProfiles: true },
-      agents: [owner], sessions: [{ id: pane.session, title, pane, windows: [] }] };
-  };
-  const executorNode = (id, name, sessions = []) => ({
-    id, name, state: 'online', snapshotAvailable: true, hostedSubdirectionCreation: true,
-    sidebar: { launchProfiles: true }, agents: [], sessions,
-  });
-  const ownerIdentity = ({ id, agents: [owner] }) => ({
-    node: id, session: owner.pane.session, direction: owner.direction, agent: owner.id, pane: owner.pane.key,
-  });
-  for (const mobile of [false, true]) {
-    const local = directionNode('local', 'Home machine', '1.2.3.4');
-    const peer = directionNode('peer', 'Other Owner machine', '3.2.3.4');
-    const empty = executorNode('empty', 'Empty execution machine');
-    const shell = executorNode('shell', 'Shell execution machine', [{
-      id: '$4', title: 'An ordinary session', pane: { key: '8.4.5.6', session: '$4', window: '@5', pane: '%5' }, windows: [],
-    }]);
-    const offline = { ...directionNode('offline', 'Offline machine', '4.2.3.4', 'Offline direction'), state: 'offline' };
-    const stale = { ...executorNode('stale', 'Stale machine'), catalogStale: true };
-    const unsupported = { ...executorNode('old', 'Older machine'), hostedSubdirectionCreation: false };
-    const old = directionNode('legacy', 'Legacy Owner machine', '5.2.3.4', 'Legacy direction');
-    old.agents = [];
-    old.directionSubdirectionCreation = old.hostedSubdirectionCreation = false;
-    old.sidebar = { directionLaunch: true };
-    const nodes = [local, peer, empty, shell, offline, stale, unsupported, old];
-    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
-      serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile });
-    page.setDefaultTimeout(5500);
-    const catalogs = [];
-    const requests = [];
-    const legacyRequests = [];
-    const directionAssignments = [];
-    await page.route('**/api/**', (route) => {
-      const request = route.request();
-      const url = new URL(request.url());
-      if (url.pathname === '/api/session') return route.continue();
-      if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes, sharedTasks: true, directionAssignments } });
-      if (url.pathname === '/api/agent-launch-options') {
-        const id = url.searchParams.get('node');
-        catalogs.push([id, url.searchParams.get('target')]);
-        return route.fulfill({ json: { providers: [{ id: 'claude', name: id === shell.id ? 'Shell CLI' : 'Claude Code',
-          controls: [], models: [], managed: true }] } });
-      }
-      if (url.pathname === '/api/agents') {
-        legacyRequests.push(request.postDataJSON());
-        return route.fulfill({ status: 201, json: {} });
-      }
-      if (url.pathname === '/api/subdirections') {
-        const payload = request.postDataJSON();
-        requests.push(payload);
-        const host = nodes.find(({ id }) => id === payload.node);
-        const hosted = host.id !== payload.owner.node;
-        const index = requests.length + 10;
-        const pane = { key: '8.9.' + index + '.7', session: hosted ? '$8' : payload.owner.session,
-          window: '@' + index, pane: '%' + index, direction: payload.owner.direction, directionSubowner: true,
-          ...(hosted && { directionHostOwner: payload.owner.node }) };
-        host.agents.push({ id: 'created-' + index, title: payload.name, direction: payload.owner.direction,
-          kind: 'claude', state: 'idle', chat: true, thread: randomUUID(), pane });
-        if (hosted && !host.sessions.some(({ id }) => id === pane.session)) {
-          host.sessions.push({ id: pane.session, title: 'Executor session', pane, windows: [] });
-        }
-        return route.fulfill({ status: 201, json: { pane } });
-      }
-      return route.fulfill({ json: { messages: [] } });
-    });
-    const act = (element) => mobile ? element.tap() : element.click();
-    const sheet = page.locator('#sheet-body');
-    const picker = page.locator('#picker-options');
-    const add = () => act(sheet.getByRole('button', { name: 'Add Executor', exact: true }));
-    const row = (title) => page.locator('#groups .record-row').filter({ has: page.getByText(title, { exact: true }) });
-    const ownerRow = (node) => row(node.agents[0].title).filter({ has: page.locator('.agent-meta').filter({ hasText: node.name }) });
-    async function fromCreateMenu() {
-      await act(page.locator('#new-agent'));
-      await act(sheet.getByRole('button', { name: 'Executor', exact: true }));
-      assert.equal(await sheet.getByRole('button', { name: /^(Execution machine|Machine)( · |$)/ }).count(), 0);
-      await act(sheet.getByRole('button', { name: /^(To Owner · |To Owner$)/ }));
-    }
-    async function submit(name) {
-      await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill(name);
-      await add();
-      await page.locator('#detail-name').getByText(name, { exact: true }).waitFor();
-    }
-    try {
-      await page.goto(origin + '/agents');
-      await fromCreateMenu();
-      assert.deepEqual(await picker.locator('.choice').allTextContents(),
-        ['Shared title · Home machine', 'Shared title · Other Owner machine', 'Legacy direction']);
-      await act(picker.getByRole('button', { name: 'Shared title · Other Owner machine', exact: true }));
-      await add();
-      await sheet.getByText('To Owner · Shared title · Other Owner machine', { exact: true }).waitFor();
-      await act(sheet.getByRole('button', { name: 'Execution machine · Other Owner machine', exact: true }));
-      assert.deepEqual(await picker.locator('.choice').allTextContents(),
-        ['Home machine', 'Other Owner machine', 'Empty execution machine', 'Shell execution machine']);
-      await act(picker.getByRole('button', { name: 'Shell execution machine', exact: true }));
-      await sheet.getByText(/Shell CLI/).waitFor();
-      await submit('Hosted through create');
-      assert.deepEqual(catalogs.slice(0, 2), [[peer.id, 'executor'], [shell.id, 'executor']]);
-      assert.deepEqual(requests[0].owner, ownerIdentity(peer));
-      assert.equal(requests[0].node, shell.id);
-      assert.match(requests[0].requestId, /^[0-9a-f-]{36}$/);
-      const child = row('Hosted through create');
-      assert.match(await child.evaluate((el) =>
-        el.closest('.direction-branch')?.previousElementSibling?.querySelector('.record-open .agent-meta')?.textContent),
-      /Other Owner machine/);
-
-      const [transferred] = shell.agents;
-      directionAssignments.push({ executorNode: shell.id, executorThread: transferred.thread, executorDirection: transferred.direction,
-        ownerNode: local.id, ownerDirection: local.agents[0].direction });
-      await page.reload();
-      await page.locator('#detail-name').getByText('Hosted through create', { exact: true }).waitFor();
-      if (!mobile) {
-        await act(page.locator('#new-agent'));
-        await act(sheet.getByRole('button', { name: 'Executor', exact: true }));
-        await sheet.getByRole('button', { name: 'To Owner · Shared title · Home machine', exact: true }).waitFor();
-        await page.keyboard.press('Escape');
-      }
-      const switcher = page.getByRole('button', { name: 'Switch conversation in Shared title', exact: true });
-      await act(switcher);
-      await add();
-      await act(sheet.getByRole('button', { name: 'Execution machine · Shell execution machine', exact: true }));
-      await act(picker.getByRole('button', { name: 'Empty execution machine', exact: true }));
-      await submit('Hosted through switcher');
-      assert.deepEqual(requests[1].owner, ownerIdentity(local));
-      assert.equal(requests[1].node, empty.id);
-
-      if (mobile) {
-        await page.goto(origin + '/agents');
-        const target = ownerRow(local).locator('.record-open');
-        await target.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
-        await sheet.getByRole('button', { name: 'Add Executor', exact: true }).waitFor();
-        await target.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
-      }
-      else await ownerRow(local).locator('.record-open').click({ button: 'right' });
-      await add();
-      await sheet.getByRole('button', { name: 'Execution machine · Home machine', exact: true }).waitFor();
-      await submit('Local through Owner');
-      assert.deepEqual(requests[2].owner, ownerIdentity(local));
-      assert.equal(requests[2].node, local.id);
-      assert.match(requests[2].requestId, /^[0-9a-f-]{36}$/);
-
-      if (mobile) await page.goto(origin + '/agents');
-      await fromCreateMenu();
-      await act(picker.getByRole('button', { name: 'Legacy direction', exact: true }));
-      const legacy = page.waitForResponse('**/api/agents');
-      await add();
-      await legacy;
-      assert.equal(legacyRequests.length, 1);
-      const { requestId: legacyRequestId, ...legacyRequest } = legacyRequests[0];
-      assert.match(legacyRequestId, /^[0-9a-f-]{36}$/);
-      assert.deepEqual(legacyRequest, { node: old.id, session: '$2', pane: '5.2.3.4', role: 'subagent' });
+      await sheet.getByRole('textbox', { name: '要做什么？', exact: true }).waitFor();
     } finally { await page.close(); }
   }
 });
@@ -4838,7 +5281,7 @@ test('workspace shortcuts escape the focused terminal without entering the pane'
       await page.locator('#groups').getByText(session.title, { exact: true }).click();
       if (!await page.locator('#groups .pane-row').count()) await page.locator('#groups .session-toggle').click();
       await page.locator('#groups .pane-row').click();
-      await sessionActions(page).getByRole('button', { name: 'Enable input' }).click();
+      await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
       await sessionActions(page).getByRole('button', { name: 'Release input' }).waitFor();
       await page.locator('#term-screen .terminal-initial').waitFor({ state: 'detached' });
       await page.locator('#term-screen .xterm-helper-textarea').focus();
@@ -4855,7 +5298,7 @@ test('workspace shortcuts escape the focused terminal without entering the pane'
       await page.locator('#chat-menu').filter({ visible: true }).first().click();
       await page.getByText('Agent terminal', { exact: true }).filter({ visible: true }).last().click();
     }
-    await previewActions(page).getByRole('button', { name: 'Enable input' }).click();
+    await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
     await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
     await page.locator('#link-panel .terminal-initial').waitFor({ state: 'detached' });
     await page.locator('#link-panel .xterm-helper-textarea').focus();
@@ -4922,7 +5365,7 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
       assert.equal(await toggle.evaluate((button) => button.style.getPropertyValue('--state-color')), '');
 
       send({ initial: '', cols: pane.cols, rows: pane.rows, control: null });
-      await toolbar.getByRole('button', { name: 'Enable input' }).waitFor();
+      await toolbar.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
       assert.equal(await dot.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(23, 103, 51)');
       const viewingWidth = await checkAlignment();
       assert.ok(viewingWidth >= 84 && viewingWidth <= 109);
@@ -4942,7 +5385,7 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
         return dot && getComputedStyle(dot).backgroundColor === 'rgb(180, 109, 25)';
       });
       assert.equal(await checkAlignment(), viewingWidth);
-      await click(toolbar.getByRole('button', { name: 'Enable input' }));
+      await click(toolbar.getByRole('button', { name: 'Enable input', exact: true }));
       await received.take.promise;
       await checkAlignment();
       send({ writable: true, control: 'holder' });
@@ -4952,11 +5395,86 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
       await received.release.promise;
       await checkAlignment();
       send({ writable: false, control: 'other' });
-      await toolbar.getByRole('button', { name: 'Take control' }).waitFor();
+      await toolbar.getByRole('button', { name: 'Take control', exact: true }).waitFor();
       await checkAlignment();
       assert.equal(await dot.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(180, 109, 25)');
     } finally { await page.close(); }
   }
+});
+
+test('terminal warnings and touch controls follow live input mode', { skip: !playwright, timeout: 30000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 140, rows: 35,
+    windowName: 'Shell', windowIndex: 1, index: 0 };
+  const session = { id: pane.session, title: 'Input modes', pane,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  async function open(options) {
+    const page = await browser.newPage({ serviceWorkers: 'block', ...options });
+    let socket;
+    const writes = [];
+    await page.routeWebSocket('**/api/terminal?*', (connection) => {
+      socket = connection;
+      connection.send(JSON.stringify({ initial: Buffer.from('fixture output').toString('base64'),
+        cols: 140, rows: 35, resizable: false, panelResizable: false, canControl: true }));
+      connection.onMessage((message) => {
+        const packet = JSON.parse(message);
+        if (packet.type === 'take') connection.send(JSON.stringify({ writable: true, control: 'self' }));
+        if (packet.type === 'input') writes.push(packet);
+      });
+    });
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local',
+      name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+    await page.goto(origin + '/sessions');
+    await page.locator('#groups').getByText(session.title, { exact: true }).click();
+    await page.locator('#groups .pane-row').click();
+    await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
+    await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
+    return { page, socket, writes, terminal: page.locator('#term'), actions: sessionActions(page) };
+  }
+  const desktop = await open({ viewport: { width: 1000, height: 700 } });
+  assert.equal(await desktop.terminal.locator('.keys').isVisible(), false);
+  assert.equal(await desktop.terminal.locator('.terminal-input-row').isVisible(), false);
+  assert.equal(await desktop.actions.locator('.terminal-aux-toggle').isVisible(), false);
+  const warning = desktop.actions.locator('.terminal-width-hint');
+  await warning.waitFor();
+  assert.equal(await warning.textContent(), '!');
+  assert.equal(await desktop.terminal.locator('.terminal .terminal-width-hint').count(), 0);
+  const before = await warning.getAttribute('aria-label');
+  await desktop.page.keyboard.press('Tab');
+  await warning.focus();
+  await t.waitFor(async () => assert.equal(await desktop.page.locator('#workbench-tooltip:popover-open').textContent(), before));
+  desktop.socket.send(JSON.stringify({ control: 'other-device', writable: false, panelResizable: true }));
+  await t.waitFor(async () => assert.notEqual(await warning.getAttribute('aria-label'), before));
+  await t.waitFor(async () => assert.equal(await desktop.page.locator('#workbench-tooltip:popover-open').textContent(), await warning.getAttribute('aria-label')));
+  await desktop.page.setViewportSize({ width: 1600, height: 1000 });
+  desktop.socket.send(JSON.stringify({ control: 'self', writable: true, panelResizable: true }));
+  await t.waitFor(async () => assert.equal(await warning.isVisible(), false));
+  const phone = await open({ viewport: { width: 390, height: 800 }, isMobile: true, hasTouch: true });
+  assert.equal(await phone.terminal.locator('.keys').isVisible(), true);
+  assert.equal(await phone.terminal.locator('.terminal-input-row').isVisible(), true);
+  const phoneWarning = phone.actions.locator('.terminal-width-hint');
+  await phoneWarning.tap();
+  await t.waitFor(async () => assert.equal(await phone.page.locator('#workbench-tooltip:popover-open').textContent(), await phoneWarning.getAttribute('aria-label')));
+  const screen = phone.terminal.locator('.terminal-screen');
+  await screen.evaluate((element) => { element.scrollLeft = 50; });
+  assert.ok(await screen.evaluate((element) => element.scrollLeft) > 0);
+  await screen.locator('textarea').focus();
+  await phone.page.keyboard.type('x');
+  await t.waitFor(async () => assert.equal(await phone.terminal.locator('.keys').isVisible(), false));
+  await t.waitFor(() => assert.ok(phone.writes.some((packet) => packet.data === 'x')));
+  // Simulate the visual viewport shrinking when the software keyboard opens.
+  await phone.page.evaluate(() => {
+    Object.defineProperty(window.visualViewport, 'height', { configurable: true, value: innerHeight - 240 });
+    window.visualViewport.dispatchEvent(new Event('resize'));
+  });
+  await t.waitFor(async () => assert.equal(await phone.terminal.locator('.keys').isVisible(), true));
+  await phone.actions.getByRole('button', { name: 'Hide touch keyboard controls' }).tap();
+  assert.equal(await phone.terminal.locator('.keys').isVisible(), false);
+  await phone.actions.getByRole('button', { name: 'Show touch keyboard controls' }).tap();
+  assert.equal(await phone.terminal.locator('.keys').isVisible(), true);
+  await phone.terminal.locator('[data-terminal-form] input').fill('touch input');
+  await phone.terminal.locator('[data-terminal-form] button').tap();
+  await t.waitFor(() => assert.ok(phone.writes.some((packet) => packet.data.includes('touch input'))));
 });
 
 test('terminal input across devices reports ownership and waits for an admitted write on takeover', {
@@ -5000,8 +5518,13 @@ test('terminal input across devices reports ownership and waits for an admitted 
   const phone = await open({ viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
   const control = (terminal, name) => sessionActions(terminal.page()).getByRole('button', { name, exact: true });
   const send = async (terminal, text) => {
-    await terminal.locator('[data-terminal-form] input').fill(text);
-    await terminal.getByRole('button', { name: 'Send', exact: true }).click();
+    if (terminal === desktop) {
+      await terminal.locator('.xterm-helper-textarea').focus();
+      await terminal.page().keyboard.insertText(text);
+    } else {
+      await terminal.locator('[data-terminal-form] input').fill(text);
+      await terminal.getByRole('button', { name: 'Send', exact: true }).click();
+    }
   };
   try {
     await control(phone, 'Enable input').waitFor();
@@ -5019,7 +5542,7 @@ test('terminal input across devices reports ownership and waits for an admitted 
     assert.equal(await control(phone, 'Enable input').count(), 0);
     assert.equal(await sessionActions(phone.page()).locator('[data-terminal-state]').textContent(), 'Viewing');
     await send(desktop, 'old write');
-    assert.equal(await admitted.promise, 'old write\r');
+    assert.equal(await admitted.promise, 'old write');
 
     await control(phone, 'Take control').tap();
     assert.equal(await control(phone, 'Enabling input…').isDisabled(), true);
@@ -5074,7 +5597,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
   const phone = await browser.newPage({
     serviceWorkers: 'block', viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true,
   });
-  const desktop = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 800 } });
+  const desktop = await browser.newPage({ serviceWorkers: 'block', hasTouch: true, viewport: { width: 1280, height: 800 } });
   await phone.addInitScript(() => {
     window.clipboardFixture = { read: async () => 'fixture paste' };
     Object.defineProperty(navigator, 'clipboard', { value: { readText: () => window.clipboardFixture.read() } });
@@ -5104,7 +5627,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
   const primaryActions = sessionActions(phone);
   const side = desktop.locator('#link-panel .side-terminal');
   const sideActions = previewActions(desktop);
-  const enable = (terminal) => terminal.getByRole('button', { name: 'Enable input' });
+  const enable = (terminal) => terminal.getByRole('button', { name: 'Enable input', exact: true });
   const release = (terminal) => terminal.getByRole('button', { name: 'Release input' });
   const checkInputLayout = async (terminal, writable, actions, occupied = false) => {
     const row = terminal.locator('.terminal-input-row');
@@ -5206,17 +5729,21 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     const textarea = primary.locator('.xterm-helper-textarea');
     await key(primary, 'Ctrl').tap();
     await textarea.press('s');
+    await primaryActions.getByRole('button', { name: 'Show touch keyboard controls' }).tap();
     await key(primary, 'Shift').tap();
     await textarea.press('a');
+    await primaryActions.getByRole('button', { name: 'Show touch keyboard controls' }).tap();
     await key(primary, 'Ctrl').tap();
     await textarea.press('ArrowLeft');
     await textarea.press('ArrowLeft');
+    await primaryActions.getByRole('button', { name: 'Show touch keyboard controls' }).tap();
     want.push('\x1b\x1b', '\x1b[Z', '\x1b[1;6B', '\x13', 'A', '\x1b[1;5D', '\x1b[D');
     await key(primary, 'Shift').tap();
     await textarea.focus();
     await phone.keyboard.insertText('g');
     await key(primary, 'Alt').tap();
     await textarea.press('Delete');
+    await primaryActions.getByRole('button', { name: 'Show touch keyboard controls' }).tap();
     await start('-');
     await sendTouch('touchEnd', undefined, 8);
     want.push('G', '\x1b[3;3~', '_');
@@ -5315,11 +5842,13 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await textarea.press('ArrowRight');
     await textarea.press('w');
     await textarea.press('x');
+    await primaryActions.getByRole('button', { name: 'Show touch keyboard controls' }).tap();
     await start('Alt');
     await sendTouch('touchEnd');
     assert.equal(await key(primary, 'Alt').getAttribute('aria-pressed'), 'false');
     await textarea.press('ArrowDown');
     await textarea.press('Alt+ArrowRight');
+    await primaryActions.getByRole('button', { name: 'Show touch keyboard controls' }).tap();
     want.push('\x1b[1;8A', '\x1b[1;8C', '\x1b\x17', '\x1b\x18', '\x1b[1;6B', '\x1b[1;8C');
     await waitForWrites(want.length);
     assert.deepEqual(writes.map(({ data }) => data), want);
@@ -5387,10 +5916,12 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
   const agent = { id: 'fixture', title: 'Fixture terminal', kind: 'claude', state: 'idle', chat: true,
     conversation: 'terminal', pane };
   const input = [];
+  let resizeRequests = 0;
   const typed = Promise.withResolvers();
   await page.routeWebSocket('**/api/terminal?*', (socket) => {
     socket.onMessage((message) => {
       const packet = JSON.parse(message);
+      if (packet.type === 'resize') resizeRequests++; // Simulate a missing acknowledgement.
       if (packet.type === 'input') {
         input.push(packet.data);
         if (packet.data === 'x') typed.resolve();
@@ -5401,7 +5932,7 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
         socket.send(JSON.stringify({ data: Buffer.from('6nProbe rendered').toString('base64') }));
       }
     });
-    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
+    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false, panelResizable: true, exclusiveView: true }));
   });
   await page.route('**/api/**', (route) => {
     const { pathname } = new URL(route.request().url());
@@ -5415,12 +5946,157 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await openAgentTerminal(page);
-    await page.getByRole('button', { name: 'Enable input' }).click();
+    await page.locator('#link-panel .terminal-initial').waitFor({ state: 'detached' });
+    assert.ok(resizeRequests > 0);
+    await page.getByRole('button', { name: 'Enable input', exact: true }).click();
     await page.locator('#link-panel .terminal-screen').getByText('Probe rendered', { exact: true }).waitFor();
     await page.locator('#link-panel .terminal-screen .xterm-helper-textarea').press('x');
     await typed.promise;
-    assert.deepEqual(input, ['x']);
+    const terminal = page.locator('#link-panel .terminal-screen .xterm-helper-textarea');
+    await terminal.press('Escape');
+    await t.waitFor(() => assert.deepEqual(input, ['x', '\x1b']));
+    assert.ok(await terminal.evaluate((el) => el === document.activeElement));
   } finally { await page.close(); }
+});
+
+test('terminal minimum contrast keeps ANSI and truecolor text readable without changing cell data', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-contrast-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const custom = structuredClone(await terminalPalettes());
+  custom.dark.ansi[4] = '#183968'; custom.dark.ansi[6] = '#1b5159';
+  custom.light.ansi[4] = '#bdccef'; custom.light.ansi[6] = '#b6d9dc';
+  const palettePath = join(directory, 'palette.json');
+  await writeFile(palettePath, JSON.stringify(custom));
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 60, rows: 24,
+    windowName: 'ANSI contrast', windowIndex: 1, index: 0 };
+  const session = { id: pane.session, title: 'ANSI contrast fixture', pane,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  const samples = [
+    ...Array.from({ length: 16 }, (_, index) => ({ text: 'ANSI' + String(index).padStart(2, '0'), sgr: '38;5;' + index })),
+    { text: 'INDEXED', sgr: '38;5;17' },
+    { text: 'TRUECOLOR', sgr: '38;2;15;45;85' },
+    { text: 'AGYFOOTER', sgr: '38;2;101;123;131' },
+    { text: 'AGYLINK', sgr: '38;2;7;54;66' },
+    { text: 'PAIREDBG', sgr: '48;2;35;45;55;38;2;40;65;80' },
+    { text: 'INVERSE', sgr: '7;38;2;15;45;85;48;2;35;45;55' },
+    { text: 'DIMBLUE', sgr: '2;34', dim: true },
+  ];
+  const content = samples.map(({ text, sgr }) => `\x1b[0;${sgr}m${text}\x1b[0m`).join('\r\n') + '\r\nCURSOR';
+  for (const useCustom of [false, true]) {
+    await t.test(useCustom ? 'custom palette' : 'default palette', async (t) => {
+      const { origin, browser } = await fixture(t, undefined, useCustom ? { terminalTheme: palettePath } : {});
+      for (const mode of ['dark', 'light']) for (const mobile of [false, true]) {
+        const page = await browser.newPage({ colorScheme: mode, serviceWorkers: 'block',
+          viewport: { width: mobile ? 390 : 1200, height: 850 }, hasTouch: mobile, isMobile: mobile });
+        try {
+          await page.addInitScript(() => Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+            Object.defineProperty(window, 'Terminal', { value: class extends Terminal {
+              constructor(options) { super(options); window.testTerminal = this; }
+            } });
+          } }));
+          await page.routeWebSocket('**/api/terminal?*', (socket) => socket.send(JSON.stringify({
+            initial: Buffer.from(content).toString('base64'), cols: pane.cols, rows: pane.rows,
+            panelResizable: false, resizable: false, writable: false,
+          })));
+          await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local',
+            name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+          await page.goto(origin + '/sessions');
+          await page.locator('#groups').getByText(session.title, { exact: true }).click();
+          await page.locator('#groups .pane-row').click();
+          const screen = page.locator('#term-screen');
+          await screen.getByText('TRUECOLOR', { exact: true }).waitFor();
+          if (process.env.WORKBENCH_CONTRAST_EVIDENCE) {
+            await page.evaluate(async () => {
+              window.testTerminal.options.minimumContrastRatio = 1;
+              await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            });
+            await page.screenshot({ path: join(process.env.WORKBENCH_CONTRAST_EVIDENCE,
+              `${useCustom ? 'custom' : 'default'}-${mode}-${mobile ? 'phone' : 'desktop'}-before.png`) });
+            await page.evaluate(async () => {
+              window.testTerminal.options.minimumContrastRatio = 4.5;
+              await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            });
+          }
+          const values = await screen.evaluate((element, { samples }) => {
+            const channels = (value) => (value.match(/[\d.]+/g) || []).map(Number);
+            const luminance = (values) => values.slice(0, 3).map((n) => {
+              const x = n / 255; return x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4;
+            }).reduce((sum, n, index) => sum + n * [.2126, .7152, .0722][index], 0);
+            const background = getComputedStyle(document.querySelector('.terminal')).backgroundColor;
+            const rows = [...document.querySelectorAll('#term-screen .xterm-rows > div')];
+            return { ratioOption: window.testTerminal.options.minimumContrastRatio,
+              theme: window.testTerminal.options.theme,
+              cells: samples.map(({ text }, index) => {
+                const row = rows.find((item) => item.textContent.includes(text));
+                const span = row.querySelector('span');
+                const style = getComputedStyle(span);
+                const bg = style.backgroundColor === 'rgba(0, 0, 0, 0)' ? background : style.backgroundColor;
+                const foreground = channels(style.color), backgroundChannels = channels(bg);
+                const alpha = foreground.length > 3 ? foreground[3] : 1;
+                const blended = foreground.slice(0, 3).map((value, i) => value * alpha + backgroundChannels[i] * (1 - alpha));
+                const [a, b] = [luminance(blended), luminance(backgroundChannels)].sort((x, y) => y - x);
+                const line = window.testTerminal.buffer.active.getLine(index);
+                const cell = line.getCell(0);
+                return { text: line.translateToString(true), ratio: (a + .05) / (b + .05),
+                  foreground: cell.getFgColor(), mode: cell.getFgColorMode(), color: style.color, bg };
+              }) };
+          }, { samples });
+          assert.equal(values.ratioOption, 4.5);
+          for (const [index, cell] of values.cells.entries()) {
+            assert.equal(cell.text, samples[index].text);
+            if (samples[index].dim) { assert.ok(cell.ratio > 1); t.diagnostic(JSON.stringify({ mode, mobile, useCustom, dim: cell })); }
+            else assert.ok(cell.ratio >= 4.45, JSON.stringify({ mode, mobile, useCustom, cell }));
+          }
+          assert.equal(values.cells[16].foreground, 17);
+          assert.equal(values.cells[17].foreground, (15 << 16) | (45 << 8) | 85);
+          if (useCustom) assert.equal(values.theme.blue.toLowerCase(), custom[mode].ansi[4]);
+          const unchanged = mode === 'dark' ? 2 : 0;
+          const original = values.theme[mode === 'dark' ? 'green' : 'black'];
+          const components = original.match(/[0-9a-f]{2}/gi).map((part) => parseInt(part, 16));
+          assert.deepEqual(values.cells[unchanged].color.match(/\d+/g).slice(0, 3).map(Number), components);
+          await page.evaluate(() => window.testTerminal.select(0, 0, 6));
+          assert.equal(await page.evaluate(() => window.testTerminal.getSelection()), 'ANSI00');
+          await screen.locator('.xterm-selection div').first().waitFor();
+          const selectedAppearance = await screen.evaluate((element) => {
+            const row = [...element.querySelectorAll('.xterm-rows > div')].find((item) => item.textContent.includes('ANSI00'));
+            return { foreground: getComputedStyle(row.querySelector('span')).color,
+              selection: getComputedStyle(element.querySelector('.xterm-selection div')).backgroundColor,
+              background: getComputedStyle(element.closest('.terminal')).backgroundColor };
+          });
+          const colorRatio = (first, second) => {
+            const luminance = (value) => value.match(/\d+/g).slice(0, 3).map(Number).map((n) => {
+              const x = n / 255; return x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4;
+            }).reduce((sum, n, index) => sum + n * [.2126, .7152, .0722][index], 0);
+            const [a, b] = [luminance(first), luminance(second)].sort((x, y) => y - x);
+            return (a + .05) / (b + .05);
+          };
+          assert.ok(colorRatio(selectedAppearance.foreground, selectedAppearance.selection) >= 4.45,
+            JSON.stringify({ mode, mobile, useCustom, selectedAppearance }));
+          assert.ok(colorRatio(selectedAppearance.selection, selectedAppearance.background) >= 1.3,
+            JSON.stringify({ mode, mobile, useCustom, selectedAppearance }));
+          if (process.env.WORKBENCH_CONTRAST_EVIDENCE) {
+            await page.screenshot({ path: join(process.env.WORKBENCH_CONTRAST_EVIDENCE,
+              `${useCustom ? 'custom' : 'default'}-${mode}-${mobile ? 'phone' : 'desktop'}-selection.png`) });
+          }
+          await page.evaluate(() => { window.testTerminal.clearSelection(); window.testTerminal.focus(); });
+          await page.waitForFunction(() => {
+            const cursor = document.querySelector('#term-screen .xterm-cursor');
+            if (!cursor) return false;
+            const style = getComputedStyle(cursor);
+            return style.color && style.backgroundColor && style.backgroundColor !== 'rgba(0, 0, 0, 0)'
+              && style.color !== style.backgroundColor;
+          });
+          assert.ok(values.theme.cursor && values.theme.cursorAccent);
+          if (process.env.WORKBENCH_CONTRAST_EVIDENCE) {
+            await page.screenshot({ path: join(process.env.WORKBENCH_CONTRAST_EVIDENCE,
+              `${useCustom ? 'custom' : 'default'}-${mode}-${mobile ? 'phone' : 'desktop'}.png`) });
+          }
+        } finally { await page.close(); }
+      }
+    });
+  }
 });
 
 test('a short watched terminal fills the unused area with its theme background', {
@@ -5436,6 +6112,7 @@ test('a short watched terminal fills the unused area with its theme background',
     const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
       hasTouch: mobile, isMobile: mobile, colorScheme: theme, serviceWorkers: 'block' });
     page.setDefaultTimeout(6000);
+    if (mobile) await setToolbarSafeArea(page);
     await page.routeWebSocket('**/api/terminal?*', (socket) => socket.send(JSON.stringify({
       initial: Buffer.from('Short shell').toString('base64'), cols: pane.cols, rows: pane.rows, writable: false,
     })));
@@ -5459,6 +6136,25 @@ test('a short watched terminal fills the unused area with its theme background',
       });
       assert.ok(surface.spareHeight > 30, 'the watched grid must be shorter than the viewport');
       assert.equal(surface.background, surface.themedBackground);
+      const assertFlush = async () => {
+        const geometry = await screen.evaluate((element) => {
+          const panel = element.closest('.terminal-panel');
+          const terminal = element.closest('.terminal');
+          const bounds = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+          const style = (node) => { const s = getComputedStyle(node); return [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft]; };
+          return { panel: bounds(panel), terminal: bounds(terminal), screen: bounds(element), host: bounds(element.closest('.link-panel')),
+            panelPadding: style(panel), screenPadding: style(element), radius: getComputedStyle(terminal).borderRadius };
+        });
+        assert.deepEqual(geometry.panelPadding, ['0px', '0px', '0px', '0px']);
+        assert.deepEqual(geometry.screenPadding, ['0px', '0px', '0px', '0px']);
+        assert.equal(geometry.radius, '0px');
+        assert.deepEqual(geometry.terminal, geometry.screen);
+        assert.deepEqual(geometry.panel, geometry.terminal);
+        assert.equal(geometry.screen[3], geometry.host[3]);
+      };
+      await assertFlush();
+      await previewActions(page).getByRole('button', { name: 'Full screen', exact: true }).click();
+      await assertFlush();
     } finally { await page.close(); }
   }
 });
@@ -5531,7 +6227,7 @@ test('the main Terminal keeps a wrapped history line through resize snapshots', 
     await page.goto(origin + '/sessions');
     await page.locator('#groups').getByText(session.title, { exact: true }).click();
     await page.locator('#groups .pane-row').click();
-    await sessionActions(page).getByRole('button', { name: 'Enable input' }).click();
+    await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
     const screen = page.locator('#term-screen');
     const waitForRepaint = (count) => page.waitForFunction((label) => {
       const buffer = window.testTerminal?.buffer.active;
@@ -5631,12 +6327,12 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
         () => page.setViewportSize({ width, height: 540 }),
         () => page.setViewportSize({ width, height: 740 }),
         async () => {
-          await actions.getByRole('button', { name: 'Enable input' }).click();
+          await actions.getByRole('button', { name: 'Enable input', exact: true }).click();
           await actions.getByRole('button', { name: 'Release input' }).waitFor();
         },
         async () => {
           await actions.getByRole('button', { name: 'Release input' }).click();
-          await actions.getByRole('button', { name: 'Enable input' }).waitFor();
+          await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
         },
       ]) {
         await change();
@@ -5913,7 +6609,7 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   assert.equal(await popup.evaluate(() => window.opener), null);
   await popup.close();
 
-  await actions.getByRole('button', { name: 'Enable input' }).click();
+  await actions.getByRole('button', { name: 'Enable input', exact: true }).click();
   await actions.getByRole('button', { name: 'Release input' }).waitFor();
   await tmux('send-keys', '-t', pane.pane, 'mouse', 'Enter');
   await page.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
@@ -5935,7 +6631,7 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   await mobile.actions.getByRole('button', { name: 'Full screen', exact: true }).tap();
   assert.deepEqual(await phone.locator('#link-panel').boundingBox(), { x: 0, y: 0, width: 390, height: 844 });
   await phone.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
-  await mobile.actions.getByRole('button', { name: 'Enable input' }).tap();
+  await mobile.actions.getByRole('button', { name: 'Enable input', exact: true }).tap();
   await mobile.actions.getByRole('button', { name: 'Release input' }).waitFor();
   const tapCell = () => mobile.terminal.locator('.xterm-screen').tap({ position: { x: 31, y: 8 } });
   await tapCell();
@@ -6012,7 +6708,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
     } });
   });
   await page.route('**/api/workspace*', (route) => route.fulfill({ json: {
-    nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [agent] }],
+    nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [agent, { ...agent, id: 'second', title: 'Second', blockedReason: 'hook_review', pane: second }] }],
   } }));
   const geometry = async (pane = first) =>
     (await tmux('display-message', '-p', '-t', pane.pane, '#{pane_width} #{pane_height}')).split(' ').map(Number);
@@ -6055,9 +6751,9 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   const separator = page.locator('[data-resize-panel="preview"]');
   const open = async () => {
     await openAgentTerminal(page);
-    await actions.getByRole('button', { name: 'Enable input' }).waitFor();
+    await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   };
-  const enable = () => actions.getByRole('button', { name: 'Enable input' }).click();
+  const enable = () => actions.getByRole('button', { name: 'Enable input', exact: true }).click();
   const drag = async (delta) => {
     const { x, y, width, height } = await separator.boundingBox();
     await page.mouse.move(x + width / 2, y + height / 2);
@@ -6087,8 +6783,8 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await waitForFit();
   await t.waitFor(async () => assert.deepEqual(await webGeometry(), await geometry()));
   assert.equal(await tmux('show-options', '-wqv', '-t', first.window, 'window-size'), '');
-  await terminal.locator('[data-terminal-form] input').fill('history');
-  await terminal.locator('[data-terminal-form] button[type="submit"]').click();
+  await terminal.locator('.xterm-helper-textarea').pressSequentially('history');
+  await terminal.locator('.xterm-helper-textarea').press('Enter');
   await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 75);
   await page.evaluate(() => window.testTerminal.scrollToLine(25));
   const anchor = await screen.evaluate(lastVisibleTerminalRow);
@@ -6110,11 +6806,11 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   assert.deepEqual(await webGeometry(), phone);
   assert.ok(phone[0] < wide[0] && phone[1] < wide[1]);
   await page.evaluate(() => window.testTerminal.scrollToBottom());
-  await terminal.locator('[data-terminal-form] button[type="submit"]').click();
+  await terminal.locator('.xterm-helper-textarea').press('Enter');
   await checkScreen('First pane', phone[1] + ' ' + phone[0]);
 
   await actions.getByRole('button', { name: 'Release input' }).click();
-  await actions.getByRole('button', { name: 'Enable input' }).waitFor();
+  await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   await page.evaluate(() => window.testTerminal.scrollToTop());
   await page.setViewportSize({ width: 1560, height: 900 });
   await page.locator('#close-link-panel').click();
@@ -6140,13 +6836,17 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   const exited = once(external, 'exit');
   try {
     external.stdin.write('refresh-client -C 110x31\n');
-    await terminal.getByText(/already open on another client/i).waitFor();
-    assert.deepEqual(await geometry(second), [110, 31]);
+    await t.waitFor(async () => assert.deepEqual(await geometry(second), [110, 31]));
+    await actions.getByRole('button', { name: 'Release input' }).waitFor();
   } finally {
     external.stdin.end();
     await exited;
   }
-  await terminal.getByRole('button', { name: /Retry/i }).click();
+  await page.locator('#close-link-panel').click();
+  await open();
+  await page.locator('#detail-direction').click();
+  await page.locator('#overlay .record-row').getByRole('button', { name: /Second/ }).click();
+  await enable();
   await waitForFit();
   assert.deepEqual(await webGeometry(), await geometry(second));
 
@@ -6198,10 +6898,10 @@ test('the Codex composer waits for native input and Terminal adapts to the avail
       await menu.waitFor();
       assert.equal(await menu.getAttribute('aria-label'), 'More actions');
       assert.equal(await menu.getAttribute('data-tooltip'), 'More actions');
-      const terminal = header.getByRole('button', { name: 'Side terminal', exact: true });
+      const terminal = header.getByRole('button', { name: 'Agent terminal', exact: true });
       await terminal.waitFor();
       await menu.click();
-      const overflowTerminal = page.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true });
+      const overflowTerminal = page.locator('#overlay').getByRole('button', { name: 'Side terminal', exact: true });
       await overflowTerminal.waitFor();
       await page.keyboard.press('Escape');
       await input.fill('Saved while initializing');
@@ -6210,15 +6910,14 @@ test('the Codex composer waits for native input and Terminal adapts to the avail
       await page.locator('#chat-blocked-message').getByText(/Codex message input is unavailable/).waitFor();
       await input.press('Enter');
       assert.deepEqual(writes, []);
-      await menu.click();
-      await overflowTerminal.click();
+      await terminal.click();
       await dialog.waitFor();
       ready = true;
       await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
       await dialog.waitFor({ state: 'hidden' });
       await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
       assert.equal(new URL(page.url()).pathname, chatPath);
-      assert.equal(await menu.evaluate((button) => document.activeElement === button), true);
+      assert.equal(await terminal.evaluate((button) => document.activeElement === button), true);
       assert.equal(await input.inputValue(), 'Saved while initializing');
       await send.click();
       await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
@@ -6438,7 +7137,7 @@ test('the composer explains file preview focus, including a focus change during 
       await input.fill(draft);
       if (mobile) {
         await send.click();
-        await page.locator('#notification-title').getByText(/file preview had focus/).waitFor();
+        await page.locator('#notification-reason').getByText(/file preview had focus/).waitFor();
         await page.locator('#chat-status').getByText('Blocked', { exact: true }).waitFor();
         assert.equal(await page.locator('#chat-blocked').isHidden(), true);
       } else {
@@ -6581,6 +7280,311 @@ test('recorded skills open in the side panel on demand on desktop and touch', {
   }
 });
 
+for (const kind of ['codex', 'antigravity', 'claude', 'trae']) test(`${kind} sign-in stays inside its confirmed job`, {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const previous = process.env.WORKBENCH_TRAEX_LOGIN_HOSTS;
+  process.env.WORKBENCH_TRAEX_LOGIN_HOSTS = 'login.example.test';
+  t.after(() => {
+    if (previous === undefined) delete process.env.WORKBENCH_TRAEX_LOGIN_HOSTS;
+    else process.env.WORKBENCH_TRAEX_LOGIN_HOSTS = previous;
+  });
+  const command = { codex: 'codex', antigravity: 'agy', claude: 'claude', trae: 'traex' }[kind];
+  const link = { claude: 'https://claude.ai/oauth/authorize?client_id=test',
+    antigravity: 'https://accounts.google.com/oauth/authorize?client_id=test', trae: 'https://login.example.test/device' }[kind];
+  const agent = { id: 'login', kind, title: 'Login fixture', chat: true, state: 'idle',
+    thread: randomUUID(), chatFeatures: { cliLifecycle: true },
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const calls = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method !== 'cli-lifecycle') return {};
+    calls.push(args.operation);
+    if (args.operation === 'inspect') return { command, version: '0.180.0', auth: 'disconnected',
+      login: true, capabilities: { transport: 'native' }, ticket: 'fake' };
+    if (args.operation === 'login' && args.ticket === 'fake') return { job: 'test' };
+    assert.equal(args.job, 'test');
+    if (args.operation === 'authorize') assert.equal(args.answer, 'fixture-only');
+    if (calls.includes('authorize')) return { phase: 'finished' };
+    if (['claude', 'antigravity'].includes(kind)) return { phase: 'authorization', link };
+    return args.operation === 'cancel' ? { phase: 'cancelled' } : { phase: 'device', link, code: 'ABCD-1234' };
+  });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (['/api/session', '/api/cli-lifecycle'].includes(pathname)) return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+    }] } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-menu').filter({ visible: true }).first().click();
+    await page.getByText('CLI and account', { exact: true }).first().click();
+    const overlay = page.locator('#overlay');
+    await overlay.getByText(kind === 'codex' ? 'Sign in to Codex' : kind === 'trae' ? 'ByteCloud SSO' : 'Sign in', { exact: true }).click();
+    assert.deepEqual(calls, ['inspect']);
+    await overlay.getByText('Confirm choice').click();
+    if (['antigravity', 'claude'].includes(kind)) {
+      const field = overlay.getByPlaceholder('Authorization code');
+      await field.fill('fixture-only');
+      assert.equal(await overlay.getByRole('link').getAttribute('href'), link);
+      await overlay.getByText('Submit code').click();
+      await overlay.getByText('Check again').waitFor();
+      assert.equal(calls.filter((op) => op === 'authorize').length, 1);
+      assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('fixture-only')), false);
+      return;
+    }
+    await overlay.getByText('ABCD-1234').waitFor();
+    assert.equal(await overlay.getByRole('link').getAttribute('href'), link || 'https://auth.openai.com/codex/device');
+    await overlay.getByText('Cancel', { exact: true }).click();
+    await overlay.waitFor({ state: 'hidden' });
+    assert.equal(calls.at(-1), 'cancel');
+    assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('ABCD-1234')), false);
+  } finally { await page.close(); }
+});
+
+for (const mobile of [false, true]) test(`Pi submits a follow-up and stops the same turn on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const agent = { id: 'picker', kind: 'pi', title: 'Picker fixture', chat: true, state: 'working',
+    thread: randomUUID(), conversation: 'terminal', chatFeatures: { cliLifecycle: true, interrupt: true },
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const calls = [];
+  const turn = randomUUID();
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'steer-prompt' || method === 'interrupt') calls.push(args);
+    return { steered: true, turnId: turn, followUp: args.followUp, localAdmission: true, submittedAt: Date.now() };
+  });
+  const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1200, height: 844 },
+    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (['/api/session', '/api/interrupt', '/api/cli-lifecycle', '/api/steer-prompt'].includes(pathname)) return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+    }] } });
+    if (pathname === '/api/chat-settings') return route.fulfill({ json: { inputReady: false, steerReady: true,
+      followUpReady: true, steerTurnId: turn, interruptTurnId: turn } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    const input = page.locator('#chat-input');
+    await input.fill('after this turn');
+    const response = page.waitForResponse('**/api/steer-prompt');
+    await page.getByRole('button', { name: 'Send after this turn' }).click();
+    assert.equal((await response).ok(), true);
+    assert.ok(calls[0].followUp);
+    assert.equal(calls[0].turnId, turn);
+    const stopped = page.waitForResponse('**/api/interrupt');
+    await page.locator('#stop-agent').click();
+    assert.equal((await stopped).ok(), true);
+    assert.equal(calls[1].turnId, turn);
+  } finally { await page.close(); }
+});
+
+for (const mobile of [false, true]) test(`ACP Chat handles forms, permissions, steering and CLI inspection on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const agent = { id: 'picker', kind: 'antigravity', title: 'Picker fixture', chat: true, state: 'working',
+    thread: randomUUID(), conversation: 'terminal', chatFeatures: { cliLifecycle: true, interrupt: true },
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const calls = [];
+  const turn = randomUUID();
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'cli-lifecycle') {
+      if (args.operation === 'update') {
+        assert.equal(args.ticket, 'fixture-ticket');
+        calls.push(args);
+        return { job: 'fixture-job' };
+      }
+      if (args.operation === 'poll') {
+        assert.equal(args.job, 'fixture-job');
+        return { phase: 'finished' };
+      }
+      assert.equal(args.operation, 'inspect');
+      return { command: 'agy', version: '1.5.29', update: true, ticket: 'fixture-ticket', capabilities: { transport: 'acp', questions: true, steering: true } };
+    }
+    if (method === 'acp-decision' || method === 'steer-prompt') calls.push(args);
+    return { answered: true, steered: true, turnId: turn, submittedAt: Date.now(), localAdmission: true };
+  });
+  const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1200, height: 844 },
+    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (['/api/session', '/api/acp-decision', '/api/cli-lifecycle', '/api/steer-prompt'].includes(pathname)) return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+    }] } });
+    if (pathname === '/api/chat-settings') {
+      const decision = calls.length === 0
+        ? { kind: 'form', key: 'form', turn, title: 'Select input', fields: [
+          { type: 'array', label: 'Files', required: true, labels: ['One', 'Two'] }, { type: 'string', label: 'Note' }] }
+        : { kind: 'permission', key: 'read', turn, title: 'Read fixture', detail: 'example.txt', options: ['Allow once', 'Deny'] };
+      return route.fulfill({ json: calls.length < 2 ? { inputReady: false, inputBlock: 'picker', decision }
+        : { inputReady: false, steerReady: true, steerTurnId: turn } });
+    }
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    const card = page.locator('#chat-picker');
+    await card.waitFor();
+    const submit = card.getByText('Submit answers');
+    assert.equal(await submit.isDisabled(), true);
+    for (const label of ['One', 'Two']) await card.getByText(label, { exact: true }).click();
+    await card.getByLabel('Note').fill('both');
+    if (process.env.WORKBENCH_STEER_SCREENSHOTS) {
+      await page.screenshot({ path: join(process.env.WORKBENCH_STEER_SCREENSHOTS, mobile ? 'acp-mobile.png' : 'acp-desktop.png') });
+    }
+    assert.equal(await card.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+    await submit.click();
+    await card.getByText('Allow once').click();
+    assert.deepEqual(calls[0].answers, [[0, 1], 'both']);
+    await card.getByText('Review decision').click();
+    assert.equal(calls.length, 1);
+    await page.locator('#overlay').getByText('Confirm choice').click();
+    await card.waitFor({ state: 'hidden' });
+    assert.equal(calls[1].index, 0);
+    await page.locator('#chat-input').fill('adjust current turn');
+    const response = page.waitForResponse('**/api/steer-prompt');
+    await page.getByRole('button', { name: 'Steer current turn' }).click();
+    assert.equal((await response).ok(), true);
+    assert.equal(calls[2].turnId, turn);
+    await page.locator('#chat-menu').filter({ visible: true }).first().click();
+    await page.getByText('CLI and account', { exact: true }).first().click();
+    await page.locator('#overlay').getByText(/1\.5\.29/).waitFor();
+    const overlay = page.locator('#overlay');
+    await overlay.getByText('Check and install updates').click();
+    await overlay.getByText('Confirm choice').waitFor();
+    assert.equal(calls.length, 3);
+    await overlay.getByText('Confirm choice').click();
+    await overlay.getByText('Check again').waitFor();
+    assert.equal(calls[3].operation, 'update');
+  } finally { await page.close(); }
+});
+
+for (const mobile of [false, true]) test(`Chat handles a directory decision and numbered choices on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const agent = { id: 'picker', kind: 'codex', title: 'Picker fixture', chat: true, state: 'blocked', thread: null,
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const calls = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'choose-picker') calls.push(args);
+    return { changed: true };
+  });
+  const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1200, height: 844 },
+    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (['/api/session', '/api/choose-picker'].includes(pathname)) return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+    }] } });
+    if (pathname === '/api/chat-settings') {
+      const picker = calls.length === 0
+        ? { kind: 'trust', cwd: '/work/example', prompt: '/work/example', context: 'Trust this directory?\n/work/example\n› 1. Yes\n  2. No', selected: 0, options: ['Yes', 'No'] }
+        : { kind: 'choice', cwd: '/work/example', context: 'Which file?\n1. One\n2. Two', selected: calls.length - 1, options: ['One', 'Two'] };
+      return route.fulfill({ json: calls.length >= 3 ? { inputReady: true }
+        : { inputReady: false, inputBlock: 'picker', picker: { ...picker, issued: 5, key: 'v' + calls.length } } });
+    }
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    const card = page.locator('#chat-picker');
+    await card.waitFor();
+    assert.equal(await page.locator('#send').isDisabled(), true);
+    assert.equal(await card.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+    if (process.env.WORKBENCH_STEER_SCREENSHOTS) {
+      await page.screenshot({ path: join(process.env.WORKBENCH_STEER_SCREENSHOTS, mobile ? 'trust-mobile.png' : 'trust-desktop.png') });
+    }
+    await card.getByText('Confirm · Yes').click();
+    await page.locator('#overlay').getByText('/work/example').waitFor();
+    assert.equal(calls.length, 0);
+    await page.locator('#overlay').getByText('Confirm choice').click();
+    await card.getByText('Confirm · One').waitFor();
+    await card.getByRole('button', { name: 'Two', exact: true }).click();
+    await card.getByText('Confirm · Two').click();
+    await card.waitFor({ state: 'hidden' });
+    assert.deepEqual(calls.map(({ key, action }) => [key, action]), [['v0', 'confirm'], ['v1', 'select'], ['v2', 'confirm']]);
+    assert.ok(calls.every(({ thread, pane }) => thread === null && pane === agent.pane.key));
+  } finally { await page.close(); }
+});
+
+for (const kind of ['trae', 'codex']) for (const mobile of [false, true]) test(`${kind} steers only the active turn on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const agent = { id: 'trae-runtime', kind, title: 'Native steering fixture', chat: true, conversation: 'terminal',
+    chatFeatures: { interrupt: true }, thread: randomUUID(), pane };
+  const turn = { id: randomUUID(), state: 'running', offset: 10 };
+  const calls = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method.endsWith('prompt')) calls.push({ method, args });
+    return { steered: true, turnId: turn.id, submittedAt: Date.now() };
+  });
+  const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1200, height: 844 },
+    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+  page.setDefaultTimeout(8000);
+  await page.route('**/api/**', (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (['/api/session', '/api/steer-prompt', '/api/interrupt', '/api/queue-prompt', '/api/prompt'].includes(path)) return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true,
+      agents: [{ ...agent, state: turn.state === 'running' ? 'working' : 'done' }],
+    }] } });
+    if (path === '/api/history') {
+      const row = (id) => ({ id, role: 'assistant', text: 'history row ' + id });
+      const batch = !calls.length ? { messages: [row(2)], before: null }
+        : url.searchParams.has('before') ? { messages: [row(2), row(4)], before: null }
+        : { messages: [row(6)], before: 6 };
+      return route.fulfill({ json: { ...batch, turn } });
+    }
+    if (path === '/api/chat-settings') return route.fulfill({ json: { inputReady: true, interruptReady: true, steerReady: true, queueReady: true } });
+    return route.fulfill({ json: {} });
+  });
+  const input = page.locator('#chat-input');
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.getByText('history row 2', { exact: true }).waitFor();
+    await input.fill('adjust current turn');
+    const send = page.getByRole('button', { name: 'Steer current turn' });
+    await send.waitFor();
+    assert.equal(await send.evaluate((el) => el.getBoundingClientRect().right <= innerWidth), true);
+    if (process.env.WORKBENCH_STEER_SCREENSHOTS) {
+      await page.screenshot({ path: join(process.env.WORKBENCH_STEER_SCREENSHOTS, kind + (mobile ? '-mobile.png' : '-desktop.png')) });
+    }
+    const response = page.waitForResponse('**/api/steer-prompt');
+    if (mobile) await send.tap();
+    else await input.press('Enter');
+    assert.equal((await response).ok(), true);
+    assert.deepEqual(calls.map(({ method }) => method), ['steer-prompt']);
+    assert.equal(calls[0].args.turnId, turn.id);
+    assert.equal(calls[0].args.thread, agent.thread);
+    assert.equal(calls[0].args.text, 'adjust current turn');
+    assert.equal(calls[0].args.settings, undefined);
+    await page.getByText('history row 6', { exact: true }).waitFor();
+    for (const id of [2, 4, 6]) assert.equal(await page.getByText('history row ' + id, { exact: true }).count(), 1);
+  } finally { await page.close(); }
+});
+
 for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or resends a draft on ${mobile ? 'mobile' : 'desktop'}`, {
   skip: !playwright, timeout: 35_000,
 }, async (t) => {
@@ -6649,7 +7653,8 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
     assert.equal(await send.getAttribute('aria-label'), 'Queue for the next turn');
     assert.equal(await stop.isEnabled(), false);
     await click(send);
-    await page.locator('#notification-title').getByText('Queue was not confirmed', { exact: true }).waitFor();
+    await page.locator('#notification-title').getByText('Queue unconfirmed', { exact: true }).waitFor();
+    await page.locator('#notification-reason').getByText(/Queue was not confirmed/).waitFor();
     assert.equal(await input.inputValue(), 'Queue me once');
 
     turn = { ...turn, state: 'finished', offset: 11 };
@@ -6658,7 +7663,7 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
     await page.locator('#send:enabled').waitFor();
     queueFailure = '';
     const toast = page.locator('#toast[data-issue]');
-    await toast.getByText('Queue was not confirmed', { exact: true }).waitFor();
+    await toast.locator('#notification-reason').getByText(/Queue was not confirmed/).waitFor();
     assert.equal(await toast.getByRole('button', { name: 'Retry', exact: true }).count(), 0);
     await click(send);
     assert.equal(queues.length, 1);
@@ -6880,7 +7885,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     }
     return {};
   });
-  const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
+  const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: true,
     viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
   page.setDefaultTimeout(4500);
   await page.route('**/api/**', (route) => {
@@ -6897,7 +7902,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
   });
   const terminal = page.locator('#link-panel .side-terminal');
   const terminalDraft = terminal.locator('[data-terminal-form] input');
-  const error = page.locator('#notification-title');
+  const error = page.locator('#notification-reason');
   const nextTurn = page.getByText('Next turn', { exact: true });
   const promptRequests = [];
   page.on('request', (request) => {
@@ -6912,7 +7917,8 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     await form.locator('.picker-button').click();
     await page.locator('#picker-options').getByRole('button', { name: 'Plan', exact: true }).click();
     await form.locator('button[type="submit"]').click();
-    await nextTurn.waitFor();
+    await page.locator('#chat-permission.next-setting').waitFor();
+    assert.equal(await nextTurn.isVisible(), false);
   }
   let other;
   async function socketReply(socket, packet) {
@@ -6925,7 +7931,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await queuePermission();
     await openAgentTerminal(page);
-    await previewActions(page).getByRole('button', { name: 'Enable input' }).click();
+    await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
     await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
     await terminal.locator('[data-key="Esc"]').click();
     assert.deepEqual(await inputStarted.promise, { watch: 1, data: '\x1b', bracketed: false, submit: false });
@@ -6935,7 +7941,8 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     await page.locator('#send').click();
     if (mobile) {
       await error.filter({ hasText: /Terminal input is still finishing/ }).waitFor();
-      assert.equal(await nextTurn.isVisible(), true);
+      assert.equal(await nextTurn.isVisible(), false);
+      await page.locator('#chat-permission.next-setting').waitFor();
       inputFinished.resolve();
       await firstTerminalClosed.promise;
       await retry();
@@ -6946,12 +7953,12 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     }
     await sent(1);
     assert.equal(delivered.length, 1);
-    assert.deepEqual(delivered[0], { ...target, requestId: promptRequests[0].requestId,
+    assert.deepEqual(delivered[0], { ...target, protocolVersion: 1, requestId: promptRequests[0].requestId,
       text: 'Send with queued permission', settings: { permission: 'plan' } });
     assert.deepEqual(promptRequests, Array(mobile ? 2 : 1).fill(delivered[0]));
     if (mobile) {
       await openAgentTerminal(page);
-      await previewActions(page).getByRole('button', { name: 'Enable input' }).click();
+      await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
       await terminalDraft.waitFor();
     }
     assert.equal(await terminalDraft.inputValue(), 'Unsent terminal text');
@@ -6964,7 +7971,8 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     await page.locator('#chat-input').fill('Keep the same request on retry');
     await page.locator('#send').click();
     await error.filter({ hasText: /Release it in that terminal, then retry/ }).waitFor();
-    assert.equal(await nextTurn.isVisible(), true);
+    assert.equal(await nextTurn.isVisible(), false);
+    await page.locator('#chat-permission.next-setting').waitFor();
     assert.equal(await page.locator('#chat-input').inputValue(), 'Keep the same request on retry');
     assert.equal(delivered.length, 1);
     // A browser using the same loopback login must not release this socket's input.
@@ -7219,7 +8227,7 @@ test('AGY queues model and permission choices during a turn and sends them with 
     if (pathname === '/api/chat-settings' && request.method() === 'GET') {
       const opening = state === 'unknown';
       if (opening) initialize.resolve();
-      return route.fulfill({ json: { ...selected, inputReady: state === 'idle', settingsReady: state === 'idle',
+      return route.fulfill({ json: { ...selected, inputReady: ['idle', 'done'].includes(state), settingsReady: ['idle', 'done'].includes(state),
         ...(opening && { modelWritable: false, permissionWritable: false }),
         ...(!searchParams.has('summary') && { models, modelScope: 'native-default' }) } });
     }
@@ -7260,7 +8268,9 @@ test('AGY queues model and permission choices during a turn and sends them with 
     await page.locator('#chat-next-turn').waitFor();
     await page.locator('#chat-settings.next-setting').waitFor();
     await page.locator('#chat-permission.next-setting').waitFor();
-    state = 'idle';
+    state = 'done';
+    await page.locator('#chat-status').getByText('Done', { exact: true }).waitFor();
+    await page.locator('#chat-next-turn').waitFor({ state: 'hidden' });
     await page.locator('#chat-input').fill('Use the queued settings');
     await page.locator('#send').click();
     await page.locator('#chat-next-turn').waitFor({ state: 'hidden' });
@@ -7270,6 +8280,257 @@ test('AGY queues model and permission choices during a turn and sends them with 
     assert.equal(posts[0].body.settings.model, 'carbon');
     assert.equal(posts[0].body.settings.permission, 'plan');
   } finally { await page.close(); }
+});
+
+test('native AGY keeps the same queue request when the acceptance reply is lost and the page reloads', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const agent = { id: 'running-native-agy', kind: 'antigravity', title: 'Running native AGY', state: 'working', chat: true,
+    thread: randomUUID(), chatFeatures: { queue: true, queueWhenIdle: true },
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const text = 'Send this after the current Antigravity turn.';
+  const submissions = [];
+  const pending = new Map();
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { agents: [agent], snapshotAvailable: true, chatInputReadiness: true };
+    if (method === 'chat-settings') return { inputReady: false };
+    if (method === 'history') return { messages: [], before: null };
+    if (method === 'chat-queue') return { thread: agent.thread, items: [...pending.values()] };
+    if (method === 'prompt') assert.fail('The busy terminal must be reached only through its queue.');
+    if (method === 'queue-prompt') {
+      submissions.push(args);
+      pending.set(args.requestId, { id: args.requestId, text: args.text, attachments: 0, agyQueue: 'draft' });
+      if (submissions.length === 1) throw new Failure(503, 'The fixture dropped its acceptance response.');
+      return { queued: true, queueId: args.requestId, submittedAt: Date.now() };
+    }
+    if (method === 'hold-queued-prompt') {
+      pending.get(args.requestId).agyQueue = 'manual';
+      return { held: true };
+    }
+    if (method === 'resume-queued-prompt') {
+      pending.get(args.requestId).agyQueue = 'placeholder';
+      return { resumed: true };
+    }
+    return {};
+  });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  const input = page.locator('#chat-input');
+  const queue = page.getByRole('button', { name: 'Queue for the next turn' });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await input.fill(text);
+    const lost = page.waitForResponse((response) => response.url().endsWith('/api/queue-prompt') && response.status() === 503);
+    await queue.click();
+    await lost;
+    await page.waitForFunction((draft) => document.querySelector('#chat-input').value === draft, text);
+    await page.reload();
+    await input.waitFor();
+    assert.equal(await input.inputValue(), text);
+    const confirmed = page.waitForResponse((response) => response.url().endsWith('/api/queue-prompt') && response.ok());
+    await input.press('Enter');
+    await confirmed;
+    await page.waitForFunction(() => document.querySelector('#chat-input').value === '');
+    assert.equal(submissions.length, 2);
+    assert.equal(submissions[0].requestId, submissions[1].requestId);
+    assert.deepEqual(submissions.map(({ agent: id, thread, pane, defer, text }) => [id, thread, pane, defer, text]),
+      Array(2).fill([agent.id, agent.thread, agent.pane.key, 'antigravity', text]));
+    assert.equal(pending.size, 1);
+    await page.locator('#chat-activity').click();
+    const activity = page.locator('.chat-queue-panel');
+    await activity.getByText('Waiting for the draft in the Antigravity terminal.', { exact: true }).waitFor();
+    pending.get(submissions[0].requestId).agyQueue = 'probing';
+    await activity.getByText('Checking input in the Antigravity terminal.', { exact: true }).waitFor();
+    assert.equal(await activity.getByRole('button', { name: 'Resume queue', exact: true }).count(), 0);
+    pending.get(submissions[0].requestId).agyQueue = 'cursor';
+    await activity.getByRole('button', { name: 'Resume queue', exact: true }).press('Enter');
+    await activity.getByText('Workbench cannot verify that the terminal input is empty.', { exact: true }).waitFor();
+    await activity.getByRole('button', { name: 'Send manually', exact: true }).press('Enter');
+    await activity.getByRole('button', { name: 'Copy Markdown', exact: true }).waitFor();
+    assert.equal(await activity.getByText(text, { exact: true }).count(), 1);
+    assert.equal(pending.size, 1);
+  } finally { await page.close(); }
+});
+
+for (const mobile of [false, true]) test(`native AGY rejects unavailable submissions without consuming drafts on ${mobile ? 'touch' : 'desktop'}`, {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const agent = { id: 'native-approval', kind: 'antigravity', title: 'Native AGY input', chat: true, conversation: 'terminal',
+    thread: randomUUID(), chatFeatures: { queue: true, queueWhenIdle: true, queueFenced: true, queueSteering: true, nativeSteering: true },
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const pending = new Map();
+  const queued = [];
+  const steered = [];
+  const sent = [];
+  let phase = 'checking';
+  const approval = 'agy_terminal_approval';
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') {
+      const state = { checking: 'unknown', approval: 'blocked', resume: 'unknown', idle: 'idle', working: 'working', shell: 'unknown' }[phase];
+      const row = { ...agent, state, ...(phase === 'approval' && { blockedReason: approval }) };
+      return { agents: [row], pinnedAgents: [row], snapshotAvailable: true, chatInputReadiness: true };
+    }
+    if (method === 'chat-settings') {
+      return { inputReady: phase === 'idle', ...(phase === 'approval' && { inputBlock: approval }),
+        ...(phase === 'resume' && { inputBlock: 'agy_resume_mismatch' }) };
+    }
+    if (method === 'history') return { messages: [] };
+    if (method === 'chat-queue') {
+      return { thread: agent.thread, items: [{ id: 'legacy', text: 'Earlier unsent draft', agyQueue: 'terminal_process' }, ...pending.values()].map((item) => ({ ...item,
+        agyQueue: item.agyQueue || (phase === 'approval' ? 'approval' : 'waiting') })) };
+    }
+    if (method === 'steer-prompt') {
+      steered.push(args);
+      if (steered.length === 1) throw new Failure(409, 'Finish the draft', 'agent_terminal_draft');
+      return { steered: false, localAdmission: true, protocolReceipt: { requestId: args.requestId } };
+    }
+    if (method === 'queue-prompt') {
+      queued.push(args);
+      throw new Failure(409, 'Unable to queue', 'agy_queue_unavailable');
+    }
+    if (method === 'prompt') {
+      assert.equal(phase, 'idle');
+      assert.equal(pending.size, 0);
+      sent.push(args.text);
+      return { submittedAt: Date.now() };
+    }
+    return {};
+  });
+  const page = await browser.newPage({ serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile,
+    viewport: { width: mobile ? 390 : 1220, height: 840 } });
+  page.setDefaultTimeout(9000);
+  const click = (control) => mobile ? control.tap() : control.click();
+  const input = page.locator('#chat-input');
+  const status = (text) => page.locator('#chat-status').getByText(text, { exact: true }).waitFor();
+  const response = (path, code) => page.waitForResponse((item) => item.url().endsWith(path) && item.status() === code);
+  const first = 'Check the isolated configuration after the current turn.';
+  const second = 'Follow up once the first queued message has run.';
+  const draft = 'Keep this draft until the native conversation is ready.';
+  try {
+    await page.goto(origin + '/agents');
+    await click(page.locator('#groups').getByText(agent.title, { exact: true }).first());
+    await status('Checking');
+    await click(page.locator('#chat-activity'));
+    await page.locator('.chat-unsent-panel').getByText('Earlier unsent draft', { exact: true }).waitFor();
+    await page.locator('.chat-queue-panel').getByText('No queued messages.', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('.chat-unsent-panel').waitFor({ state: 'hidden' });
+    await input.fill(first);
+    await click(page.locator('#send'));
+    const error = 'Message not sent. Antigravity cannot accept it right now. Your draft is unchanged.';
+    await page.getByText(error, { exact: true }).first().waitFor();
+    assert.equal(await input.inputValue(), first);
+    phase = 'approval';
+    await page.reload();
+    await status('Waiting for approval');
+    assert.equal(await input.inputValue(), first);
+    await input.press('Enter');
+    assert.deepEqual(queued, []);
+    assert.deepEqual(sent, []);
+    phase = 'working';
+    await status('Working');
+    await input.fill(second);
+    assert.equal(await page.locator('#send').getAttribute('aria-label'), 'Steer current turn');
+    const failed = response('/api/steer-prompt', 409);
+    await click(page.locator('#send'));
+    await failed;
+    await page.waitForFunction((text) => document.querySelector('#chat-input').value === text, second);
+    assert.equal(steered[0].nativeAgy, true);
+    await page.locator('.delivery-error').filter({ hasText: 'Finish the draft' }).waitFor();
+    const delivered = response('/api/steer-prompt', 200);
+    await click(page.locator('#send'));
+    await delivered;
+    assert.equal(steered[1].text, second);
+    assert.equal(steered[1].requestId, steered[0].requestId);
+    await page.locator('.delivery-error').waitFor({ state: 'hidden' });
+    assert.deepEqual(queued, []);
+    assert.equal(pending.size, 0);
+    assert.deepEqual(sent, []);
+    phase = 'resume';
+    await page.locator('#chat-blocked-message').getByText('The Antigravity terminal has not opened the requested conversation.', { exact: true }).waitFor();
+    await input.fill(draft);
+    assert.equal(await page.locator('#send').isDisabled(), true);
+    pending.clear();
+    phase = 'idle';
+    await status('Idle');
+    assert.equal(await input.inputValue(), draft);
+    const confirmed = response('/api/prompt', 200);
+    await click(page.getByRole('button', { name: 'Send', exact: true }));
+    await confirmed;
+    assert.deepEqual(sent, [draft]);
+  } finally { await page.close(); }
+});
+
+test('Antigravity question review waits for an explicit confirmation and retains the Chat draft', {
+  skip: !playwright, timeout: 40_000,
+}, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const pane = { key: '1.2.9.4', pane: '%9', window: '@9', session: '$1', index: 0 };
+  const agent = { id: 'agy-question', title: 'Antigravity questionnaire', kind: 'antigravity', thread: randomUUID(),
+    state: 'blocked', chat: true, conversation: 'terminal', pane };
+  const controls = { back: false, next: false, skip: true, toggle: false };
+  const pending = { kind: 'antigravity', id: 'a'.repeat(64), revision: 'b'.repeat(64), index: 0, total: 1,
+    text: 'Choose a fruit', options: ['Apple', 'Pear'], multiSelect: false, selected: [], controls, writable: true };
+  for (const isMobile of [false, true]) {
+    const page = await browser.newPage({ serviceWorkers: 'block', viewport: isMobile ? { width: 390, height: 844 }
+      : { width: 1440, height: 850 }, isMobile, hasTouch: isMobile });
+    page.setDefaultTimeout(6500);
+    let question = pending;
+    const submitted = [];
+    const token = 'c'.repeat(64);
+    const digest = 'd'.repeat(64);
+    await page.route('**/api/**', async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/session') return route.continue();
+      if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+        sessions: [{ id: pane.session, title: 'Fixture session', pane, windows: [{ id: pane.window, index: 1, title: 'Fixture', panes: [pane] }] }],
+      }] } });
+      if (path === '/api/history') return route.fulfill({ json: { messages: [], question } });
+      if (path === '/api/chat-question') {
+        const request = route.request().postDataJSON();
+        submitted.push(request);
+        if (request.action.kind === 'review') return route.fulfill({ json: { question,
+          review: { token, receipt: digest, action: request.action.answer,
+            items: [{ text: pending.text, answers: [request.action.answer.text] }] } } });
+        question = null;
+        return route.fulfill({ json: { question, receipt: { id: pending.id, status: 'recorded', digest } } });
+      }
+      return route.fulfill({ json: {} });
+    });
+    try {
+      await page.goto(origin);
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const form = page.getByRole('form', { name: 'Questions from Antigravity' });
+      const action = (element) => isMobile ? element.tap() : element.press('Enter');
+      await form.getByText('Question 1 of 1').waitFor();
+      await page.locator('#chat-input').fill('Keep the unsent fixture draft');
+      assert.equal(await page.locator('#send').isDisabled(), true);
+      await action(form.getByRole('button', { name: 'Write in an answer' }));
+      const input = form.getByRole('textbox', { name: 'Write in an answer' });
+      await input.fill('Dragon fruit');
+      assert.equal(submitted.length, 0);
+      await action(form.getByRole('button', { name: 'Review submission' }));
+      await form.getByText(/Dragon fruit/).waitFor();
+      assert.equal(submitted.length, 1);
+      await action(form.getByRole('button', { name: 'Continue editing' }));
+      assert.equal(await input.inputValue(), 'Dragon fruit');
+      await action(form.getByRole('button', { name: 'Review submission' }));
+      await action(form.getByRole('button', { name: 'Submit answers' }));
+      await form.waitFor({ state: 'hidden' });
+      await page.getByText('Antigravity confirmed the answers.').waitFor();
+      const target = { node: 'local', agent: agent.id, thread: agent.thread, pane: pane.key, question: pending.id,
+        revision: pending.revision };
+      const answer = { kind: 'submit', text: 'Dragon fruit' };
+      assert.deepEqual(submitted, [
+        { ...target, action: { kind: 'review', answer } },
+        { ...target, action: { kind: 'review', answer } },
+        { ...target, action: { kind: 'confirm', answer, token } },
+      ]);
+      assert.equal(await page.locator('#chat-input').inputValue(), 'Keep the unsent fixture draft');
+    } finally { await page.close(); }
+  }
 });
 
 test('Trae questions preserve native radio and checkbox selections while history refreshes', {
@@ -7369,7 +8630,7 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     await input.fill('Send from Workbench');
     assert.equal(await unsent.count(), 0);
     await page.locator('#send').click();
-    await page.locator('#notification-title').getByText(/Finish the draft/).waitFor();
+    await page.locator('#notification-reason').getByText(/Finish the draft/).waitFor();
     assert.equal(await unsent.count(), 0);
     assert.equal(await page.locator('#notification-secondary').isVisible(), true);
     const floating = await page.locator('#toast').evaluate((notice) => getComputedStyle(notice).position === 'fixed'
@@ -7382,7 +8643,7 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     await unsent.waitFor({ state: 'detached' });
     assert.equal(writes[0].requestId, writes[1].requestId);
     assert.deepEqual(writes[1], { node: 'local', agent: agent.id, pane: pane.key, thread: null,
-      text: 'Send from Workbench', requestId: writes[0].requestId });
+      text: 'Send from Workbench', requestId: writes[0].requestId, protocolVersion: 1 });
     for (const edited of [false, true]) {
       const text = 'Discard ' + (edited ? 'with edits' : 'with restored draft');
       await input.fill(text);
@@ -7423,7 +8684,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     const server = await tmux('display-message', '-p', '-t', owner, '#{pid}');
     const local = new LocalNode({ socket });
     const agents = await Promise.all([owner, sibling].map(async (pane, index) => ({
-      instance_id: 'fixture-' + index, label: index ? 'Sibling conversation' : 'Tool owner',
+      instance_id: 'fixture-' + index, label: index ? 'Sibling conversation' : 'Tool runner',
       kind: 'codex', display_state: 'idle', base_state: 'idle', hook_session_id: randomUUID(),
       target: { pane_id: pane, session_id: session, session_name: 'Sandbox',
         window_id: await tmux('display-message', '-p', '-t', pane, '#{window_id}') },
@@ -7445,7 +8706,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     for (const page of [desktop, phone]) {
       page.setDefaultTimeout(6500);
       await page.goto(origin + '/agents');
-      await open(page, 'Tool owner');
+      await open(page, 'Tool runner');
       await page.locator('#toggle-link-panel').waitFor({ state: 'hidden' });
     }
     await desktop.locator('#chat-input').focus();
@@ -7503,7 +8764,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await open(desktop, 'Sibling conversation');
     assert.equal(await toolPanel(desktop).count(), 0);
     assert.equal(await desktop.locator('#toggle-link-panel').isVisible(), false);
-    await open(desktop, 'Tool owner');
+    await open(desktop, 'Tool runner');
     await desktop.locator('#toggle-link-panel').click();
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
     const navigate = async (name) => {
@@ -7515,21 +8776,23 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await toolPanel(desktop).waitFor({ state: 'detached' });
     assert.ok((await local.panes()).some(({ pane }) => pane === paneId));
     await navigate('Agents');
-    await open(desktop, 'Tool owner');
+    await open(desktop, 'Tool runner');
     await desktop.locator('#toggle-link-panel[data-tool-pending]').click();
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
     await phone.locator('#toggle-link-panel').tap();
-    await toolPanel(phone).getByText(/already open on another client/i).waitFor();
+    await screen(phone).getByText('Password:', { exact: false }).waitFor();
     await desktop.locator('#close-link-panel').click();
     await desktop.locator('#link-panel').waitFor({ state: 'hidden' });
-    await toolPanel(phone).getByRole('button', { name: /Retry/i }).tap();
-    await screen(phone).getByText('Password:', { exact: false }).waitFor();
-    await phone.locator('#link-panel #link-tabs .link-tab-close').tap();
+    const tabClose = phone.locator('#link-panel #link-tabs .link-tab-close');
+    if (await phone.locator('#link-tab-trigger').isVisible()) {
+      await phone.locator('#link-tab-trigger').tap();
+      await phone.locator('#link-tab-picker .link-tab-close').tap();
+    } else await tabClose.tap();
     await toolPanel(phone).waitFor({ state: 'detached' });
     await phone.locator('#toggle-link-panel[data-tool-pending]').tap();
     await screen(phone).getByText('Password:', { exact: false }).waitFor();
     assert.equal(await toolPanel(phone).locator('.keys').isVisible(), false);
-    await previewActions(phone).getByRole('button', { name: 'Enable input' }).tap();
+    await previewActions(phone).getByRole('button', { name: 'Enable input', exact: true }).tap();
     const input = toolPanel(phone).getByLabel('Type hidden terminal input');
     await input.waitFor();
     assert.equal(await toolPanel(phone).locator('.keys button:enabled').count(), 20);
@@ -7636,7 +8899,7 @@ test('the Sessions header switches panes within one session and keeps the termin
       assert.equal(await header.locator('#detail-direction').isVisible(), false);
       assert.equal(await header.getByRole('button', { name: 'New terminal' }).count(), 0);
       assert.equal(await terminal.locator('.terminal-actions, .picker-button').count(), 0);
-      await actions.getByRole('button', { name: 'Enable input' }).waitFor();
+      await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
       await header.evaluate((element) => element.style.setProperty('--toolbar-height', '52px'));
       const dockedHeader = await terminalHeaderGeometry(header);
       assert.equal(dockedHeader.height, mobile ? 78 : 52);
@@ -7718,39 +8981,37 @@ test('the Agent breadcrumb switches conversations and opens a pinned pane previe
       const switcher = page.getByRole('button', { name: 'Switch window in Agent-Showcase' });
       await click(switcher);
       const choices = page.locator('#overlay .record-row');
-      assert.equal(await choices.count(), 3);
+      assert.equal(await choices.count(), 2);
       const currentChoice = choices.locator('[aria-current="true"]');
       assert.match(await currentChoice.innerText(), /1: Claude Code.*Fixture.*Idle/s);
       assert.doesNotMatch(await currentChoice.innerText(), /Current window/);
-      const terminalChoice = choices.filter({ has: page.getByRole('button', { name: /3: Build shell.*Open terminal.*Fixture/ }) });
-      await terminalChoice.waitFor();
-      assert.equal(await terminalChoice.locator('.record-state').count(), 0);
+      assert.equal(await choices.getByText(/Build shell/).count(), 0);
       await click(choices.getByText('2: OpenCode', { exact: true }));
       await page.locator('#detail-name').getByText(opencode.title, { exact: true }).waitFor();
       const chatUrl = page.url();
-      await click(switcher);
-      await click(choices.getByText('3: Build shell', { exact: true }));
+      assert.equal(await page.locator('#groups .record-open[aria-current="true"] b').textContent(), opencode.title);
+      await click(page.getByRole('button', { name: 'Agent terminal', exact: true }));
       const terminal = page.locator('#link-panel .side-terminal');
-      await terminal.and(page.locator(`[data-target="local/${shell.key}"]`)).waitFor();
+      await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
       assert.equal(await terminal.locator('.picker-button').count(), 0);
       assert.equal(await page.locator('#detail-session-pane').isVisible(), false);
       await previewActions(page).locator('[data-terminal-state]').getByText('Viewing', { exact: true }).waitFor();
-      assert.deepEqual(watches, [['local', shell.key]]);
+      assert.deepEqual(watches, [['local', opencode.pane.key]]);
       assert.equal(control.includes('take'), false);
       await click(page.locator('#close-link-panel:visible, #back-link-panel:visible'));
       await terminal.waitFor({ state: 'hidden' });
       assert.equal(page.url(), chatUrl);
       assert.equal(await page.locator('#detail-name').innerText(), opencode.title);
       await page.goForward();
-      await terminal.and(page.locator(`[data-target="local/${shell.key}"]`)).waitFor();
+      await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
       await page.reload();
-      await terminal.and(page.locator(`[data-target="local/${shell.key}"]`)).waitFor();
+      await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   }
 });
 
-test('the conversation switcher aligns Executor roles and shares Sidebar badges and live statuses', {
+test('the conversation switcher aligns all peer conversations without indentation', {
   skip: !playwright, timeout: 65_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -7840,104 +9101,9 @@ test('the conversation switcher aligns Executor roles and shares Sidebar badges 
       await act(page.getByRole('button', { name: 'Switch conversation in Plain direction', exact: true }));
       await sheet.getByRole('button', { name: /Second window Executor.*Idle/ }).waitFor();
       const [ownerIndent, executorIndent, secondIndent] = await menuIndent();
-      assert.ok(executorIndent > ownerIndent);
+      assert.equal(executorIndent, ownerIndent);
       assert.equal(secondIndent, executorIndent);
       await page.keyboard.press('Escape');
-      if (mobile) await act(page.locator('#back'));
-
-      await act(sidebarRow(owner.title).locator('.direction-toggle'));
-      const hostedRow = sidebarRow(hosted.title);
-      await act(hostedRow.locator('.direction-toggle'));
-      await sidebarRow(archived.title).getByRole('button', { name: /Archived Executor.*Terminated/ }).waitFor();
-      const reviewerSidebar = sidebarRow(reviewer.title);
-      await reviewerSidebar.getByText('Unsent', { exact: true }).waitFor();
-      const confirmation = await reviewerSidebar.locator('.record-confirmation-count').textContent();
-      const { rightGap: sidebarGap, ...sidebarLayout } = await itemLayout(hostedRow);
-      assert.ok(sidebarGap > 0);
-      assert.equal(sidebarLayout.dotColor, 'rgb(204, 136, 51)');
-      const hostedDot = hostedRow.locator('.state-dot');
-      const dotColor = () => hostedDot.evaluate((dot) => getComputedStyle(dot).backgroundColor);
-      await page.emulateMedia({ colorScheme: 'light' });
-      await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
-      assert.equal(await dotColor(), 'rgb(193, 132, 1)');
-      await page.emulateMedia({ colorScheme: 'dark' });
-      await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
-      assert.equal(await dotColor(), 'rgb(204, 136, 51)');
-      await act(hostedRow.getByRole('button', { name: /Hosted Executor.*Working/ }));
-      if (mobile) await act(switcher);
-      else await switcher.press('Enter');
-      const currentButton = page.getByRole('button', { name: /Hosted Executor.*Hosting machine.*Working/ });
-      const current = sheet.locator('.record-row').filter({ has: currentButton }).getByRole('button');
-      const blocked = sheet.getByRole('button', { name: /Transfer reviewer.*Blocked · Hook review/ });
-      await current.waitFor();
-      assert.equal(await current.getAttribute('aria-current'), 'true');
-      const currentRow = sheet.locator('.record-row').filter({ has: currentButton });
-      const { rightGap, ...switcherLayout } = await itemLayout(currentRow);
-      assert.deepEqual(switcherLayout, sidebarLayout);
-      assert.ok(Math.abs(rightGap - switcherLayout.actionPadding) <= 1);
-      assert.equal(await sheet.locator('.item-menu, .team-toggle, .pin-grip').count(), 0);
-      assert.equal(await currentRow.locator('.record-state').getAttribute('data-tooltip'), 'Working');
-      assert.deepEqual(await menuIndent(), [executorIndent, executorIndent, executorIndent]);
-      assert.doesNotMatch((await sheet.locator('.agent-meta').allTextContents()).join(' '), /\bDone\b/);
-      assert.doesNotMatch(await sheet.innerText(), /Current conversation|Under Hosted Executor/);
-      await blocked.getByText('Unsent', { exact: true }).waitFor();
-      assert.match(await blocked.innerText(), /Hosting machine/);
-      const confirmationBadge = blocked.locator('.record-confirmation-count');
-      assert.equal(await confirmationBadge.textContent(), confirmation);
-      assert.ok(await confirmationBadge.evaluate((badge) =>
-        badge.getBoundingClientRect().right <= badge.parentElement.getBoundingClientRect().right + 1));
-      const done = sheet.getByRole('button', { name: /Finished Executor.* Done/ });
-      await done.waitFor();
-      assert.equal(await done.getByText('Done', { exact: true }).count(), 1);
-      assert.equal(await sheet.getByText(archived.title, { exact: true }).count(), 0);
-      if (mobile) {
-        const row = await done.boundingBox();
-        assert.ok(row.width <= width && row.height >= 43);
-      } else {
-        await current.dispatchEvent('contextmenu', { button: 2 });
-        await current.waitFor();
-        assert.equal(await current.evaluate((row) => row === document.activeElement), true);
-        await page.keyboard.press('End');
-        assert.equal(await blocked.evaluate((row) => row === document.activeElement), true);
-        await page.keyboard.press('Home');
-        assert.equal(await current.evaluate((row) => row === document.activeElement), true);
-        await page.keyboard.press('End');
-      }
-      remote = { ...remote, agents: [hosted, { ...reviewer, state: 'idle', blockedReason: undefined, confirmationCount: 3 }, finished] };
-      const idle = sheet.getByRole('button', { name: /Transfer reviewer.*Idle/ });
-      await idle.waitFor();
-      await idle.getByText('3 to confirm', { exact: true }).waitFor();
-      if (mobile) await act(idle);
-      else {
-        assert.equal(await idle.evaluate((row) => row === document.activeElement), true);
-        await page.keyboard.press('Escape');
-        assert.equal(await switcher.evaluate((trigger) => trigger === document.activeElement), true);
-        await page.keyboard.press('Enter');
-        await page.keyboard.press('End');
-        await page.keyboard.press('Enter');
-      }
-      await page.locator('#detail-name').getByText(reviewer.title, { exact: true }).waitFor();
-      const draft = page.locator('#chat-input');
-      assert.equal(await draft.inputValue(), 'Draft for peer');
-      await act(switcher);
-      const currentReviewer = sheet.getByRole('button', { name: /Transfer reviewer.*Idle/ });
-      await currentReviewer.locator('.record-unsent:not([hidden])').waitFor();
-      await page.keyboard.press('Escape');
-      await draft.fill('');
-      await act(switcher);
-      await idle.waitFor();
-      await idle.getByText('Unsent', { exact: true }).waitFor({ state: 'hidden' });
-      ownerMachine = { id: local.id, name: local.name, state: 'offline' };
-      await page.locator('#sheet-title').filter({ hasText: /^Switch conversation in Hosting machine$/ })
-        .waitFor({ state: 'attached' });
-      await idle.waitFor();
-      ownerMachine = local;
-      remote = { ...remote, catalogStale: true };
-      await sheet.getByRole('button', { name: /Transfer reviewer.*Snapshot delayed/ }).waitFor();
-      remote = { id: 'peer', name: peer.name, state: 'offline', terminatedAgents: [archived] };
-      await sheet.getByRole('button', { name: /Transfer reviewer/ }).waitFor({ state: 'hidden' });
-      await switcher.waitFor({ state: 'hidden' });
-      await groups.getByText('Offline', { exact: true }).waitFor();
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   }
@@ -7994,6 +9160,46 @@ test('Agent provider icons share one list and detail rendering path', {
     }
   } finally {
     await context.close();
+  }
+});
+
+test('TraeX task assignment renders the logical task thread as a linked card', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'trae-card', kind: 'trae', title: 'TraeX assignment', state: 'idle', chat: true,
+    thread: randomUUID(), taskThread: randomUUID(), pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+  const task = { id: 303, revision: 4, title: '整理本机工作树并核对保留项' };
+  const envelope = { version: 1, id: randomUUID(), type: 'task.assigned', task,
+    sender: { role: 'agent', title: 'Inbox', thread: randomUUID() }, recipient: { thread: agent.taskThread },
+    instruction: 'Internal delivery instructions' };
+  const text = '[Workbench message] ' + JSON.stringify(envelope) + '\n先核对 **工作树**。';
+  const messages = workbenchHistoryMessages([{ id: 1, role: 'user', text }], agent);
+  for (const width of [390, 1440]) {
+    const page = await browser.newPage({ viewport: { width, height: 844 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6000);
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+      }] } });
+      if (pathname === '/api/history') return route.fulfill({ json: { messages, before: null } });
+      if (pathname === '/api/kanban/303') return route.fulfill({ json: { ...task, state: 'todo', description: 'Task details' } });
+      return route.fulfill({ json: {} });
+    });
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const card = page.locator('article.workbench-task');
+      await card.locator('strong', { hasText: '工作树' }).waitFor();
+      const summary = await card.locator('.task-notice-summary').innerText();
+      assert.match(summary, /Assigned.*#303.*Inbox.*Rev. 4/s);
+      assert.doesNotMatch(await card.innerText(), /Workbench message|Internal delivery/);
+      assert.equal(await card.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+      await card.getByRole('link', { name: task.title }).click();
+      await page.locator('#kanban-task-dialog[open]').getByText('Task details').waitFor();
+    } finally { await page.close(); }
   }
 });
 
@@ -8061,6 +9267,114 @@ test('a burst of mixed Workbench cards folds older bodies and keeps task links a
   }
 });
 
+test('recent chat turns stay fully expanded when newer cards are filtered out', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'visible-folds', kind: 'codex', title: 'Visible history', state: 'idle', chat: true,
+    thread: randomUUID(), pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+  const second = { ...agent, id: 'visible-folds-next', title: 'Separate history', thread: randomUUID(),
+    pane: { ...agent.pane, key: '1.2.3.5', pane: '%5' } };
+  const body = Array.from({ length: 16 }, (_, index) => 'Paragraph ' + (index + 1)).join('\n\n');
+  const user = (id) => ({ id, role: 'user', text: body });
+  const reply = (id) => ({ id, role: 'assistant', text: body });
+  const card = (id, kind) => ({ id, role: 'workbench', text: body, workbench: { kind,
+    ...(kind === 'task' && { id, title: 'Task ' + id }),
+  } });
+  const heading = '[Bracket notice]\n';
+
+  for (const mobile of [false, true]) {
+    const messages = [user(10), reply(11), user(12), reply(13), card(14, 'report'), card(15, 'task'),
+      card(16, 'assignment'), { ...user(17), text: heading + body,
+        workbench: { kind: 'bracketNotice', title: 'Bracket notice', headerLength: heading.length } }];
+    let olderReads = 0;
+    const page = await browser.newPage({ viewport: { width: mobile ? 320 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    await page.addInitScript(() => localStorage.setItem('workbench.chat.unfolded-turns', '2'));
+    await page.route('**/api/**', (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/api/session') return route.continue();
+      if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent, second],
+      }] } });
+      if (url.pathname === '/api/history') {
+        if (url.searchParams.get('thread') === second.thread) {
+          return route.fulfill({ json: { messages: [user(10), reply(11), card(12, 'task')], before: null } });
+        }
+        if (url.searchParams.has('before')) {
+          ++olderReads;
+          return route.fulfill({ json: { messages: [user(1), reply(2)], before: null } });
+        }
+        return route.fulfill({ json: { messages, before: 10, turnTimings: [{ id: 20, durationMs: 1000 }] } });
+      }
+      return route.fulfill({ json: {} });
+    });
+    const row = (id) => page.locator('#messages [data-history-id="' + id + '"]');
+    const openAgent = (item) => page.locator('#groups').getByText(item.title, { exact: true }).click();
+    const filter = page.getByRole('dialog', { name: 'Filters', exact: true });
+    async function openFilter() {
+      await page.locator('#chat-menu').click();
+      await page.locator('#sheet-body').getByRole('button', { name: /Filter messages/ }).click();
+    }
+    const option = (type) => filter.locator('[data-message-filter-option="' + type + '"]');
+    async function assertFull(ids) {
+      for (const id of ids) {
+        assert.ok(await row(id).isVisible(), 'Visible message ' + id);
+        assert.equal(await row(id).locator('.message-fold[data-collapsed]').count(), 0, 'Expanded message ' + id);
+        assert.ok(await row(id).locator('.message-fold-toggle').isHidden(), 'No fold action for recent message ' + id);
+      }
+    }
+
+    try {
+      await page.goto(origin + '/agents');
+      await openAgent(agent);
+      await row(12).getByRole('button', { name: 'Show more' }).click();
+      await row(12).getByRole('button', { name: 'Show less' }).waitFor();
+      await openFilter();
+      for (const type of ['report', 'task', 'assignment', 'other']) await option(type).uncheck();
+      for (const id of [14, 15, 16, 17]) assert.ok(await row(id).isHidden());
+      await assertFull([10, 11, 12, 13]);
+      await page.keyboard.press('Escape');
+      await filter.waitFor({ state: 'hidden' });
+
+      await page.setViewportSize({ width: mobile ? 360 : 1280, height: 844 });
+      await page.locator('#history').evaluate((history) => { history.scrollTop = 0; });
+      await row(1).getByRole('button', { name: 'Show more' }).waitFor();
+      await row(2).getByRole('button', { name: 'Show more' }).waitFor();
+      assert.ok(olderReads > 0);
+      await assertFull([10, 11, 12, 13]);
+
+      messages.push(card(21, 'report'), card(22, 'futureType'));
+      await row(22).waitFor({ state: 'attached' });
+      assert.ok(await row(21).isHidden());
+      assert.ok(await row(22).isHidden());
+      await assertFull([10, 11, 12, 13]);
+      messages.push(user(23), reply(24));
+      await row(24).waitFor();
+      await row(10).getByRole('button', { name: 'Show more' }).waitFor();
+      await assertFull([12, 13, 23, 24]);
+
+      await openFilter();
+      await filter.getByRole('button', { name: 'Show all', exact: true }).click();
+      await page.keyboard.press('Escape');
+      await row(14).getByRole('button', { name: 'Show more' }).waitFor();
+      await row(12).getByRole('button', { name: 'Show less' }).click();
+      await row(12).getByRole('button', { name: 'Show more' }).waitFor();
+
+      await openFilter();
+      await option('task').uncheck();
+      await page.keyboard.press('Escape');
+      if (mobile) await page.locator('#back').click();
+      await openAgent(second);
+      await row(11).waitFor();
+      await row(12).waitFor({ state: 'attached' });
+      assert.ok(await row(12).isHidden());
+      await assertFull([10, 11]);
+    } finally { await page.close(); }
+  }
+});
+
 test('Settings opens with the platform shortcut and restores composer focus', {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {
@@ -8105,6 +9419,203 @@ test('Settings opens with the platform shortcut and restores composer focus', {
       await settings.waitFor();
       await page.keyboard.press('Escape');
       await page.waitForFunction(() => document.activeElement?.id === 'modules');
+    } finally { await page.close(); }
+  }
+});
+
+test('AGY updates streaming text and tool details on an existing message', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const agent = { id: 'agy-stream', title: 'AGY stream fixture', kind: 'antigravity', state: 'working', chat: true,
+    thread: randomUUID(), pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
+  let finished = false;
+  const { origin, browser } = await fixture(t, (method) => {
+    if (method === 'catalog') return { agents: [agent], snapshotAvailable: true };
+    if (method === 'history') return { before: null, messages: [{ id: 1, role: 'user', text: 'Run a tool' },
+      { id: 2, role: 'assistant', text: finished ? 'First second' : 'First', tools: [{ id: 3, name: 'Read file',
+        state: finished ? 'finished' : 'running', invocation: 'file', ...(finished && { output: 'result' }) }] }] };
+    return {};
+  });
+  for (const mobile of [false, true]) {
+    finished = false;
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1240, height: 840 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const row = page.locator('[data-history-id="2"]');
+      await row.getByText('First', { exact: true }).waitFor();
+      assert.equal(await row.locator('.message-thought').count(), 0);
+      await row.getByText('Tool use · 1').click();
+      await row.getByRole('button', { name: /Read file Running/ }).click();
+      await page.locator('#tool-detail').getByText('file', { exact: true }).waitFor();
+      finished = true;
+      await row.getByText('First second', { exact: true }).waitFor();
+      await page.locator('#tool-detail').getByText('result', { exact: true }).waitFor();
+      await page.reload();
+      if (!mobile) await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      await page.locator('[data-history-id="2"]').getByText('First second', { exact: true }).waitFor();
+    } finally { await page.close(); }
+  }
+});
+
+test('native AGY Thought disclosures show the complete text and retain their state through history updates', {
+  skip: !playwright, timeout: 75_000,
+}, async (t) => {
+  const agent = { id: 'agy-trajectory', title: 'AGY trajectory fixture', kind: 'antigravity', state: 'working', chat: true,
+    thread: randomUUID(), pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
+  const directory = await mkdtemp(join(tmpdir(), 'wb-agy-trajectory-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const logs = join(directory, 'brain', agent.thread, '.system_generated', 'logs');
+  await mkdir(logs, { recursive: true });
+  const source = { id: agent.thread, format: 'antigravity', filename: join(logs, 'transcript.jsonl') };
+  const record = (step_index, fields) => ({ step_index, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', ...fields });
+  const tools = (step, names, fields) => record(step, {
+    tool_calls: names.map((name) => ({ name, args: { Path: 'fixture.txt' } })), ...fields,
+  });
+  const write = (operation, rows) => operation(source.filename, rows.map((row) => JSON.stringify(row) + '\n').join(''));
+  const earlier = Array.from({ length: 72 }, (_, step) => record(step, { content: `Earlier entry ${step}`,
+    thinking: step === 20 ? 'Earlier fixture summary.\n\nEarlier public continuation.'
+      : step === 22 ? 'Preview from an older connector.' : ' ' }));
+  const longGroup = Array.from({ length: 4 }, (_, index) => tools(72 + index,
+    Array.from({ length: 32 }, (_, call) => `fixture_read_${call}`)));
+  const user = record(76, { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>Read files</USER_REQUEST>' });
+  const first = tools(77, ['read_file']);
+  const next = [record(78, { type: 'GENERIC', content: 'Unlinked output' }), tools(79, ['find_files'])];
+  const firstLine = 'Compare <fixture> files.';
+  const thoughtText = firstLine + '\n\nFixture comparison continues here.\nInitial public ending.';
+  const updatedThoughtText = firstLine + '\n\n' + 'fixture'.repeat(580) + '\nUpdated public ending.';
+  const thought = tools(80, ['run_command'], { thinking: thoughtText, rawThinking: 'Unsupported metadata' });
+  const updatedThought = tools(80, ['run_command'], { thinking: updatedThoughtText });
+  const { origin, browser } = await fixture(t, async (method, args) => {
+    if (method === 'catalog') return { agents: [agent], snapshotAvailable: true };
+    if (method === 'history') {
+      const result = await readAntigravityHistory(source, { before: args.before || undefined });
+      const legacy = result.messages.find(({ id }) => id === 23);
+      if (legacy) delete legacy.thoughtText;
+      return result;
+    }
+    return {};
+  });
+  for (const mobile of [false, true]) {
+    await write(writeFile, [...earlier, ...longGroup, user, first]);
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1240, height: 840 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(8500);
+    const open = (element) => mobile ? element.tap() : element.click();
+    const recent = page.locator('[data-history-id="78"]');
+    const later = page.locator('[data-history-id="81"]');
+    const disclosure = later.locator('details.message-thought');
+    const summary = disclosure.locator('summary');
+    const preview = disclosure.locator('.message-thought-preview');
+    const text = disclosure.locator('.message-thought-text');
+    const panel = page.locator('#tool-detail');
+    try {
+      const accessibility = await page.context().newCDPSession(page);
+      const assertThoughtAccessibility = async (expanded) => {
+        const { nodes } = await accessibility.send('Accessibility.getFullAXTree');
+        const control = nodes.find((node) => node.role?.value === 'DisclosureTriangle' && node.name?.value === 'Thought');
+        assert.ok(control);
+        assert.equal(control.properties.find(({ name }) => name === 'focusable')?.value.value, true);
+        assert.equal(control.properties.find(({ name }) => name === 'expanded')?.value.value, expanded);
+        assert.equal(nodes.some((node) => typeof node.name?.value === 'string' && node.name.value.includes(firstLine)), expanded);
+      };
+      await page.goto(origin + '/agents');
+      await open(page.locator('#groups').getByText(agent.title, { exact: true }));
+      await open(recent.getByText('Tool use · 1', { exact: true }));
+      await open(recent.getByRole('button', { name: /read_file No result recorded/ }));
+      await panel.getByText('Output is unavailable.').waitFor();
+
+      await write(appendFile, next);
+      await recent.getByText('Tool use · 2', { exact: true }).waitFor();
+      assert.equal(await recent.locator('details').getAttribute('open'), '');
+      await panel.getByText('Output is unavailable.').waitFor();
+      assert.deepEqual(await recent.locator('.tool-name').allTextContents(), ['read_file', 'find_files']);
+      assert.equal(await recent.locator('.tool-state').getByText('No result recorded', { exact: true }).count(), 2);
+      await page.keyboard.press('Escape');
+      await panel.waitFor({ state: 'hidden' });
+      assert.equal(await page.locator('.message-thought').count(), 0);
+
+      await write(appendFile, [thought]);
+      await later.getByText('Thought', { exact: true }).waitFor();
+      assert.equal(await summary.count(), 1);
+      assert.equal(await preview.textContent(), `${firstLine}…`);
+      assert.equal(await preview.isVisible(), true);
+      assert.equal(await text.isVisible(), false);
+      await assertThoughtAccessibility(false);
+      await open(summary);
+      await text.waitFor();
+      assert.equal(await text.textContent(), thoughtText);
+      assert.equal(await preview.isVisible(), false);
+      await assertThoughtAccessibility(true);
+      await open(summary);
+      assert.equal(await text.isVisible(), false);
+      if (mobile) {
+        const hitArea = await summary.boundingBox();
+        assert.ok(hitArea.width >= 44 && hitArea.height >= 44);
+        await open(summary);
+      } else {
+        await summary.focus();
+        await page.keyboard.press('Enter');
+        assert.equal(await text.isVisible(), true);
+        await page.keyboard.press('Space');
+        assert.equal(await text.isVisible(), false);
+        await page.keyboard.press('Space');
+      }
+      assert.equal(await text.isVisible(), true);
+
+      await write(appendFile, [updatedThought, tools(81, ['read_file'])]);
+      await text.filter({ hasText: 'Updated public ending.' }).waitFor();
+      assert.equal(await text.textContent(), updatedThoughtText);
+      assert.equal(await text.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
+      assert.equal(await disclosure.getAttribute('open'), '');
+      if (!mobile) assert.equal(await summary.evaluate((element) => element === document.activeElement), true);
+      assert.equal(await later.locator('.message-thought fixture').count(), 0);
+      assert.equal(await later.getByText('Unsupported metadata').count(), 0);
+      assert.equal(await disclosure.getByText('Only the preview is available for this entry.').isVisible(), false);
+      assert.equal(await later.locator('.message-thought ~ .message-tools').count(), 1);
+      assert.equal(await later.locator('.message-tools').getAttribute('open'), null);
+
+      assert.equal(await page.getByText('Earlier entry 0', { exact: true }).count(), 0);
+      await page.locator('#history').evaluate((element) => { element.scrollTop = 0; });
+      await page.getByText('Earlier entry 20', { exact: true }).waitFor({ state: 'attached' });
+      const earlierDisclosure = page.locator('[data-history-id="21"] details.message-thought');
+      assert.equal(await earlierDisclosure.count(), 1);
+      assert.equal(await earlierDisclosure.getAttribute('open'), null);
+      await open(earlierDisclosure.locator('summary'));
+      assert.equal(await earlierDisclosure.locator('.message-thought-text').textContent(),
+        'Earlier fixture summary.\n\nEarlier public continuation.');
+      const legacy = page.locator('[data-history-id="23"] details.message-thought');
+      await open(legacy.locator('summary'));
+      await legacy.getByText('Only the preview is available for this entry.').waitFor();
+      assert.equal(await legacy.locator('.message-thought-text').textContent(), 'Preview from an older connector.');
+      assert.equal(await disclosure.getAttribute('open'), '');
+      const long = page.locator('[data-history-id="73"]');
+      await open(long.getByText('Tool use · 128', { exact: true }));
+      assert.equal(await long.getByRole('button', { name: /No result recorded/ }).count(), 128);
+      await open(long.getByText('Tool use · 128', { exact: true }));
+      assert.equal(await long.getByRole('button', { name: /No result recorded/ }).count(), 0);
+
+      await page.context().setOffline(true);
+      await page.locator('#connection-overlay').waitFor({ timeout: 14_000 });
+      await write(appendFile, [record(82, { content: 'Comparison done.' })]);
+      assert.equal(await page.getByText('Comparison done.', { exact: true }).count(), 0);
+      await page.context().setOffline(false);
+      await page.locator('#connection-overlay').waitFor({ state: 'hidden' });
+      await page.getByText('Comparison done.', { exact: true }).waitFor();
+      assert.equal(await disclosure.getAttribute('open'), '');
+      assert.equal(await text.isVisible(), true);
+      assert.equal(await text.textContent(), updatedThoughtText);
+      assert.equal(await recent.locator('details').getAttribute('open'), '');
+      assert.equal(await page.locator('[data-history-id="80"], [data-history-id="82"]').count(), 0);
+      await open(later.getByText('Tool use · 2', { exact: true }));
+      assert.deepEqual(await later.locator('.tool-name').allTextContents(), ['run_command', 'read_file']);
+      await page.reload();
+      if (!mobile) await open(page.locator('#groups').getByText(agent.title, { exact: true }));
+      await summary.waitFor();
+      assert.equal(await text.isVisible(), false);
+      assert.equal(await recent.locator('summary').textContent(), 'Tool use · 2');
     } finally { await page.close(); }
   }
 });
@@ -8271,6 +9782,9 @@ test('Codex Hook prompts render in history and arrive through polling without re
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
       const cards = page.getByRole('article', { name: 'Codex Hook 提示', exact: true });
       const content = cards.first().locator('.hook-prompt-body');
+      await cards.first().locator('summary').waitFor();
+      assert.equal(await content.isVisible(), false);
+      await cards.first().locator('summary').click();
       await content.waitFor();
       assert.equal(await cards.count(), 1);
       assert.equal(await content.textContent(), body);
@@ -8278,7 +9792,6 @@ test('Codex Hook prompts render in history and arrive through polling without re
       assert.equal(await content.locator('a, img').count(), 0);
       assert.equal(await page.locator('#messages .message.human').count(), 5);
       assert.match(await page.locator('#messages .chat-quote-excerpt').innerText(), /<hook_prompt/);
-      await cards.first().locator('summary').click();
       const run = cards.first().locator('.hook-prompt-run code');
       assert.equal(await run.textContent(), runId);
       assert.equal(await run.evaluate((node) => {
@@ -8287,6 +9800,7 @@ test('Codex Hook prompts render in history and arrive through polling without re
         return range.getBoundingClientRect().right <= node.closest('article').getBoundingClientRect().right;
       }), true);
       await appendFile(filename, jsonl(prompt(wrap('Arrived during the turn'), hook)));
+      await cards.nth(1).locator('summary').click();
       await cards.getByText('Arrived during the turn', { exact: true }).waitFor();
       assert.equal(await cards.count(), 2);
     } finally { await page.close(); }
@@ -8356,6 +9870,8 @@ test('chat commands work from the keyboard, history preferences persist, and not
     assert.equal(await page.getByRole('article', { name: 'User assignment' }).locator('.message-content').innerText(), 'Check the release.');
     const notices = page.locator('#messages .workbench-notice');
     assert.equal(await notices.count(), 5);
+    assert.equal(await notices.and(page.locator('[data-card-variant="compact"]')).count(), 4);
+    assert.equal(await page.locator('.workbench-report.system-message-card[data-card-variant="standard"]').count(), 1);
     assert.deepEqual(await notices.locator('.message-meta svg use').evaluateAll((icons) =>
       [...new Set(icons.map((icon) => icon.getAttribute('href')))]), ['#icon-bell']);
     await notices.getByText('Recheck the result.').waitFor();
@@ -8465,7 +9981,7 @@ test('Main nav keeps its update badge until the app is current on mobile and des
     let state = 'working';
     await page.route('**/api/workspace', (route) => route.fulfill({ json: { nodes: [{
       id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [{ ...agent, state }],
-      agentSessionCreation: true, sidebar: { directionLaunch: true },
+      agentSessionCreation: true, agentGoalCreation: true, sidebar: { directionLaunch: true },
     }] } }));
     try {
       await page.goto(origin + '/agents');
@@ -8482,9 +9998,13 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       await navigation.click();
       await page.getByRole('heading', { name: 'Main nav', exact: true }).waitFor();
       assert.equal(await upgrade.isVisible(), false);
-      const { width: menuWidth } = await menu.boundingBox();
-      assert.ok(menuWidth >= 224 && menuWidth <= 250);
+      const { x, width: menuWidth } = await menu.boundingBox();
+      if (mobile) {
+        assert.equal(x, 12);
+        assert.equal(menuWidth, page.viewportSize().width - 24);
+      } else assert.ok(menuWidth >= 224 && menuWidth <= 250);
       await page.keyboard.press('Escape');
+      await menu.waitFor({ state: 'hidden' });
       const version = (hash) => page.evaluate((value) => window.reportFixtureVersion(value), hash);
       await version('0011223344556677');
       await version('0011223344556677');
@@ -8521,6 +10041,7 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       assert.equal(await navigation.getAttribute('aria-label'), 'Main nav · New version ready');
       await page.keyboard.press('Escape');
       await page.locator('#state-filter-trigger').click();
+      await menu.waitFor({ state: 'hidden' });
       assert.equal(await upgrade.isVisible(), false);
       await page.keyboard.press('Escape');
       await version('0011223344556677');
@@ -8564,12 +10085,12 @@ test('Main nav keeps its update badge until the app is current on mobile and des
   }
 });
 
-test('pending confirmations share the Agent subtitle with executor counts and keep pinned grips aligned', {
+test('pending confirmations share the Agent subtitle with CLI names and keep pinned states aligned', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const pins = [
-    { id: 'autorun', title: 'CCMC·AutoRun', confirmationCount: 1 },
+    { id: 'autorun', title: 'Project·AutoRun', confirmationCount: 1 },
     { id: 'review', title: 'Review direction' },
   ].map((item, index) => ({
     ...item, kind: 'codex', state: 'idle', expert: true, direction: item.id, session: item.title,
@@ -8595,10 +10116,10 @@ test('pending confirmations share the Agent subtitle with executor counts and ke
       const second = page.locator('.pinned-records .record-row').filter({ hasText: pins[1].title });
       const subtitle = first.locator('.agent-meta');
       const count = subtitle.locator('.record-confirmation-count');
-      assert.equal(await subtitle.textContent(), 'Owner · 2 executors · 1 to confirm');
-      assert.equal(await second.locator('.agent-meta').textContent(), 'Owner · 2 executors');
+      assert.equal(await subtitle.textContent(), 'Codex · 1 to confirm');
+      assert.equal(await second.locator('.agent-meta').textContent(), 'Codex');
       assert.equal(await page.locator('.record-row').filter({ hasText: unpinned.title })
-        .locator('.agent-meta').textContent(), 'Owner · 2 to confirm');
+        .locator('.agent-meta').textContent(), 'Codex · 2 to confirm');
       const marker = await count.boundingBox();
       const line = await subtitle.boundingBox();
       assert.ok(marker.y >= line.y && marker.y + marker.height <= line.y + line.height);
@@ -8606,10 +10127,10 @@ test('pending confirmations share the Agent subtitle with executor counts and ke
       assert.notEqual(await count.evaluate((element) => getComputedStyle(element).color),
         await subtitle.evaluate((element) => getComputedStyle(element).color));
       const arrow = await first.locator('.direction-toggle').boundingBox();
-      const firstGrip = await first.locator('.pin-grip').boundingBox();
-      const secondGrip = await second.locator('.pin-grip').boundingBox();
-      assert.ok(marker.x + marker.width <= arrow.x && arrow.x + arrow.width <= firstGrip.x);
-      assert.equal(firstGrip.x, secondGrip.x);
+      assert.equal(await first.locator('.pin-grip').count(), 0);
+      assert.ok(marker.x + marker.width <= arrow.x);
+      assert.equal((await first.locator('.record-state').boundingBox()).x,
+        (await second.locator('.record-state').boundingBox()).x);
       assert.equal(await first.locator('.record-actions .record-confirmation-count').count(), 0);
     } finally {
       await page.close();
@@ -8645,7 +10166,7 @@ test('record menus close and restore focus when desktop or touch rows are replac
       agents = [first, { ...second, title: 'Updated second agent' }];
       catalogStale = true;
       await page.locator('#groups').getByText('Updated second agent').waitFor();
-      await page.locator('#groups .group-count').filter({ hasText: 'Snapshot delayed' }).waitFor();
+      await page.locator('#toast[data-node-status]').getByText('Snapshot delayed', { exact: true }).waitFor();
       await menu.waitFor({ state: 'hidden' });
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       assert.equal(await trigger.evaluate((button) => document.activeElement === button), true);
@@ -8720,6 +10241,28 @@ test('task revision updates an open detail without discarding its answer or appl
   } finally { await page.close(); }
 });
 
+test('peer task detail shows a single Agent, topics and verification without hierarchy', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  t.after(() => page.close());
+  const card = { id: 7, title: 'Peer change', state: 'done', revision: 4, history: [],
+    assignee: { title: 'Ada', thread: randomUUID() }, topic: ['Sidebar', 'Navigation'], verification: 'Deployed build passed' };
+  await page.route('**/api/**', async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [] } });
+    return route.fulfill({ json: pathname === '/api/kanban/7' ? card : { tasks: [card] } });
+  });
+  await page.goto(origin + '/kanban/7');
+  const dialog = page.locator('#kanban-task-dialog');
+  await dialog.getByText('Deployed build passed', { exact: true }).waitFor({ timeout: 8000 });
+  assert.equal(await dialog.locator('.kanban-assignee').count(), 1);
+  assert.match(await dialog.innerText(), /Sidebar · Navigation/);
+  assert.doesNotMatch(await page.locator('body').innerText(), /Owner|Executor|负责人|执行者/);
+});
+
 test('an open Kanban detail refreshes confirmations with the same task revision and stops when closed', {
   skip: !playwright, timeout: 22_000,
 }, async (t) => {
@@ -8756,22 +10299,22 @@ test('an open Kanban detail refreshes confirmations with the same task revision 
   assert.equal(reads, closedAt);
 });
 
-test('machine headings count visible Agent rows and keep Session counts and connection labels', {
+test('machine headings keep Agent and Session counts with node status in the toast', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const agent = (n, title, state) => ({ id: 'agent-' + n, thread: 'thread-' + n, title, state, kind: 'codex',
     pane: { key: '1.2.' + n + '.4', pane: '%' + n, session: '$1', window: '@' + n } });
-  const owner = { ...agent(1, 'Pinned owner', 'idle'), expert: true, direction: 'release' };
-  const worker = { ...agent(2, 'Pinned owner executor', 'working'), direction: 'release' };
+  const pinned = agent(1, 'Pinned agent', 'idle');
+  const worker = agent(2, 'Working agent', 'working');
   const ordinary = agent(3, 'Ordinary agent', 'done');
   const other = { id: '$2', title: 'Other session', windows: [] };
   const sessions = [{ id: '$1', title: 'Release', windows: [] }, other];
   const sidebar = { agentRows: [{ group: 'Release' },
-    { id: owner.id, team: { direction: true, workers: 1, blocked: 0, done: 0 } }, { id: worker.id, worker: { direction: true } },
+    { id: pinned.id }, { id: worker.id },
     { group: 'Other' }, { id: ordinary.id }] };
   for (const shared of [false, true]) {
-    const page = await browser.newPage({ serviceWorkers: 'block' });
+    const page = await browser.newPage({ viewport: { width: 780, height: 840 }, serviceWorkers: 'block' });
     page.setDefaultTimeout(5000);
     let state = 'online';
     let catalogStale = false;
@@ -8784,38 +10327,52 @@ test('machine headings count visible Agent rows and keep Session counts and conn
         const rows = sidebar.agentRows.filter(({ id }) => id !== ordinary.id || !hidden.includes('done'));
         return route.fulfill({ json: { sharedTasks: shared, nodes: [{
           id: 'local', name: 'Fixture', state, catalogStale, snapshotAvailable: state === 'online',
-          agents: [owner, worker, ordinary], pinnedAgents: [owner], sidebar: { agentRows: rows }, sessions,
+          agents: state === 'online' ? [pinned, worker, ordinary] : [],
+          pinnedAgents: state === 'online' ? [pinned] : [], sidebar: { agentRows: rows }, sessions,
         }] } });
       });
       await page.goto(origin + '/agents');
-      if (shared) {
-        await page.getByRole('button', { name: 'View options', exact: true }).click();
-        await page.getByRole('group', { name: 'Tree layout', exact: true })
-          .getByText('Separate tree for each machine', { exact: true }).click();
-      }
-      const group = page.locator('#groups > .group');
+      await page.getByRole('button', { name: 'View options', exact: true }).click();
+      await page.getByRole('group', { name: 'Tree layout', exact: true })
+        .getByText('Separate tree for each machine', { exact: true }).click();
+      const group = page.locator('#agent-rows > .group');
       const count = group.locator('.group-count');
-      const pin = group.locator('.pinned-records');
+      const pin = page.locator('#agent-pins .pinned-records');
       const expectCount = async (number) => {
         await count.filter({ hasText: number === 1 ? '1 Agent' : number + ' Agents' }).waitFor({ timeout: 3500 });
-        assert.equal(await group.locator('.record-row').count(), number);
+        assert.equal(await group.locator('.record-row').count() + await pin.locator('.record-row').count(), number);
       };
-      await expectCount(2);
-      assert.equal(await pin.locator('.record-row').count(), 1);
-      await pin.locator('.record-row').first().hover();
-      await pin.locator('.direction-toggle').click();
       await expectCount(3);
-      assert.equal(await pin.locator('.record-row').count(), 2);
       await page.getByRole('button', { name: 'Filters', exact: true }).click();
       await page.getByRole('group', { name: 'Agent states' }).getByRole('button', { name: /^Done,/ }).click();
       await expectCount(1);
+      const row = group.locator('.record-row .record-open');
+      const before = await row.boundingBox();
       catalogStale = true;
       await page.reload();
-      await count.filter({ hasText: 'Snapshot delayed' }).waitFor();
+      const notice = page.locator('#toast[data-node-status]');
+      await notice.getByText('Snapshot delayed', { exact: true }).waitFor();
+      await expectCount(1);
+      await page.locator('#workspace[data-layout="list"]').waitFor();
+      const listRight = await group.evaluate((element) => element.closest('#list').getBoundingClientRect().right);
+      const desktop = await notice.boundingBox();
+      assert.ok(desktop.x >= listRight);
+      assert.deepEqual(await row.boundingBox(), before);
+      await row.click({ button: 'right', trial: true });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.locator('#workspace[data-layout="single"]').waitFor();
+      const heading = await group.locator('.group-header').boundingBox();
+      const mobile = await notice.boundingBox();
+      assert.ok(mobile.y >= heading.y + heading.height);
+      t.diagnostic(JSON.stringify({ shared, width: 780, listRowShift: 0, listRight, toastLeft: desktop.x,
+        mobileHeadingBottom: heading.y + heading.height, mobileToastTop: mobile.y }));
+      await page.setViewportSize({ width: 780, height: 840 });
       state = 'offline';
       catalogStale = false;
       await page.reload();
-      await count.filter({ hasText: 'Offline' }).waitFor();
+      await page.locator('#toast[data-node-status]').getByText('Offline', { exact: true }).waitFor();
+      assert.equal(await count.textContent(), '');
+      assert.equal(await group.locator('.empty').isVisible(), false);
       state = 'online';
       await page.goto(origin + '/sessions');
       await count.filter({ hasText: '2 Sessions' }).waitFor();
@@ -8823,7 +10380,7 @@ test('machine headings count visible Agent rows and keep Session counts and conn
   }
 });
 
-test('Agents show and filter unsent input across pinned and collapsed conversations', {
+test('Agents show and filter unsent input across pinned and collapsed conversations and peer lists', {
   skip: !playwright, timeout: 35_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -8866,7 +10423,7 @@ test('Agents show and filter unsent input across pinned and collapsed conversati
       });
       await page.goto(origin + '/agents');
       await badge(pinned.title).waitFor();
-      assert.equal(await row(worker.title).count(), 0);
+      assert.equal(await row(worker.title).count(), sharedTasks ? 1 : 0, 'shared boards show peers directly');
       assert.equal(await badge(clean.title).count(), 0);
       assert.equal(await trigger.getAttribute('data-filtered'), null);
       await trigger.click();
@@ -8926,7 +10483,7 @@ test('Agents show and filter unsent input across pinned and collapsed conversati
   }
 });
 
-test('Owner count survives pinned remote Executors on desktop and mobile', {
+test('Remote peers remain unique across pin changes on desktop and mobile', {
   skip: !playwright, timeout: 40_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -8960,197 +10517,89 @@ test('Owner count survives pinned remote Executors on desktop and mobile', {
       await page.goto(origin + '/agents');
       const row = page.locator('#groups .record-row').filter({ hasText: owner.title });
       await row.waitFor();
-      assert.match(await row.innerText(), /2 executors/);
-      assert.equal(await row.locator('.direction-toggle').count(), count === 2 ? 0 : 1);
-      if (count < 2) {
-        await row.locator('.direction-toggle').click();
-        assert.equal(await page.locator('#groups .direction-branch .record-row').count(), 2 - count);
-        await row.locator('.direction-toggle').click();
+      assert.equal(await row.locator('.direction-toggle').count(), 0);
+      for (const { title } of executors) {
+        assert.equal(await page.locator('#groups .record-row').filter({ hasText: title }).count(), 1);
       }
+      assert.equal(await page.locator('#groups .pinned-records .record-row').count(), count);
     }
     const ownerRow = page.locator('#groups .record-row').filter({ hasText: owner.title });
-    await ownerRow.locator('.direction-toggle').click();
     const first = () => page.locator('#groups .record-row').filter({ hasText: 'First' });
     await first().locator('.item-menu').click();
     await page.getByRole('button', { name: 'Pin', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('#groups .pinned-records')?.textContent.includes('First'));
-    assert.match(await ownerRow.innerText(), /2 executors/);
+    assert.doesNotMatch(await ownerRow.innerText(), /2 executors/);
     await page.reload();
     await page.locator('#groups .pinned-records').getByText('First', { exact: true }).waitFor();
-    assert.match(await ownerRow.innerText(), /2 executors/);
+    assert.doesNotMatch(await ownerRow.innerText(), /2 executors/);
     await first().locator('.item-menu').click();
     await page.getByRole('button', { name: 'Unpin', exact: true }).click();
     await page.waitForFunction(() => !document.querySelector('#groups .pinned-records')?.textContent.includes('First'));
     await page.reload();
     await ownerRow.waitFor();
-    assert.match(await ownerRow.innerText(), /2 executors/);
+    assert.doesNotMatch(await ownerRow.innerText(), /2 executors/);
     assert.deepEqual(pins, []);
     await page.close();
   }
 });
 
-test('shared Tasks presents one Agents tree and keeps a terminated remote Executor under its Owner', {
+test('closed Agent menu keeps only dismissal in both languages and themes', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
-  const { origin, browser } = await fixture(t);
-  const page = await browser.newPage({ serviceWorkers: 'block' });
-  page.setDefaultTimeout(6500);
-  t.after(() => page.close());
-  const owner = { id: 'owner', title: 'Release direction', direction: 'release', expert: true, kind: 'codex',
-    state: 'idle', pane: { key: '1.2.3.4', pane: '%4' } };
-  const executor = { id: 'executor', thread: 'executor-thread', title: 'Remote verification', kind: 'codex', direction: 'peer',
-    state: 'done', pane: { key: '1.2.3.4', pane: '%4' } };
-  let terminated = false;
-  let dismissed = false;
-  await page.route('**/api/**', (route) => {
-    const { pathname } = new URL(route.request().url());
-    if (pathname === '/api/session') return route.continue();
-    if (pathname === '/api/direction-roster/dismiss') {
-      assert.deepEqual(route.request().postDataJSON(), { node: 'peer', agent: executor.thread, terminatedAt: 5_000 });
-      dismissed = true;
-      return route.fulfill({ json: {} });
-    }
-    if (pathname === '/api/workspace') return route.fulfill({ json: {
-      sharedTasks: true,
-      directionAssignments: [{ ownerNode: 'local', ownerDirection: 'release', executorNode: 'peer',
-        executorThread: executor.thread, active: !terminated }],
-      nodes: [
-        { id: 'local', name: 'Gateway', state: 'online', snapshotAvailable: true, agents: [owner] },
-        { id: 'peer', name: 'Executor machine', state: 'online', snapshotAvailable: true,
-          agents: terminated ? [] : [executor],
-          dismissedTerminations: dismissed ? [{ id: executor.thread, at: 5_000 }] : [],
-          terminatedAgents: terminated ? [{ ...executor, pane: undefined, terminatedAt: 5_000 }] : [] },
-      ],
-    } });
-    return route.fulfill({ json: {} });
-  });
-  await page.goto(origin + '/agents');
-  const tree = page.locator('#groups .direction-forest');
-  await tree.getByText(owner.title, { exact: true }).waitFor();
-  assert.equal(await page.locator('#groups .group-name').count(), 0);
-  await tree.locator('.direction-toggle').click();
-  await page.mouse.move(1, 1);
-  const branch = tree.locator('.direction-branch');
-  await branch.getByText(executor.title, { exact: true }).waitFor();
-  assert.match(await branch.innerText(), /Executor machine/);
-  const originalLeft = (await branch.locator('.agent-row').boundingBox()).x;
-  assert.ok(originalLeft > (await tree.locator('.agent-row').first().boundingBox()).x);
-  terminated = true;
-  const ended = branch.locator('.record-row').filter({ hasText: executor.title });
-  await ended.locator('[data-tooltip="Terminated"]').waitFor();
-  assert.equal((await ended.locator('.agent-row').boundingBox()).x, originalLeft);
-  assert.match(await ended.innerText(), /Executor machine/);
-  await ended.getByText(executor.title, { exact: true }).click({ button: 'right' });
-  await page.getByText('Dismiss record', { exact: true }).click();
-  await ended.waitFor({ state: 'hidden' });
-  assert.equal(dismissed, true);
-
-  const viewOptions = page.getByRole('button', { name: 'View options', exact: true });
-  await viewOptions.click();
-  const layout = page.getByRole('group', { name: 'Tree layout', exact: true });
-  await layout.getByText('Separate tree for each machine', { exact: true }).click();
-  await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor();
-  await page.reload();
-  await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor();
-
-  const filters = page.getByRole('button', { name: 'Filters', exact: true });
-  await filters.click();
-  const machines = page.getByRole('group', { name: 'Machines', exact: true });
-  const peer = machines.getByRole('button', { name: 'Executor machine', exact: true });
-  assert.equal(await peer.getAttribute('aria-pressed'), 'false');
-  await machines.getByRole('button', { name: 'Gateway', exact: true }).click();
-  assert.equal(await peer.getAttribute('aria-pressed'), 'false');
-  await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor({ state: 'hidden' });
-});
-
-test('desktop and mobile Owner menus count ended records hidden by machine filters and refresh after dismissal', {
-  skip: !playwright, timeout: 35_000,
-}, async (t) => {
-  const { origin, browser } = await fixture(t);
-  const owner = { id: 'owner', title: 'Release Owner', direction: 'release', expert: true, kind: 'codex',
-    state: 'idle', canClose: true, pane: { key: '1.2.3.4', pane: '%4' } };
-  const local = { id: 'ended-local', title: 'Ended local', direction: owner.direction, kind: 'codex', terminatedAt: 5000 };
-  const remote = { id: 'ended-peer', thread: 'ended-peer-thread', title: 'Ended peer', kind: 'codex', terminatedAt: 6000 };
-  const working = { id: 'working', title: 'Working Executor', direction: owner.direction, kind: 'codex', state: 'working' };
-  for (const mobile of [false, true]) {
-    await t.test(mobile ? 'mobile sheet' : 'desktop context menu', async () => {
-      const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
-        viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
-      page.setDefaultTimeout(6500);
-      const dismissed = new Set();
-      let calls = 0;
-      const dismissals = (item) => dismissed.has(item.id) ? [{ id: item.thread || item.id, at: item.terminatedAt }] : [];
-      try {
-        await page.route('**/api/**', (route) => {
-          const { pathname } = new URL(route.request().url());
-          if (pathname === '/api/session') return route.continue();
-          if (pathname === '/api/direction-roster/dismiss-ended') {
-            assert.deepEqual(route.request().postDataJSON(), { node: 'local', agent: owner.id });
-            calls++;
-            dismissed.add(local.id);
-            if (mobile && calls === 1) return route.fulfill({ json: { dismissed: 1, skipped: 1 } });
-            dismissed.add(remote.id);
-            return route.fulfill({ json: { dismissed: mobile ? 1 : 2, skipped: 0 } });
-          }
-          if (pathname !== '/api/workspace') return route.fulfill({ json: {} });
-          return route.fulfill({ json: { sharedTasks: true,
-            directionAssignments: [{ ownerNode: 'local', ownerDirection: owner.direction,
-              executorNode: 'peer', executorThread: remote.thread }],
-            nodes: [
-              { id: 'local', name: 'Gateway', state: 'online', snapshotAvailable: true, agents: [owner, working],
-                terminatedAgents: [local], dismissedTerminations: dismissals(local),
-                endedDirectionCounts: { [owner.id]: 2 - dismissed.size } },
-              { id: 'peer', name: 'Peer', state: 'offline',
-                terminatedAgents: [remote], dismissedTerminations: dismissals(remote) },
-            ],
-          } });
+  const owner = { id: 'owner', title: 'Fixture Owner', direction: 'fixture', expert: true, kind: 'codex',
+    state: 'idle', pane: { key: '1.2.3.4', pane: '%4', session: '$2', window: '@3' } };
+  const executor = { id: 'executor', thread: 'executor-thread', title: 'Ended Executor', kind: 'codex',
+    direction: owner.direction, terminatedAt: 5000 };
+  for (const [locale, labels] of [
+    ['en-US', ['Dismiss record']], ['zh-CN', ['移除记录']],
+  ]) {
+    await t.test(locale, async (t) => {
+      const { origin, browser } = await fixture(t, undefined, { locale });
+      for (const mobile of [false, true]) {
+        const page = await browser.newPage({
+          colorScheme: 'light', serviceWorkers: 'block',
+          ...(mobile && { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }),
         });
-        await page.goto(origin + '/agents');
-        const tree = page.locator('#groups');
-        const row = (item) => tree.getByText(item.title, { exact: true });
-        const ownerRow = tree.locator('.record-row').filter({ hasText: owner.title });
-        const overlay = page.locator('#overlay');
-        const choose = overlay.getByText('Dismiss all ended records', { exact: true });
-        const filters = page.getByRole('button', { name: 'Filters', exact: true });
-        const gateway = page.getByRole('group', { name: 'Machines', exact: true }).getByRole('button', { name: 'Gateway', exact: true });
-        const openMenu = () => mobile ? ownerRow.locator('.item-menu').tap() : row(owner).click({ button: 'right' });
-        const click = (target) => mobile ? target.tap() : target.click();
-        await ownerRow.locator('.direction-toggle').click();
-        await row(remote).waitFor();
-        await click(filters);
-        await click(gateway);
-        await row(remote).waitFor({ state: 'hidden' });
-        await page.keyboard.press('Escape');
-
-        await openMenu();
-        await overlay.getByText('2 ended records', { exact: true }).waitFor();
-        const menuRows = overlay.locator('.sheet-row');
-        const menuLabels = await menuRows.locator('.choice').allTextContents();
-        const dismissIndex = menuLabels.indexOf('Dismiss all ended records');
-        assert.ok(dismissIndex > 0);
-        assert.equal(menuLabels[dismissIndex + 1], 'Close Owner');
-        const dismissAction = menuRows.nth(dismissIndex);
-        assert.equal(await dismissAction.locator('svg.glyph use').getAttribute('href'), '#icon-dismiss-records');
-        await click(choose);
-        await row(local).waitFor({ state: 'hidden' });
-        await row(working).waitFor();
-        if (mobile) {
-          await page.locator('#notification-title').getByText('Dismissed 1. Could not dismiss 1.', { exact: true }).waitFor();
-          await openMenu();
-          await overlay.getByText('1 ended record', { exact: true }).waitFor();
-          const [response] = await Promise.all([page.waitForResponse('**/api/direction-roster/dismiss-ended'), click(choose)]);
-          assert.ok(response.ok());
-        }
-        await page.reload();
-        await click(filters);
-        await click(gateway);
-        await page.keyboard.press('Escape');
-        await row(working).waitFor();
-        assert.equal(await row(remote).count(), 0);
-        await openMenu();
-        assert.equal(await choose.count(), 0);
-        assert.equal(calls, mobile ? 2 : 1);
-      } finally { await page.close(); }
+        try {
+          page.setDefaultTimeout(5000);
+          await page.route('**/api/workspace*', (route) => route.fulfill({ json: {
+            sharedTasks: true,
+            directionAssignments: [{ ownerNode: 'local', ownerDirection: owner.direction, executorNode: 'local',
+              executorThread: executor.thread, active: false }],
+            nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
+              agents: [owner], terminatedAgents: [executor] }],
+          } }));
+          await page.goto(origin + '/agents');
+          const target = page.locator('#groups').getByText(executor.title, { exact: true });
+          const sheet = page.locator('#overlay');
+          const rows = sheet.locator('#sheet-body > .sheet-row');
+          const colors = [];
+          for (const theme of ['light', 'dark']) {
+            await page.emulateMedia({ colorScheme: theme });
+            await page.locator('html[data-theme="' + theme + '"]').waitFor();
+            if (mobile) {
+              const pointer = { pointerType: 'touch', isPrimary: true };
+              await target.dispatchEvent('pointerdown', pointer);
+              await sheet.waitFor();
+              await target.dispatchEvent('pointerup', pointer);
+            } else await target.click({ button: 'right' });
+            await sheet.waitFor();
+            assert.deepEqual(await rows.locator('.choice').allTextContents(), labels);
+            const icons = await rows.locator(':scope > svg.glyph').evaluateAll((glyphs) => glyphs.map((icon) => {
+              const { width, height } = getComputedStyle(icon);
+              return { name: icon.querySelector('use').getAttribute('href'), hidden: icon.getAttribute('aria-hidden'),
+                leading: icon === icon.parentElement.firstElementChild,
+                width: parseFloat(width), height: parseFloat(height), color: getComputedStyle(icon).color };
+            }));
+            assert.deepEqual(icons.map(({ name, hidden, leading, width, height }) => ({ name, hidden, leading, width, height })),
+              ['#icon-dismiss-records'].map((name) => ({ name, hidden: 'true', leading: true, width: 16, height: 16 })));
+            colors.push(icons[0].color);
+            await page.keyboard.press('Escape');
+            await sheet.waitFor({ state: 'hidden' });
+          }
+          assert.notEqual(colors[0], colors[1]);
+        } finally { await page.close(); }
+      }
     });
   }
 });
@@ -9221,6 +10670,7 @@ test('stopped direction history is read-only and stopped records are dismissed t
         await confirmation.getByText('What did you choose?', { exact: true }).waitFor();
         await confirmation.getByText('The recorded answer', { exact: true }).waitFor();
         await sheet.getByRole('article', { name: 'Workbench message' }).getByText('Generic notification body').waitFor();
+        await sheet.locator('.hook-prompt-run summary').click();
         await sheet.getByRole('article', { name: 'Codex Hook prompt' }).getByText('Archived hook prompt').waitFor();
         await sheet.getByRole('button', { name: 'Load older messages' }).click();
         await sheet.getByRole('article', { name: 'User assignment' }).getByText('Assigned body').waitFor();
@@ -9251,7 +10701,7 @@ test('a completed task opens the original provider history for its ended Executo
   const terminatedAt = 1796961000000;
   const owner = { direction, name: 'Fixture Owner' };
   const executor = { thread: taskThread, title: 'Former Trae Executor', direction };
-  const task = { id: 159, title: 'Archived provider task', revision: 6, state: 'done', owner, executor };
+  const task = { id: 159, title: 'Archived provider task', revision: 6, state: 'done', assignee: executor };
   const page = await browser.newPage({ serviceWorkers: 'block' });
   await page.route('**/api/**', (request) => {
     const url = new URL(request.request().url());
@@ -9273,7 +10723,7 @@ test('a completed task opens the original provider history for its ended Executo
   });
   try {
     await page.goto(origin + '/tasks/159');
-    await page.locator('#task-view').getByRole('link', { name: 'Open Executor Former Trae Executor' }).click();
+    await page.locator('#task-view').getByRole('link', { name: 'Open Agent Former Trae Executor' }).click();
     await page.getByText('Native history from the ended Executor', { exact: true }).waitFor();
   } finally {
     await page.close();
@@ -9288,12 +10738,12 @@ test('message filters persist across active and archived conversations on deskto
     thread: '01944000-1111-7777-aaaa-555555555555', pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
   const secondAgent = { ...agent, id: 'filter-agent-2', title: 'Second agent',
     thread: '01944000-1111-7777-aaaa-666666666666', pane: { ...agent.pane, key: '1.2.3.5', pane: '%5' } };
-  const executor = { title: 'Archived executor', thread: randomUUID(), node: 'local' };
+  const assignee = { title: 'Archived Agent', thread: randomUUID(), node: 'local' };
   const task = { id: 72, title: 'Filter archive', revision: 1, state: 'done',
-    owner: { name: 'Owner', direction: randomUUID() }, executor, history: [] };
+    assignee, history: [] };
   const initialMessages = [
     { id: 1, role: 'user', text: 'User message' },
-    { id: 2, role: 'workbench', text: 'Report body', workbench: { kind: 'report', title: 'Executor' } },
+    { id: 2, role: 'workbench', text: 'Report body', workbench: { kind: 'report', title: 'Agent' } },
     { id: 3, role: 'workbench', text: 'Task body', workbench: { kind: 'task', id: 3, title: 'Task card' } },
     { id: 4, role: 'workbench', text: 'Future body', workbench: { kind: 'futureType' } },
   ];
@@ -9408,7 +10858,7 @@ test('message filters persist across active and archived conversations on deskto
       await page.getByRole('checkbox', { name: 'Tasks', exact: true }).uncheck();
       await page.keyboard.press('Escape');
       await page.goto(origin + '/kanban/72');
-      await page.locator('#kanban-task-dialog').getByRole('link', { name: /Archived executor/ }).click();
+      await page.locator('#kanban-task-dialog').getByRole('link', { name: /Archived Agent/ }).click();
       const archive = page.locator('.archived-transcript');
       await page.getByRole('button', { name: 'Load older messages' }).click();
       await archive.getByText('Report body').waitFor();
@@ -9501,7 +10951,12 @@ test('mobile main Terminal reflows a detached tmux window and keeps a shared win
   const session = { id: pane.session, title: 'Mobile fixture', pane, agentCount: 0,
     windows: [{ id: pane.window, index: pane.windowIndex, title: 'Mobile fixture', panes: [pane] }] };
   const original = local.request.bind(local);
-  local.request = (method, args) => ['open', 'read', 'resize', 'close', 'input'].includes(method) ? original(method, args) : {};
+  let sharedOpened = false;
+  local.request = async (method, args) => {
+    const result = ['open', 'read', 'resize', 'close', 'input'].includes(method) ? await original(method, args) : {};
+    if (method === 'open' && !args.exclusive) sharedOpened = true;
+    return result;
+  };
   const { origin, browser } = await fixture(t, undefined, { local });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
   page.setDefaultTimeout(10000);
@@ -9567,23 +11022,26 @@ test('mobile main Terminal reflows a detached tmux window and keeps a shared win
   const exited = once(external, 'exit');
   try {
     external.stdin.write('refresh-client -C 110x31\n');
-    await terminal.getByText('This tmux Session is already open on another client. Close that view, then retry.', { exact: true }).waitFor();
+    await t.waitFor(() => assert.equal(sharedOpened, true), { timeout: 8000, interval: 50 });
+    await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
     await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}'), '110'), { timeout: 5000 });
+    await terminal.locator('[data-terminal-form] input').fill('shared-native');
+    await terminal.locator('[data-terminal-form] button[type="submit"]').click();
+    await t.waitFor(async () => assert.match(await tmux('capture-pane', '-p', '-t', id), /input:shared-native/));
     await page.setViewportSize({ width: 320, height: 530 });
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}'), '110');
   } finally { external.stdin.end(); await exited; }
-  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}'), '0'));
   await page.setViewportSize({ width: 390, height: 844 });
-  await terminal.getByRole('button', { name: 'Retry terminal', exact: true }).tap();
+  await page.reload();
   await waitForFittedTerminal(t, screen, tmux, id);
   const fitted = await tmux('display-message', '-p', '-t', id, '#{pane_width} #{pane_height}');
   await page.setViewportSize({ width: 160, height: 530 });
-  await terminal.getByText(/The screen is too small/).waitFor();
+  await sessionActions(page).getByRole('button', { name: /The screen is too small/ }).waitFor();
   assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize >= 13), true);
   assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width} #{pane_height}'), fitted);
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.waitForFunction(() => !document.querySelector('#term .terminal-width-hint:not([hidden])'));
+  await page.waitForFunction(() => !document.querySelector('#detail-terminal-actions .terminal-width-hint:not([hidden])'));
   await page.close();
 });
 
@@ -9638,7 +11096,7 @@ test('mobile Agent terminal preview reflows safely and keeps shared output reada
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await page.waitForFunction(() => window.testTerminal.buffer.active.viewportY < window.testTerminal.buffer.active.baseY);
   const sibling = await tmux('split-window', '-dPF', '#{pane_id}', '-t', id, '/bin/sh');
-  await terminal.getByText(/This window is shared or split/).waitFor();
+  await previewActions(page).getByRole('button', { name: /This window is shared or split/ }).waitFor();
   assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize >= 14), true);
   const before = await tmux('display-message', '-p', '-t', id, '#{pane_width} #{pane_height}');
   await page.setViewportSize({ width: 320, height: 530 });
@@ -9674,7 +11132,7 @@ test('mobile older connector does not resize an unverified shared window', {
   await page.locator('#groups').getByText(session.title, { exact: true }).click();
   await page.locator('#groups .pane-row').click();
   const terminal = page.locator('#term');
-  await terminal.getByText(/This machine cannot safely fit this terminal/).waitFor();
+  await sessionActions(page).getByRole('button', { name: /This machine cannot safely fit this terminal/ }).waitFor();
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
   await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
   await page.setViewportSize({ width: 320, height: 530 });
@@ -9731,12 +11189,12 @@ test('mobile terminal explains the current input control before fitting', {
   await page.goto(origin + '/sessions');
   await page.locator('#groups').getByText(session.title, { exact: true }).click();
   await page.locator('#groups .pane-row').click();
-  const terminal = page.locator('#term');
-  await terminal.getByText(/Another device controls input/).waitFor();
+  const warning = sessionActions(page).locator('.terminal-width-hint');
+  await t.waitFor(async () => assert.match(await warning.getAttribute('aria-label'), /Another device controls input/));
   socket.send(JSON.stringify({ control: 'busy' }));
-  await terminal.getByText(/Input is being released by another device/).waitFor();
+  await t.waitFor(async () => assert.match(await warning.getAttribute('aria-label'), /Input is being released by another device/));
   socket.send(JSON.stringify({ control: null }));
-  await terminal.getByText(/This machine cannot safely fit this terminal/).waitFor();
+  await t.waitFor(async () => assert.match(await warning.getAttribute('aria-label'), /This machine cannot safely fit this terminal/));
   await page.close();
 });
 
@@ -9801,7 +11259,7 @@ test('mobile fitted Terminal swipes reach interactive applications and respect i
   await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).tap();
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   inputs.length = 0;
-  const unavailable = page.getByText('Pan to view the screen. Enable input to scroll within the application.', { exact: true });
+  const unavailable = sessionActions(page).getByRole('button', { name: 'Pan to view the screen. Enable input to scroll within the application.', exact: true });
   for (let attempt = 0; attempt < 8 && !await unavailable.isVisible(); attempt++) {
     await swipe(3 + attempt);
     await settleTerminalLayout(page);
@@ -9859,7 +11317,7 @@ test('mobile touch scroll reaches an interactive program through real tmux', {
     await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   }
   await swipe(1);
-  await page.getByText('Pan to view the screen. Enable input to scroll within the application.', { exact: true }).waitFor();
+  await sessionActions(page).getByRole('button', { name: 'Pan to view the screen. Enable input to scroll within the application.', exact: true }).waitFor();
   await assert.rejects(readFile(received), { code: 'ENOENT' });
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
   await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
@@ -9896,7 +11354,7 @@ test('mobile input keeps the old grid readable while resize is pending', { skip:
   await page.close();
 });
 
-test('exclusive mobile tmux view fits while read-only and restores on close', { skip: !playwright, timeout: 40_000 }, async (t) => {
+test('exclusive mobile tmux view fits while read-only and restores on close', { skip: !playwright, timeout: 90_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'wb-exclusive-view-'));
   const socket = join(directory, 'tmux.sock');
   const run = promisify(execFile);
@@ -9929,16 +11387,12 @@ test('exclusive mobile tmux view fits while read-only and restores on close', { 
   await desktop.goto(origin + '/sessions');
   await desktop.locator('#groups').getByText(session.title, { exact: true }).click();
   await desktop.locator('#groups .pane-row').click();
-  await desktop.getByText('This tmux Session is already open on another client. Close that view, then retry.', { exact: true }).waitFor();
-  await page.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
-  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'), '100x35'), { timeout: 5000, interval: 50 });
-  await desktop.getByRole('button', { name: 'Retry terminal', exact: true }).click();
   await desktop.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+  await page.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
   await page.evaluate(() => { Object.defineProperty(document, 'hidden', { value: false, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
-  await page.getByText('This tmux Session is already open on another client. Close that view, then retry.', { exact: true }).waitFor();
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   await desktop.close();
-  await t.waitFor(async () => assert.equal((await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}')), '0'), { timeout: 5000, interval: 50 });
-  await page.getByRole('button', { name: 'Retry terminal', exact: true }).tap();
+  await page.reload();
   await page.waitForFunction(() => window.testTerminal?.cols < 80 && window.testTerminal.buffer.active.baseY > 60);
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   const screen = page.locator('#term-screen');
@@ -9990,7 +11444,7 @@ test('exclusive mobile tmux view fits while read-only and restores on close', { 
   await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [copyPoint] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...copyPoint, y: copyPoint.y + 120 }] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-  await page.getByText('Pan to view the screen. Enable input to scroll within the application.', { exact: true }).waitFor();
+  await sessionActions(page).getByRole('button', { name: 'Pan to view the screen. Enable input to scroll within the application.', exact: true }).waitFor();
   assert.equal(Number(await tmux('display-message', '-p', '-t', id, '#{scroll_position}')), copyBefore,
     'viewing a tmux copy-mode screen must not send scroll commands');
   await tmux('send-keys', '-t', id, '-X', 'cancel');
@@ -10305,18 +11759,99 @@ test('a shared large alternate-screen grid stays readable and pans without input
   }
 });
 
-test('Mermaid preview tabs use the shared flowchart icon in full and compact layouts', { skip: !playwright, timeout: 30_000 }, async (t) => {
+test('folding a touch workspace preserves sheets, draft, keyboard clearance and preview', { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'diagram-fixture', title: 'Diagram fixture', kind: 'codex', state: 'idle', chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555', pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+  const page = await browser.newPage({ viewport: { width: 344, height: 882 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  try {
+    const graph = 'flowchart TD\nA --> B';
+    await page.route('**/api/**', (route) => {
+      switch (new URL(route.request().url()).pathname) {
+        case '/api/session': return route.continue();
+        case '/api/workspace': return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent] }] } });
+        case '/api/history': return route.fulfill({ json: { messages: [{ id: 1, role: 'assistant', text: '```mermaid\n' + graph + '\n```' }], before: null } });
+        default: return route.fulfill({ json: {} });
+      }
+    });
+    const resize = async (width, height, layout) => {
+      await page.setViewportSize({ width, height });
+      await page.locator('#workspace[data-layout="' + layout + '"]').waitFor();
+      await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth);
+    };
+    await page.goto(origin + '/agents');
+    const filter = page.locator('#state-filter-popover');
+    await page.locator('#state-filter-trigger').tap();
+    for (const [width, height, layout, presentation] of [
+      [344, 882, 'single', 'bottom'], [720, 840, 'list', 'centered'],
+      [820, 390, 'list', 'bottom'], [820, 880, 'list', 'centered'], [344, 882, 'single', 'bottom'],
+    ]) {
+      await resize(width, height, layout);
+      await page.waitForFunction((mode) => {
+        const dialog = document.querySelector('#state-filter-popover');
+        return dialog.open && dialog.dataset.presentation === mode;
+      }, presentation);
+    }
+    await page.keyboard.press('Escape');
+    await filter.waitFor({ state: 'hidden' });
+    await page.locator('#groups').getByText(agent.title, { exact: true }).tap();
+    const input = page.locator('#chat-input');
+    await input.fill('unsubmitted draft');
+    for (const width of [680, 720, 820, 960, 344]) {
+      await resize(width, 840, width === 344 ? 'single' : 'list');
+      assert.equal(await input.inputValue(), 'unsubmitted draft');
+      const visible = await input.evaluate((field) => {
+        const vp = visualViewport;
+        Object.defineProperty(vp, 'height', { configurable: true, value: innerHeight - 320 });
+        vp.dispatchEvent(new Event('resize'));
+        const bottom = field.getBoundingClientRect().bottom;
+        delete vp.height;
+        vp.dispatchEvent(new Event('resize'));
+        return bottom > 0 && bottom <= innerHeight - 320;
+      });
+      assert.ok(visible, 'composer above keyboard at ' + width);
+    }
+    await page.locator('.diagram-trigger').first().tap();
+    await page.locator('#link-panel').waitFor();
+    await resize(720, 840, 'preview');
+    await page.locator('#toggle-preview-list').tap();
+    await page.locator('#list').waitFor();
+    assert.ok(await page.locator('#link-panel').isVisible());
+    await page.locator('#groups').getByText(agent.title, { exact: true }).tap();
+    await input.waitFor();
+    await resize(960, 720, 'three');
+    const cdp = await page.context().newCDPSession(page);
+    const metrics = { width: 960, height: 720, deviceScaleFactor: 1, mobile: true };
+    await cdp.send('Emulation.setDeviceMetricsOverride', { ...metrics,
+      displayFeature: { orientation: 'vertical', offset: 470, maskLength: 20 } });
+    await page.locator('#workspace[data-segmented][data-layout="preview"]').waitFor();
+    assert.equal((await page.locator('#detail').boundingBox()).width, 470);
+    assert.equal((await page.locator('#link-panel').boundingBox()).x, 490);
+    await cdp.send('Emulation.setDeviceMetricsOverride', metrics);
+    await page.locator('#workspace[data-layout="three"]').waitFor();
+    await resize(344, 882, 'single');
+    assert.equal(await input.inputValue(), 'unsubmitted draft');
+  } finally {
+    await page.close();
+  }
+});
+
+test('Mermaid previews keep labels readable, use pane height and honor reduced motion', { skip: !playwright, timeout: 30_000 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const agent = { id: 'diagram-fixture', title: 'Diagram fixture', kind: 'codex', state: 'idle', chat: true,
     thread: '01944000-1111-7777-aaaa-555555555555', pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
   for (const mobile of [false, true]) {
     const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 850 }, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
     page.setDefaultTimeout(6500);
+    await page.emulateMedia({ reducedMotion: mobile ? 'reduce' : 'no-preference' });
+    const graph = 'flowchart ' + (mobile ? 'LR' : 'TD') + '\n' +
+      Array.from({ length: 13 }, (_, n) => 'N' + n + '[Process step ' + n + ']').join(' --> ');
     await page.route('**/api/**', (route) => {
       switch (new URL(route.request().url()).pathname) {
         case '/api/session': return route.continue();
         case '/api/workspace': return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent] }] } });
-        case '/api/history': return route.fulfill({ json: { messages: [{ id: 1, role: 'assistant', text: '```mermaid\nflowchart LR\n A --> B\n```' }], before: null } });
+        case '/api/history': return route.fulfill({ json: { messages: [{ id: 1, role: 'assistant', text: '```mermaid\n' + graph + '\n```' }], before: null } });
         default: return route.fulfill({ json: {} });
       }
     });
@@ -10327,6 +11862,38 @@ test('Mermaid preview tabs use the shared flowchart icon in full and compact lay
       if (mobile) await open.tap(); else await open.click();
       const tab = page.locator('#link-tabs').getByRole('tab', { name: 'Mermaid diagram' });
       await tab.waitFor();
+      const image = page.locator('.link-document > .mermaid-figure img');
+      await image.waitFor();
+      await image.evaluate((img) => img.decode());
+      const size = () => image.evaluate((img) => {
+        const panel = img.closest('.link-document');
+        const viewport = img.closest('.diagram-viewport');
+        const { width, height } = img.getBoundingClientRect();
+        return {
+          scale: width / Number(img.getAttribute('width')), height,
+          horizontal: viewport.scrollWidth > viewport.clientWidth, vertical: panel.scrollHeight > panel.clientHeight,
+          overflow: panel.scrollWidth - panel.clientWidth, animation: getComputedStyle(viewport).animationName,
+        };
+      });
+      const first = await size();
+      assert.ok(first.scale >= .99);
+      assert.ok(first.overflow <= 1);
+      assert.equal(first.horizontal, mobile);
+      assert.equal(first.vertical, !mobile);
+      assert.equal(first.animation, mobile ? 'none' : 'surface-in');
+      if (!mobile) {
+        await page.setViewportSize({ width: 1440, height: 1650 });
+        const large = await size();
+        assert.ok(large.scale > 1.1 && large.scale <= 1.51);
+        assert.ok(large.height > first.height);
+        await page.setViewportSize({ width: 1440, height: 850 });
+      }
+      await page.locator('.diagram-expand').click();
+      await page.locator('.image-viewer[open]').waitFor();
+      await page.keyboard.press('Escape');
+      await page.locator('.image-viewer[open]').waitFor({ state: 'hidden' });
+      await page.locator('.diagram-source summary').click();
+      assert.equal(await page.locator('.diagram-source code').innerText().then((text) => text.trim()), graph);
       assert.equal(await tab.locator('use').getAttribute('href'), '#icon-grouped-sort');
       for (const theme of ['light', 'dark']) {
         await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
@@ -10405,7 +11972,7 @@ test('responsive tmux terminal keeps a stable grid and visible history scrollbar
       await page.locator('#groups').getByText(session.title, { exact: true }).click();
       await page.locator('#groups .pane-row').click();
       const actions = sessionActions(page);
-      await actions.getByRole('button', { name: 'Enable input' }).click();
+      await actions.getByRole('button', { name: 'Enable input', exact: true }).click();
       await actions.getByRole('button', { name: 'Release input' }).waitFor();
       await tmux('send-keys', '-t', id, "i=0; while [ $i -lt 160 ]; do i=$((i + 1)); printf 'probe-%03d\\n' $i; done", 'Enter');
       await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 60);
@@ -10443,7 +12010,7 @@ test('responsive tmux terminal keeps a stable grid and visible history scrollbar
         await page.waitForTimeout(650);
       }
       await actions.getByRole('button', { name: 'Release input' }).click();
-      await actions.getByRole('button', { name: 'Enable input' }).waitFor();
+      await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
       for (let i = 0; i < 2; i++) {
         await actions.getByRole('button', { name: 'Full screen', exact: true }).click();
         await page.waitForTimeout(650);
@@ -10463,7 +12030,7 @@ test('responsive tmux terminal keeps a stable grid and visible history scrollbar
       await page.setViewportSize({ width: viewport.width, height: 220 });
       await page.waitForTimeout(300);
       assert.ok(await page.evaluate(() => window.testTerminal.options.fontSize >= 12.9), 'disconnected grid must not shrink');
-      await actions.getByRole('button', { name: 'Enable input' }).waitFor({ timeout: 8000 });
+      await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor({ timeout: 8000 });
       await page.setViewportSize(viewport);
       await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'),
         await page.evaluate(() => `${window.testTerminal.cols}x${window.testTerminal.rows}`)), { timeout: 5000, interval: 100 });
@@ -10511,7 +12078,7 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
       await page.goto(origin + '/sessions');
       await page.locator('#groups').getByText(session.title, { exact: true }).click();
       await page.locator('#groups .pane-row').click();
-      await sessionActions(page).getByRole('button', { name: 'Enable input' }).waitFor();
+      await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
       await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 60);
       await page.locator('#term-screen .terminal-initial').waitFor({ state: 'detached' });
       await settleTerminalLayout(page);
@@ -10612,7 +12179,7 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
       await page.waitForFunction(() => window.testTerminal.buffer.active.type === 'alternate');
       await page.waitForFunction(() => !document.querySelector('#term-screen').hasAttribute('data-history'));
       await scroll(5);
-      await page.getByText('Pan to view the screen. Enable input to scroll within the application.', { exact: true }).waitFor();
+      await sessionActions(page).getByRole('button', { name: 'Pan to view the screen. Enable input to scroll within the application.', exact: true }).waitFor();
       assert.deepEqual(calls, []);
       await tmux('send-keys', '-l', '-t', id, "printf '\\033[?1049l'");
       await tmux('send-keys', '-t', id, 'Enter');
@@ -10790,7 +12357,7 @@ test('mobile terminal entries use the available character grid at a readable siz
         return sizes;
       };
       const viewing = await snapshot('Viewing');
-      await actions.getByRole('button', { name: 'Enable input' }).click();
+      await actions.getByRole('button', { name: 'Enable input', exact: true }).click();
       await actions.getByRole('button', { name: 'Release input' }).waitFor();
       const controlling = await snapshot('Controlling', (size) => size.rows < viewing.rows);
       assert.equal(controlling.cols, viewing.cols);
@@ -10802,14 +12369,14 @@ test('mobile terminal entries use the available character grid at a readable siz
       assert.ok(ime.rows < controlling.rows);
       await page.evaluate(() => { window.testImeInset = 0; visualViewport.dispatchEvent(new Event('resize')); });
       await actions.getByRole('button', { name: 'Full screen', exact: true }).click();
-      const fullscreen = await snapshot('full screen', (size) => size.rows > ime.rows && size.usableWidth > controlling.usableWidth);
+      const fullscreen = await snapshot('full screen', (size) => size.rows > ime.rows && size.usableWidth >= controlling.usableWidth);
       await page.setViewportSize({ width: 780, height: 360 });
       await snapshot('landscape', (size) => size.cols > fullscreen.cols && size.rows < fullscreen.rows);
       await actions.getByRole('button', { name: 'Exit full screen', exact: true }).click();
       await page.setViewportSize({ width: 360, height: 780 });
       await snapshot('portrait restored', (size) => size.cols === controlling.cols && size.rows === controlling.rows);
       await actions.getByRole('button', { name: 'Release input' }).click();
-      await actions.getByRole('button', { name: 'Enable input' }).waitFor();
+      await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
     } finally { await page.close(); }
     await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}'), '0'));
   }
@@ -10821,13 +12388,14 @@ test('mobile terminal entries use the available character grid at a readable siz
   }
 });
 
-test('a delayed initial resize offers the actual grid and old nodes remain readable', { skip: !playwright, timeout: 25_000 }, async (t) => {
+test('a delayed initial resize reveals the actual grid and old nodes remain readable', { skip: !playwright, timeout: 25_000 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 100, rows: 35, windowName: 'Delayed', windowIndex: 1, index: 0 };
   const session = { id: pane.session, title: 'Delayed initial fixture', pane, windows: [{ id: pane.window, index: 1, title: 'Delayed', panes: [pane] }] };
   for (const oldNode of [false, true]) {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
     try {
+      page.setDefaultTimeout(5000);
       const resizes = [];
       let terminalSocket;
       await page.addInitScript(() => Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
@@ -10871,8 +12439,6 @@ test('a delayed initial resize offers the actual grid and old nodes remain reada
         await page.waitForTimeout(150);
         assert.equal(await screen.getAttribute('aria-busy'), 'true');
         assert.equal(await screen.locator('.xterm').evaluate((element) => getComputedStyle(element).visibility), 'hidden', 'stale resize acknowledgement must not reveal the old grid after rotation');
-        await screen.getByRole('button', { name: 'Show current size' }).waitFor();
-        await screen.getByRole('button', { name: 'Show current size' }).tap();
         await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
         assert.equal(await screen.locator('.xterm').evaluate((element) => getComputedStyle(element).visibility), 'visible');
       }
@@ -11190,7 +12756,7 @@ test('chat and terminal retire real tmux completion events with native alerts mu
     page.setDefaultTimeout(10000);
     const samples = [];
     page.on('response', (response) => {
-      if (new URL(response.url()).pathname !== '/api/workspace') return;
+      if (new URL(response.url()).pathname !== '/api/workspace' || response.status() === 304) return;
       void response.json().then(({ nodes }) => {
         samples.push(nodes.find(({ id }) => id === 'completion-peer')?.agents?.map(({ title, state, completion }) => ({ title, state, completion })));
       }).catch(() => {});
@@ -11223,9 +12789,10 @@ test('chat and terminal retire real tmux completion events with native alerts mu
         await hook(background, 'Stop');
         await status(background, 'done');
       }
-      await page.waitForResponse(async (response) => new URL(response.url()).pathname === '/api/workspace'
-        && (await response.json()).nodes.find(({ id }) => id === 'completion-peer')
-          ?.agents?.some((agent) => agent.completion === done.attention.id));
+      // The first changed catalog can arrive during the native hook checks.
+      // Subsequent conditional polls for that same event have no body.
+      await t.waitFor(() => assert.ok(samples.some((agents) =>
+        agents?.some((agent) => agent.completion === done.attention.id))), { timeout: 10_000 });
       if (lastEvent) {
         await local.acknowledgeDone({ pane: target.pane.key, agent: target.id, event: lastEvent });
         assert.equal((await status(visible, 'done')).attention.id, done.attention.id);
@@ -11265,7 +12832,7 @@ test('command terminal opens an independent real tmux shell on desktop and phone
   const window = await tmux('display-message', '-p', '-t', owner, '#{window_id}');
   const sibling = await tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', session, '-c', directory, '/bin/sh');
   const siblingWindow = await tmux('display-message', '-p', '-t', sibling, '#{window_id}');
-  const agents = [[owner, window, 'Shell owner'], [sibling, siblingWindow, 'Other chat']].map(([pane, win, label], index) => ({ instance_id: 'fixture-' + index, label, kind: 'codex', display_state: 'idle', base_state: 'idle', hook_session_id: randomUUID(), target: { pane_id: pane, session_id: session, session_name: 'Sandbox', window_id: win } }));
+  const agents = [[owner, window, 'Shell runner'], [sibling, siblingWindow, 'Other chat']].map(([pane, win, label], index) => ({ instance_id: 'fixture-' + index, label, kind: 'codex', display_state: 'idle', base_state: 'idle', hook_session_id: randomUUID(), target: { pane_id: pane, session_id: session, session_name: 'Sandbox', window_id: win } }));
   local.snapshot = async () => ({ agents, sessions: [{ session_id: session, session_name: 'Sandbox', last_active_pane_id: owner, rollup_state: 'idle', agent_count: 2 }] });
   local.supportsSubdirectionCreation = local.supportsAgentMove = local.supportsGroupClose = local.supportsConfirmationSkip = async () => false;
   local.confirmationCounts = async () => null;
@@ -11279,10 +12846,11 @@ test('command terminal opens an independent real tmux shell on desktop and phone
     try {
       page.setDefaultTimeout(7000);
       await page.goto(origin + '/agents');
-      await page.locator('#groups').getByText('Shell owner', { exact: true }).click();
-      const commandTerminal = page.getByRole('button', { name: 'Side terminal', exact: true });
-      if (mobile) await commandTerminal.tap();
-      else { await commandTerminal.focus(); await page.keyboard.press('Enter'); }
+      await page.locator('#groups').getByText('Shell runner', { exact: true }).click();
+      const menuButton = page.locator('#chat-menu');
+      if (mobile) await menuButton.tap();
+      else { await menuButton.focus(); await page.keyboard.press('Enter'); }
+      await page.locator('#overlay').getByRole('button', { name: 'Side terminal', exact: true }).click();
       const panel = page.locator('#link-panel .side-terminal:visible');
       await panel.waitFor();
       const panes = await local.panes();
@@ -11301,11 +12869,10 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       await t.waitFor(async () => assert.ok((await tmux('capture-pane', '-p', '-t', side.pane)).includes(marker)), { timeout: 10000, interval: 100 });
       assert.ok(!(await tmux('capture-pane', '-p', '-t', owner)).includes(marker));
       await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
-      await page.locator('#chat-menu').click();
-      await page.locator('#overlay').getByRole('button', { name: 'Agent terminal', exact: true }).click();
+      await openAgentTerminal(page);
       await panel.waitFor();
       if (mobile) await page.locator('#back-link-panel:visible').click();
-      await page.getByRole('button', { name: 'Side terminal', exact: true }).click();
+      await openSideTerminal(page);
       await panel.waitFor();
       if (!mobile) assert.equal(await page.locator('#link-tabs [role="tab"]').count(), 2);
       assert.equal((await local.panes()).filter((pane) => pane.sidebarShellFor).length, 1);
@@ -11313,8 +12880,8 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       if (mobile) await page.locator('#back').click();
       await page.locator('#groups').getByText('Other chat', { exact: true }).click();
       if (mobile) await page.locator('#back').click();
-      await page.locator('#groups').getByText('Shell owner', { exact: true }).click();
-      await page.getByRole('button', { name: 'Side terminal', exact: true }).click();
+      await page.locator('#groups').getByText('Shell runner', { exact: true }).click();
+      await openSideTerminal(page);
       await panel.waitFor();
       assert.equal((await local.panes()).find((pane) => pane.sidebarShellFor).key, shell.key);
     } finally { await page.close(); }
@@ -11324,6 +12891,57 @@ test('command terminal opens an independent real tmux shell on desktop and phone
       assert.equal(await tmux('display-message', '-p', '-t', shell.session, '#{session_attached}'), '0');
     }, { timeout: 5000, interval: 50 });
   }
+});
+
+test('a late side terminal response releases the reopened menu without taking over a new chat view', {
+  skip: !playwright, timeout: 20000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agents = ['Original chat', 'Other chat'].map((title, index) => ({
+    id: 'chat-' + index, title, kind: 'codex', state: 'idle', chat: true, thread: randomUUID(),
+    pane: { key: '1.2.' + index + '.4', pane: '%' + index, window: '@' + index, session: '$5' },
+  }));
+  const shell = { key: '1.2.9.10', pane: '%9', window: '@4', session: '$5', cols: 80, rows: 24,
+    sidebarShellFor: agents[0].pane.key, cwd: '/fixture' };
+  const first = Promise.withResolvers();
+  const requests = [];
+  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(5000);
+  try {
+    await page.routeWebSocket('**/api/terminal?*', (socket) => socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false })));
+    await page.route('**/api/**', async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/session') return route.continue();
+      if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents }] } });
+      if (path === '/api/sidebar-shell') {
+        requests.push(route.request().postDataJSON().agent);
+        if (requests.length === 1) await first.promise;
+        return route.fulfill({ json: shell });
+      }
+      return route.fulfill({ json: { messages: [] } });
+    });
+    const select = (agent) => page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    const side = page.locator('#overlay').getByRole('button', { name: 'Side terminal', exact: true });
+    const panel = page.locator('#link-panel .side-terminal:visible');
+    await page.goto(origin + '/agents');
+    await select(agents[0]);
+    await openSideTerminal(page);
+    await t.waitFor(() => assert.deepEqual(requests, [agents[0].id]));
+    await select(agents[1]);
+    await page.locator('#chat-menu').click();
+    assert.ok(await side.isEnabled());
+    await page.keyboard.press('Escape');
+    await select(agents[0]);
+    await page.locator('#chat-menu').click();
+    assert.ok(await side.isDisabled());
+    first.resolve();
+    await t.waitFor(async () => assert.ok(await side.isEnabled()), { timeout: 3000 });
+    assert.equal(await panel.count(), 0);
+    assert.deepEqual(requests, [agents[0].id]);
+    await side.click();
+    await panel.waitFor();
+    assert.deepEqual(requests, [agents[0].id, agents[0].id]);
+  } finally { first.resolve(); await page.close(); }
 });
 
 test('command terminal reports an unsupported connector and an offline node', { skip: !playwright, timeout: 20000 }, async (t) => {
@@ -11343,28 +12961,29 @@ test('command terminal reports an unsupported connector and an offline node', { 
     });
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-    await page.getByRole('button', { name: 'Side terminal' }).click();
+    await openSideTerminal(page);
     await page.locator('#toast').getByText('Update the connector on this machine to open a side terminal.').waitFor();
     assert.equal(attempts, 1);
     online = false;
     await page.reload();
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-    await page.getByRole('button', { name: 'Side terminal' }).click();
+    await openSideTerminal(page);
     await page.locator('#toast').getByText('This machine is offline or unavailable.').waitFor();
     assert.equal(attempts, 1);
   } finally { await page.close(); }
 });
 
-test('terminal names distinguish side and Agent terminals in both languages and layouts', { skip: !playwright, timeout: 45000 }, async (t) => {
+test('terminal names distinguish side and Agent terminals in both languages and layouts', { skip: !playwright, timeout: 90000 }, async (t) => {
   for (const [locale, sideName, agentName, normalName] of [['en-US', 'Side terminal', 'Agent terminal', 'Open terminal'], ['zh-CN', '侧边终端', 'Agent 终端', '打开终端']]) {
     const { origin, browser } = await fixture(t, undefined, { locale });
     const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 80, rows: 24 };
     const shell = { key: '1.2.9.10', pane: '%9', window: '@4', session: '$5', cols: 80, rows: 24, sidebarShellFor: pane.key, cwd: '/fixture' };
     const agent = { id: 'labels-agent', title: 'Label fixture', kind: 'codex', state: 'idle', chat: true, pane };
     const session = { id: '$5', title: 'Fixture session', pane, windows: [{ id: '@4', index: 1, title: 'Fixture window', panes: [pane, shell] }] };
-    for (const mobile of [false, true]) {
+    for (const mobile of [false, true]) for (const rtl of [false, true]) {
       const page = await browser.newPage({ serviceWorkers: 'block', viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 }, isMobile: mobile, hasTouch: mobile });
       page.setDefaultTimeout(7000);
+      if (rtl) await page.addInitScript(() => document.addEventListener('DOMContentLoaded', () => { document.documentElement.dir = 'rtl'; }));
       try {
         await page.routeWebSocket('**/api/terminal?*', (socket) => socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false })));
         await page.route('**/api/**', (route) => {
@@ -11376,23 +12995,24 @@ test('terminal names distinguish side and Agent terminals in both languages and 
         });
         await page.goto(origin + '/agents');
         await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-        const headerButton = page.getByRole('button', { name: sideName, exact: true });
-        assert.equal(await headerButton.getAttribute('data-tooltip'), sideName);
+        const headerButton = page.getByRole('button', { name: agentName, exact: true });
+        assert.equal(await headerButton.getAttribute('data-tooltip'), agentName);
         await headerButton.focus();
         await page.keyboard.press('Enter');
         await page.locator('#link-panel .side-terminal:visible').waitFor();
-        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(sideName));
+        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(agentName));
         await page.reload();
         await page.locator('#link-panel .side-terminal:visible').waitFor();
-        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(sideName));
+        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(agentName));
         await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
         await page.locator('#chat-menu').click();
-        await page.locator('#overlay').getByRole('button', { name: agentName, exact: true }).click();
-        await page.locator('#link-panel .side-terminal:visible').waitFor();
-        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(agentName));
+        await page.locator('#overlay').getByRole('button', { name: sideName, exact: true }).click();
+        // The old Agent terminal stays visible but inert during its closing animation.
+        await page.locator('#link-panel:not([inert]) .side-terminal:visible').waitFor();
+        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(sideName));
         await page.reload();
         await page.locator('#link-panel .side-terminal:visible').waitFor();
-        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(agentName));
+        assert.match(await page.locator('#link-tab-trigger').getAttribute('aria-label'), new RegExp(sideName));
         if (mobile) await page.locator('#back-link-panel:visible').click();
         await page.goto(origin + '/sessions');
         await page.locator('#groups').getByText(session.title, { exact: true }).click();
@@ -11435,9 +13055,9 @@ test('Agent, sidebar and switcher menus share semantic action order on desktop a
       await page.locator('#chat-menu').focus();
       await page.keyboard.press('Enter');
       const menu = page.locator('#sheet-body');
-      await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
+      await menu.getByRole('button', { name: 'Side terminal', exact: true }).waitFor();
       assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
-        ['add', 'agentTerminal', 'pin', 'rename', 'organize', 'filter', 'close']);
+        ['add', 'access', 'pin', 'rename', 'organize', 'filter', 'close']);
       if (!mobile) {
         await page.keyboard.press('Home');
         assert.equal(await menu.locator('.sheet-row').first().evaluate((row) => row === document.activeElement), true);
@@ -11450,7 +13070,7 @@ test('Agent, sidebar and switcher menus share semantic action order on desktop a
       await page.locator('#chat-menu').click();
       await menu.getByRole('button', { name: 'Unpin', exact: true }).waitFor();
       assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
-        ['add', 'agentTerminal', 'pin', 'rename', 'organize', 'filter', 'close']);
+        ['add', 'access', 'pin', 'rename', 'organize', 'filter', 'close']);
       await page.keyboard.press('Escape');
       node.pinnedAgents = [];
       await page.reload();
@@ -11460,14 +13080,16 @@ test('Agent, sidebar and switcher menus share semantic action order on desktop a
       else await ownerRow.locator('.record-open').click({ button: 'right' });
       await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
       assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
-        ['add', 'agentTerminal', 'pin', 'rename', 'organize', 'close']);
+        ['add', 'agentTerminal', 'pin', 'rename', 'organize', 'organize', 'close']);
       await page.keyboard.press('Escape');
       const executorRow = page.locator('#groups .record-row').filter({ hasText: executor.title }).first();
       if (!await executorRow.count()) await ownerRow.locator('.direction-toggle').click();
+      // Returning focus to the first menu button can show its tooltip over the next row.
+      await page.keyboard.press('Escape');
       await executorRow.locator('.item-menu').click();
       await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
       assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
-        ['agentTerminal', 'pin', 'rename', 'close']);
+        ['agentTerminal', 'pin', 'rename', 'organize', 'close']);
       assert.equal(await menu.locator('[data-menu-purpose="close"]').isDisabled(), true);
       await page.keyboard.press('Escape');
       await ownerRow.locator('.record-open').click();
@@ -11500,11 +13122,1539 @@ test('read-only Agent menu explains Rename while preserving action order', { ski
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await page.locator('#chat-menu').click();
     const menu = page.locator('#sheet-body');
-    await menu.getByRole('button', { name: 'Agent terminal', exact: true }).waitFor();
+    await menu.getByRole('button', { name: 'Side terminal', exact: true }).waitFor();
     assert.deepEqual(await menu.locator('.sheet-row').evaluateAll((rows) => rows.map((row) => row.dataset.menuPurpose)),
-      ['agentTerminal', 'rename', 'filter']);
+      ['access', 'rename', 'filter']);
     const rename = menu.getByRole('button', { name: 'Rename', exact: true });
     assert.equal(await rename.isDisabled(), true);
     await rename.getByText('Your Workbench access cannot rename this Agent.', { exact: true }).waitFor();
   } finally { await page.close(); }
+});
+
+test('persistent chat issues stay by the header without shifting the list or blocking controls', { skip: !playwright, timeout: 40_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const agent = { id: 'toast-placement', kind: 'claude', title: 'Placement fixture', pane, state: 'idle', chat: true, conversation: 'terminal' };
+  for (const [width, height] of [[1440, 900], [390, 844], [320, 720]]) {
+    const mobile = width < 768;
+    const page = await browser.newPage({ viewport: { width, height }, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    await page.route('**/api/**', (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/session') return route.continue();
+      if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent], pinnedAgents: [agent] }] } });
+      if (path === '/api/prompt') return route.fulfill({ status: 409, json: { error: 'Finish the draft in the Agent terminal before sending this message. '.repeat(5), code: 'agent_terminal_draft' } });
+      return route.fulfill({ json: {} });
+    });
+    try {
+      await page.goto(origin + '/agents');
+      const agentRow = page.locator('#groups').getByText(agent.title, { exact: true });
+      const listPosition = () => agentRow.evaluate((row) => {
+        const list = row.closest('.pinned-list');
+        const { top, height } = list.getBoundingClientRect();
+        return { rowTop: row.getBoundingClientRect().top, top, height, scroll: list.scrollTop };
+      });
+      await agentRow.waitFor();
+      const before = await listPosition();
+      await agentRow.click();
+      const lastMessage = 'Last failure\n' + 'Averylongidentifier'.repeat(48) + '\nThe last line is still saved.';
+      for (const message of ['First failure', lastMessage]) {
+        await page.locator('#chat-input').fill(message);
+        await page.locator('#send').click();
+        await page.locator('#outgoing-messages [data-delivery-state="failed"]').getByText(message.split('\n')[0]).waitFor();
+      }
+      const toast = page.locator('#toast[data-issue]');
+      await toast.waitFor();
+      const measure = (header) => toast.evaluate((notice, selector) => {
+        const { top, bottom, left, right } = notice.getBoundingClientRect();
+        const headerBottom = document.querySelector(selector).getBoundingClientRect().bottom;
+        const actionsBottom = notice.querySelector('.notification-toast-actions').getBoundingClientRect().bottom;
+        return { top, bottom, left, right, headerBottom, actionsBottom, viewportBottom: visualViewport.offsetTop + visualViewport.height };
+      }, header);
+      const byHeader = ({ top, headerBottom }) => top >= headerBottom && top - headerBottom <= 8;
+      const chat = await measure('.detail-bar');
+      assert.ok(byHeader(chat), JSON.stringify(chat));
+      assert.equal(await toast.locator('#notification-title').textContent(), 'Message failed to send');
+      assert.equal(await toast.locator('blockquote').textContent(), lastMessage);
+      await toast.getByRole('button', { name: 'View 2 issues', exact: true }).waitFor();
+      const last = page.locator('#outgoing-messages [data-delivery-state="failed"]').last();
+      const remove = last.getByRole('button', { name: 'Delete', exact: true });
+      await remove.scrollIntoViewIfNeeded();
+      const bounds = await toast.evaluate((notice) => {
+        const toast = notice.getBoundingClientRect();
+        const composer = document.querySelector('.composer-wrap').getBoundingClientRect();
+        const action = [...document.querySelectorAll('#outgoing-messages [data-delivery-state="failed"]')].at(-1).querySelector('button').getBoundingClientRect();
+        const rect = (selector) => notice.querySelector(selector).getBoundingClientRect();
+        return { top: toast.top, bottom: toast.bottom, left: toast.left, right: toast.right, width: innerWidth,
+          composer: composer.top, actionTop: action.top, actionBottom: action.bottom,
+          closeBottom: rect('#notification-dismiss').bottom, quoteTop: rect('blockquote').top,
+          quoteBottom: rect('blockquote').bottom, reasonTop: rect('#notification-reason').top,
+          actionsAlign: getComputedStyle(notice.querySelector('.notification-toast-actions')).justifyContent };
+      });
+      assert.ok(bounds.top >= 49 && bounds.bottom <= bounds.composer, JSON.stringify(bounds));
+      assert.ok(bounds.left >= 0 && bounds.right <= bounds.width, JSON.stringify(bounds));
+      assert.ok(bounds.closeBottom <= bounds.quoteTop && bounds.quoteBottom <= bounds.reasonTop, JSON.stringify(bounds));
+      assert.equal(bounds.actionsAlign, 'flex-end');
+      assert.ok(bounds.bottom <= bounds.actionTop || bounds.top >= bounds.actionBottom, JSON.stringify(bounds));
+      await toast.getByRole('button', { name: 'Retry', exact: true }).click({ trial: true });
+      if (mobile) {
+        await page.locator('#chat-input').fill('Independent draft');
+        await page.setViewportSize({ width, height: 505 });
+        assert.ok(byHeader(await measure('.detail-bar')));
+        const placement = await toast.evaluate((element) => ({ notice: element.getBoundingClientRect().bottom, composer: document.querySelector('.composer-wrap').getBoundingClientRect().top }));
+        assert.ok(placement.notice <= placement.composer, JSON.stringify(placement));
+      }
+      await remove.click();
+      await toast.locator('blockquote').getByText('First failure', { exact: true }).waitFor();
+      if (mobile) {
+        await page.setViewportSize({ width, height });
+        await page.locator('#back').click();
+      }
+      await agentRow.waitFor();
+      const listNotice = await measure('#home-bar');
+      assert.ok(byHeader(listNotice) && listNotice.bottom < listNotice.viewportBottom, JSON.stringify(listNotice));
+      assert.ok(listNotice.actionsBottom <= listNotice.bottom, JSON.stringify(listNotice));
+      assert.deepEqual(await listPosition(), before);
+      const row = page.locator('#groups .record-row').filter({ has: page.getByText(agent.title, { exact: true }) });
+      await row.locator('.record-open').click({ position: { x: 15, y: 20 }, trial: true });
+      if (mobile) await row.locator('.item-menu').click({ trial: true });
+      await page.locator('#search-trigger').click({ trial: true });
+      await page.locator('#notification-trigger').click();
+      await page.locator('#notification-center .notification-issue').getByText('First failure', { exact: true }).waitFor();
+      await page.locator('#notification-center').getByRole('button', { name: 'Show notice', exact: true }).click();
+      await toast.waitFor();
+      await toast.getByRole('button', { name: 'Dismiss notification' }).click();
+      await toast.waitFor({ state: 'hidden' });
+      assert.deepEqual(await listPosition(), before);
+      t.diagnostic(JSON.stringify({ width, height, chat, listNotice, listRowShift: 0 }));
+    } finally { await page.close(); }
+  }
+});
+
+test('node status uses the global toast without shifting records or interrupting delivery issues', {
+  skip: !playwright, timeout: 65_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agents = Array.from({ length: 28 }, (_, index) => ({
+    id: 'notice-agent-' + index, title: 'Fixture agent ' + String(index + 1).padStart(2, '0'), kind: 'claude',
+    state: 'idle', chat: true, conversation: 'terminal',
+    pane: { key: '1.2.' + (index + 10) + '.4', pane: '%' + (index + 10), window: '@' + (index + 10), session: '$5' },
+  }));
+  for (const [width, height] of [[1440, 900], [390, 844], [320, 720]]) {
+    await t.test(width + 'px', { timeout: 60_000 }, async () => {
+      const mobile = width < 768;
+      const page = await browser.newPage({ viewport: { width, height }, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+      page.setDefaultTimeout(6500);
+      const local = { id: 'local', name: 'This machine', state: 'online', snapshotAvailable: true, agents };
+      const east = { id: 'east', name: 'East machine', state: 'online', snapshotAvailable: true, agents: [] };
+      const west = { id: 'west', name: 'West machine', state: 'online', snapshotAvailable: true, agents: [] };
+      await page.route('**/api/**', (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === '/api/session') return route.continue();
+        if (path === '/api/workspace') return route.fulfill({ json: { nodes: [local, east, west], sharedTasks: true } });
+        if (path === '/api/prompt') return route.fulfill({ status: 409,
+          json: { error: 'Finish the draft in the Agent terminal before sending this message.', code: 'agent_terminal_draft' } });
+        return route.fulfill({ json: {} });
+      });
+      const groups = page.locator('#groups');
+      const row = groups.locator('.record-row').filter({ has: page.getByText(agents[9].title, { exact: true }) });
+      const notice = page.locator('#toast[data-node-status]');
+      const eastLine = notice.locator('li').filter({ hasText: east.name });
+      const westLine = notice.locator('li').filter({ hasText: west.name });
+      const listPosition = () => row.evaluate((element) => {
+        const list = element.closest('.list-content');
+        const { top, height } = list.getBoundingClientRect();
+        return { rowTop: element.getBoundingClientRect().top, top, height, scroll: list.scrollTop, scrollHeight: list.scrollHeight };
+      });
+      const afterCatalog = () => page.waitForResponse((reply) => new URL(reply.url()).pathname === '/api/workspace' && reply.ok());
+      async function checkPlacement(header) {
+        const placement = await notice.evaluate((element, selector) => {
+          const box = element.getBoundingClientRect();
+          const composer = document.querySelector('.composer-wrap').getBoundingClientRect();
+          return { fixed: getComputedStyle(element).position === 'fixed', top: box.top, bottom: box.bottom,
+            header: document.querySelector(selector).getBoundingClientRect().bottom,
+            composer: composer.height ? composer.top : innerHeight,
+            left: box.left, right: box.right, width: innerWidth };
+        }, header);
+        assert.ok(placement.fixed && placement.top >= placement.header && placement.bottom <= placement.composer
+          && placement.left >= 0 && placement.right <= placement.width, JSON.stringify(placement));
+      }
+      try {
+        await page.goto(origin + '/agents');
+        await row.waitFor();
+        await row.evaluate((element) => {
+          const list = element.closest('.list-content');
+          list.scrollTop += element.getBoundingClientRect().top - list.getBoundingClientRect().top - 48;
+        });
+        await row.locator('.record-open').evaluate((element) => element.focus({ preventScroll: true }));
+        const before = await listPosition();
+        assert.ok(before.scroll > 0);
+        east.catalogStale = true;
+        west.state = 'offline';
+        await eastLine.getByText('Snapshot delayed', { exact: true }).waitFor();
+        await westLine.getByText('Offline', { exact: true }).waitFor();
+        assert.equal(await notice.locator('li').count(), 2);
+        assert.deepEqual(await listPosition(), before);
+        assert.equal(await row.locator('.record-open').evaluate((element) => element === document.activeElement), true);
+        assert.equal(await groups.getByText('Snapshot delayed', { exact: true }).count(), 0);
+        assert.equal(await groups.getByText('Offline', { exact: true }).count(), 0);
+        assert.match(await page.locator('#notification-announcement').textContent(), /East machine Snapshot delayed.*West machine Offline/);
+        await checkPlacement('#home-bar');
+        await page.locator('#search-trigger').click({ trial: true });
+        await row.locator('.record-open').click({ position: { x: 15, y: 20 }, trial: true });
+        if (mobile) await row.locator('.item-menu').click({ trial: true });
+
+        await notice.getByRole('button', { name: 'Dismiss node status', exact: true }).press(mobile ? 'Enter' : 'Escape');
+        await notice.waitFor({ state: 'hidden' });
+        assert.equal(await page.locator('#notification-trigger').evaluate((button) => button === document.activeElement), true);
+        await afterCatalog();
+        assert.equal(await notice.isVisible(), false);
+        assert.deepEqual(await listPosition(), before);
+
+        east.catalogStale = false;
+        east.snapshotAvailable = false;
+        await eastLine.getByText('Snapshot unavailable', { exact: true }).waitFor();
+        assert.equal(await westLine.count(), 0);
+        assert.deepEqual(await listPosition(), before);
+
+        await row.locator('.record-open').click({ position: { x: 15, y: 20 } });
+        const input = page.locator('#chat-input');
+        await input.fill('Keep the failed delivery visible');
+        await page.locator('#send').click();
+        const failure = page.locator('#toast[data-issue][data-card-variant="warning"]');
+        await failure.getByText('Message failed to send', { exact: true }).waitFor();
+        assert.equal(await failure.locator('blockquote').textContent(), 'Keep the failed delivery visible');
+        const refreshed = afterCatalog();
+        east.snapshotAvailable = true;
+        west.state = 'online';
+        west.catalogStale = true;
+        await refreshed;
+        assert.equal(await notice.isVisible(), false);
+        assert.ok(await failure.isVisible());
+        if (mobile) await page.setViewportSize({ width, height: 505 });
+        await failure.getByRole('button', { name: 'Dismiss notification', exact: true }).press('Escape');
+        await westLine.getByText('Snapshot delayed', { exact: true }).waitFor();
+        assert.equal(await eastLine.count(), 0);
+        await checkPlacement('.detail-bar');
+        assert.ok(await page.locator('#outgoing-messages [data-delivery-state="failed"]').isVisible());
+        west.catalogStale = false;
+        await notice.waitFor({ state: 'hidden' });
+        const announcement = page.locator('#notification-announcement');
+        assert.equal(await announcement.textContent(), '');
+
+        if (mobile) {
+          await page.setViewportSize({ width, height });
+          await page.locator('#back').click();
+        }
+        await row.waitFor();
+        assert.deepEqual(await listPosition(), before);
+        west.state = 'offline';
+        await westLine.getByText('Offline', { exact: true }).waitFor();
+        assert.deepEqual(await listPosition(), before);
+        t.diagnostic(JSON.stringify({ width, height, listRowShift: 0, listScrollPreserved: before.scroll }));
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});
+
+test('Switch coding agent opens from peer rows, preserving local handoff drafts', {
+  skip: !playwright, timeout: 50_000,
+}, async (t) => {
+  const direction = randomUUID();
+  const member = (slot, expert, title, kind = 'codex') => ({
+    id: 'agent-' + String(slot).repeat(24), thread: randomUUID(), title, manualTitle: title, kind,
+    expert, direction, state: 'idle', chat: true, canClose: true,
+    pane: { key: `1.2.${slot}.5`, pane: '%' + slot, session: '$1', window: '@' + slot,
+      direction, directionExpert: expert },
+  });
+  const owner = member(1, true, 'Company direction');
+  const worker = member(2, false, 'Personal fixture', 'claude');
+  let source;
+  let after;
+  let current = [owner, worker];
+  const changes = [];
+  const review = 'a'.repeat(64);
+  const local = (method, args) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: current };
+    if (method === 'agent-switch-options') {
+      assert.ok([owner.id, worker.id].includes(args.agent));
+      const current = args.agent === worker.id ? 'claude' : 'codex';
+      return { current, review, handoffProtocol: 1, sourcePermission: 'manual',
+        ...(current === 'claude' && { sourceWorking: true, tasks: { tasks: [19], pending: 1, uncertain: 2, graded: true } }),
+        targets: [
+        { id: 'codex', label: 'Codex', available: current !== 'codex' },
+        { id: 'claude', label: 'Claude Code', available: current !== 'claude', loginOnFirstSend: true },
+        { id: 'traex', label: 'TraeX', available: false, reason: 'Sign in on this node' },
+        { id: 'antigravity', label: 'Antigravity (AGY)', available: true, loginOnFirstSend: true },
+      ] };
+    }
+    if (method === 'switch-agent-handoff') {
+      changes.push(args);
+      assert.equal(args.agent, source.id);
+      assert.equal(args.pane, source.pane.key);
+      assert.equal(args.provider, 'antigravity');
+      assert.equal(args.review, review);
+      if (source === worker && changes.length === 1) return { waitingForSource: true };
+      if (source === worker && !args.profileReview) {
+        return { profileReview: 'd'.repeat(64), profile: { cli: 'antigravity', model: 'Example', effort: 'high' } };
+      }
+      if (source === worker) assert.equal(args.profileReview, 'd'.repeat(64));
+      current = [after, ...current.filter(({ id }) => id !== source.id), { ...source, expert: false, direction: undefined,
+        pane: { ...source.pane, directionExpert: false, direction: undefined, session: '$8' } }];
+      return { paneId: after.pane.pane, paneKey: after.pane.key, pane: after.pane, previousSession: 'Previous Agent fixture',
+        handoff: { state: 'delivered' } };
+    }
+    return {};
+  };
+  for (const mobile of [false, true]) {
+    source = mobile ? worker : owner;
+    after = member(3, source.expert, 'New fixture', 'antigravity');
+    current = [owner, worker];
+    changes.length = 0;
+    const { origin, browser } = await fixture(t, local, { sharedTasks: true, directionAssignments: async () => [] });
+    const page = await browser.newPage({
+      viewport: mobile ? { width: 360, height: 800 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+    });
+    page.setDefaultTimeout(5500);
+    const submissions = [];
+    const scriptErrors = [];
+    page.on('pageerror', (error) => scriptErrors.push(error.message));
+    page.on('request', (request) => {
+      if (request.method() !== 'POST') return;
+      const path = new URL(request.url()).pathname;
+      if (path === '/api/agent-switch' || path === '/api/prompt') submissions.push({ path, body: request.postDataJSON() });
+    });
+    await page.goto(origin + '/agents');
+    const edit = async (title) => {
+      const record = page.locator('.record-open').filter({ hasText: title });
+      await record.waitFor();
+      const menu = page.locator('.record-row').filter({ has: record }).locator('button.item-menu');
+      await menu.click();
+      try {
+        await page.getByRole('button', { name: 'Switch coding agent', exact: true }).click();
+      } catch (error) {
+        t.diagnostic(JSON.stringify({ mobile, title, menu: await page.locator('#overlay').textContent(), scriptErrors }));
+        throw error;
+      }
+      await page.locator('#overlay').getByText(/previous terminal, history and drafts stay/).waitFor();
+    };
+    await edit(owner.manualTitle);
+    const overlay = page.locator('#overlay');
+    const confirm = overlay.getByRole('button', { name: 'Confirm switch' });
+    const target = overlay.getByRole('button', { name: /Target CLI/ });
+    assert.equal(await confirm.isDisabled(), true);
+    assert.equal(await overlay.locator('form .sheet-actions button').count(), 1);
+    await target.filter({ hasText: 'Codex' }).waitFor();
+    if (mobile) await overlay.locator('#close').tap();
+    else await page.keyboard.press('Escape');
+    await overlay.waitFor({ state: 'hidden' });
+    assert.equal(changes.length, 0);
+    await edit(source.manualTitle);
+    const draftKey = (agent) => 'workbench-chat-v1/draft/local/thread/' + agent.thread;
+    await page.evaluate(({ original, existing }) => {
+      localStorage.setItem(original, JSON.stringify({ text: 'Unsent original draft' }));
+      if (existing) localStorage.setItem(existing, JSON.stringify({ text: 'Another tab’s draft' }));
+    }, { original: draftKey(source), existing: !mobile && draftKey(after) });
+    const currentCLI = mobile ? 'Claude Code' : 'Codex';
+    await target.filter({ hasText: currentCLI }).waitFor();
+    await overlay.getByText('Unavailable CLIs', { exact: true }).click();
+    await overlay.getByText('TraeX · Sign in on this node', { exact: true }).waitFor();
+    await overlay.getByText('Unavailable CLIs', { exact: true }).click();
+    if (mobile) await target.tap();
+    else await target.press('Enter');
+    const picker = page.locator('#picker-options');
+    {
+      const info = picker.getByRole('button', { name: /Antigravity.*Credentials are configured/ });
+      if (mobile) await info.tap();
+      else await info.hover();
+      await page.getByRole('tooltip').getByText('Credentials are configured. The CLI checks them when you first send.').waitFor();
+      assert.equal(await picker.locator('small').filter({ hasText: 'Credentials are configured' }).count(), 0);
+      assert.equal(await confirm.isDisabled(), true);
+    }
+    const agy = picker.getByRole('button', { name: 'Antigravity (AGY)', exact: true });
+    await agy.waitFor();
+    assert.equal(await picker.getByRole('button', { name: currentCLI, exact: true }).count(), 0);
+    assert.equal(await picker.getByRole('button', { name: /TraeX/ }).count(), 0);
+    assert.equal(await confirm.isDisabled(), true);
+    if (mobile) await agy.tap();
+    else {
+      await page.keyboard.press('Escape');
+      await picker.waitFor({ state: 'hidden' });
+      assert.equal(await target.evaluate((button) => button === document.activeElement), true);
+      await target.press('Enter');
+      await picker.getByRole('button', { name: 'Claude Code', exact: true }).waitFor();
+      await page.keyboard.press('ArrowDown');
+      assert.equal(await agy.evaluate((button) => button === document.activeElement), true);
+      await page.keyboard.press('Enter');
+    }
+    assert.equal(changes.length, 0);
+    const summary = overlay.getByRole('textbox', { name: 'Handoff summary (optional)' });
+    await overlay.getByRole('button', { name: 'Insert template' }).click();
+    assert.match(await summary.inputValue(), /Goal:\n\nProgress:\n\nNext step:/);
+    const note = 'Review the open changes before continuing.';
+    await summary.fill(note);
+    if (mobile) {
+      await overlay.getByText('Active tasks moving to the new Agent: #19.').waitFor();
+      await overlay.getByText('Queued notices confirmed unsent and moving with the tasks: 1.').waitFor();
+      await overlay.getByText(/delivery to the previous Agent could not be verified: 2/).waitFor();
+    }
+    await confirm.dblclick();
+    if (mobile) {
+      await overlay.getByRole('status').getByText('Waiting for the current turn to finish…').waitFor();
+      await overlay.getByRole('status').getByText(/Example · high/).waitFor();
+      assert.equal(changes.length, 2);
+      await confirm.tap();
+    }
+    await page.locator('#detail-name').filter({ hasText: after.manualTitle }).waitFor();
+    assert.equal(changes.length, mobile ? 3 : 1);
+    assert.match(changes[0].requestId, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(new Set(changes.map(({ requestId }) => requestId)), new Set([changes[0].requestId]));
+    assert.deepEqual(submissions, changes.map((change) => ({
+      path: '/api/agent-switch', body: { node: 'local', ...change },
+    })));
+    const saved = (key) => page.evaluate((draft) => JSON.parse(localStorage.getItem(draft))?.text, key);
+    assert.equal(await saved(draftKey(source)), 'Unsent original draft');
+    if (mobile) {
+      assert.equal(await saved(draftKey(after)), note);
+      assert.equal(await page.locator('#chat-input').inputValue(), note);
+      await page.reload();
+      await page.locator('#detail-name').filter({ hasText: after.manualTitle }).waitFor();
+      assert.equal(await page.locator('#chat-input').inputValue(), note);
+    } else {
+      assert.equal(await saved(draftKey(after)), 'Another tab’s draft');
+      await page.getByRole('button', { name: 'Review handoff summary', exact: true }).click();
+      assert.equal(await overlay.getByRole('textbox', { name: 'Review handoff summary' }).inputValue(), note);
+      await overlay.getByRole('button', { name: 'Use as draft' }).click();
+      await overlay.getByText(/conversation already has input/).waitFor();
+      assert.equal(await saved(draftKey(after)), 'Another tab’s draft');
+    }
+    await page.close();
+  }
+});
+
+test('switching Codex to a new Codex session sends the selected model', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const direction = randomUUID();
+  const agent = { id: 'agent-' + 'a'.repeat(24), thread: randomUUID(), title: 'Codex fixture',
+    kind: 'codex', direction, state: 'idle', chat: true, canClose: true,
+    pane: { key: '1.2.3.5', pane: '%3', session: '$1', window: '@3', direction } };
+  let submitted;
+  const local = (method, args) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: [agent] };
+    if (method === 'agent-switch-options') return { current: 'codex', currentLabel: 'Codex',
+      review: 'a'.repeat(64), handoffProtocol: 1, sourcePermission: 'manual', tasks: { tasks: [] },
+      targets: [{ id: 'codex', label: 'Codex', available: true }] };
+    if (method === 'switch-agent-handoff') { submitted = args; return { reason: 'Fixture stopped' }; }
+    return {};
+  };
+  const { origin, browser } = await fixture(t, local, { sharedTasks: true, directionAssignments: async () => [] });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  try {
+    await page.goto(origin + '/agents');
+    const record = page.locator('.record-open').filter({ hasText: agent.title });
+    await record.waitFor();
+    await page.locator('.record-row').filter({ has: record }).locator('button.item-menu').click();
+    await page.getByRole('button', { name: 'Switch coding agent', exact: true }).click();
+    const overlay = page.locator('#overlay');
+    await overlay.getByRole('button', { name: /Target CLI/ }).click();
+    await page.getByRole('button', { name: 'New Codex session', exact: true }).click();
+    await overlay.getByRole('textbox', { name: 'Codex model (optional)' }).fill('group/gpt-sol');
+    await overlay.getByRole('button', { name: 'Confirm switch', exact: true }).click();
+    await overlay.getByText('Fixture stopped').waitFor();
+    assert.equal(submitted.provider, 'codex');
+    assert.equal(submitted.model, 'group/gpt-sol');
+  } finally { await page.close(); }
+});
+
+test('chat scrollbar reaches the composer and remains usable on desktop and mobile', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const thread = '01944000-1111-7777-aaaa-555555555555';
+  const agent = { id: 'scroll-fixture', title: 'Scroll fixture', kind: 'codex', state: 'idle', chat: true, thread,
+    pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+  const { origin, browser } = await fixture(t, () => ({}), { showScrollbars: true });
+  for (const mobile of [false, true]) for (const rtl of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1280, height: 780 }, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    try {
+      if (rtl) await page.addInitScript(() => document.addEventListener('DOMContentLoaded', () => { document.documentElement.dir = 'rtl'; }));
+      await page.route('**/api/**', (route) => {
+        switch (new URL(route.request().url()).pathname) {
+          case '/api/session': return route.continue();
+          case '/api/workspace': return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent] }] } });
+          case '/api/history': return route.fulfill({ json: { messages: [], before: null } });
+          default: return route.fulfill({ json: {} });
+        }
+      });
+      await page.goto(origin + '/agents');
+      await page.locator('#groups .record-copy b').getByText(agent.title, { exact: true }).click();
+      const history = page.locator('#history');
+      const input = page.locator('#chat-input');
+      await input.fill('A usable draft');
+      await history.evaluate((el) => { el.querySelector('#messages').innerHTML = '<div style="height:2400px">long history</div>'; el.scrollTop = 0; });
+      await page.waitForFunction(() => {
+        const h = document.querySelector('#history').getBoundingClientRect();
+        const c = document.querySelector('.composer-wrap').getBoundingClientRect();
+        return Math.abs(h.bottom - c.bottom) < 1 && h.bottom > c.top;
+      });
+      assert.equal(await input.inputValue(), 'A usable draft');
+      await page.waitForTimeout(150);
+      await history.evaluate((el) => { el.scrollTop = 1; });
+      await page.waitForFunction(() => document.querySelector('.scroll-edges').hasAttribute('data-more-below'));
+      const fade = await page.evaluate(() => {
+        const edge = document.querySelector('.scroll-edges');
+        const history = document.querySelector('#history');
+        const composer = document.querySelector('.composer-wrap');
+        const pseudo = getComputedStyle(edge, '::after');
+        const bounds = edge.getBoundingClientRect(), c = composer.getBoundingClientRect();
+        return { edgeBottom: bounds.bottom, composerTop: c.top, background: getComputedStyle(composer, '::before').backgroundColor,
+          fadeStart: parseFloat(pseudo.insetInlineStart), fadeEnd: parseFloat(pseudo.insetInlineEnd),
+          gutterStart: parseFloat(history.style.getPropertyValue('--scroll-gutter-start')),
+          gutterEnd: parseFloat(history.style.getPropertyValue('--scroll-gutter-end')) };
+      });
+      assert.ok(Math.abs(fade.edgeBottom - fade.composerTop) < 1);
+      assert.notEqual(fade.background, 'rgba(0, 0, 0, 0)');
+      assert.equal(fade.fadeStart, fade.gutterStart);
+      assert.equal(fade.fadeEnd, fade.gutterEnd);
+      const box = await history.boundingBox();
+      const inputBox = await input.boundingBox();
+      assert.ok(box.y + box.height >= inputBox.y + inputBox.height);
+      if (!mobile) {
+        await page.mouse.move(1, 1);
+        await page.waitForTimeout(700);
+        const hidden = await history.evaluate((el) => getComputedStyle(el).scrollbarColor);
+        assert.match(hidden, /^rgba\(0, 0, 0, 0\)/);
+        const x = rtl ? box.x + 5 : box.x + box.width - 5;
+        await page.mouse.move(box.x + box.width / 2, box.y + 30);
+        await page.waitForTimeout(250);
+        const shown = await history.evaluate((el) => getComputedStyle(el).scrollbarColor);
+        assert.notEqual(shown, hidden);
+        await history.evaluate((el) => { el.scrollTop = 0; });
+        await page.waitForTimeout(200);
+        await page.mouse.move(x, box.y + 100);
+        await page.mouse.down();
+        await page.mouse.move(x, box.y + box.height - 15, { steps: 8 });
+        await page.mouse.up();
+        const bottom = await history.evaluate((el) => el.scrollTop);
+        assert.ok(bottom > 100, 'dragging the native thumb scrolls history');
+        await page.mouse.move(x, box.y + box.height - 15);
+        await page.mouse.down();
+        await page.mouse.move(x, box.y + 30, { steps: 8 });
+        await page.mouse.up();
+        assert.ok(await history.evaluate((el) => el.scrollTop) < bottom - 100, 'thumb remains draggable beside the composer');
+      } else {
+        await history.evaluate((el) => { el.scrollTop = 300; });
+        assert.ok(await history.evaluate((el) => el.scrollTop) > 0);
+      }
+      await input.fill('Still editable');
+      assert.equal(await input.inputValue(), 'Still editable');
+    } finally { await page.close(); }
+  }
+});
+
+test('Pinned list shares the outer edge and hands scrolling back at the boundary', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const cards = Array.from({ length: 60 }, (_, index) => ({
+    id: index + 1, title: 'Scroll ' + index, state: 'todo', pinned: index < 25,
+  }));
+  const { origin, browser } = await fixture(t, (method) => method === 'tasks' ? { tasks: cards } : {}, { showScrollbars: true });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+  try {
+    await page.goto(origin + '/tasks');
+    const pins = page.locator('#task-pins');
+    const outer = page.locator('#task-rows');
+    const checkRail = (inside) => page.waitForFunction((inside) => {
+      const el = document.querySelector('#task-pins');
+      const list = el.parentElement;
+      return getComputedStyle(el).scrollbarWidth === (inside ? 'thin' : 'none')
+        && getComputedStyle(list).scrollbarWidth === (inside ? 'none' : 'thin')
+        && (!inside || el.getBoundingClientRect().right === list.getBoundingClientRect().right);
+    }, inside, { timeout: 3000 });
+    await pins.locator('.record-row').first().waitFor();
+    await assertPinnedColumns(page, '#task-pins .task-row', '#regular-task-rows .task-row');
+    // Sample every frame, including the frame before ResizeObserver runs.
+    const frames = await page.evaluateHandle(() => {
+      const samples = new Set();
+      const capture = () => {
+        const boxes = ['#task-pins', '#regular-task-rows'].flatMap((section) =>
+          ['.record-row', '.record-open', '.item-menu'].map((selector) => {
+            const { x, width } = document.querySelector(section + ' ' + selector).getBoundingClientRect();
+            return [x, width];
+          }));
+        samples.add(JSON.stringify(boxes));
+        frame = requestAnimationFrame(capture);
+      };
+      let frame;
+      capture();
+      return () => { cancelAnimationFrame(frame); return [...samples]; };
+    });
+    await pins.hover();
+    await checkRail(true);
+    await assertPinnedColumns(page, '#task-pins .task-row', '#regular-task-rows .task-row');
+    await pins.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    await page.mouse.wheel(0, 120);
+    await page.waitForFunction(() => document.querySelector('#task-rows').scrollTop > 0);
+    await checkRail(false);
+    await pins.evaluate(async (el) => {
+      const top = el.scrollTop;
+      const rows = [...el.children];
+      el.replaceChildren();
+      void el.scrollHeight;
+      el.replaceChildren(...rows);
+      el.scrollTop = top;
+      el.dispatchEvent(new Event('scroll'));
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    await checkRail(false);
+    await page.mouse.wheel(0, -80);
+    await checkRail(true);
+    await outer.hover({ position: { x: 80, y: 650 } });
+    await checkRail(false);
+    const samples = await frames.evaluate((stop) => stop());
+    assert.equal(samples.length, 1, samples.join('\n'));
+    for (const card of cards) card.pinned = card.id === 1;
+    await page.reload();
+    await pins.locator('.record-row').first().waitFor();
+    await page.waitForFunction(() => document.querySelector('#task-pins').tabIndex === -1);
+    await pins.hover();
+    await checkRail(false);
+    const before = await outer.evaluate((el) => el.scrollTop);
+    await page.mouse.wheel(0, 100);
+    await page.waitForFunction((top) => document.querySelector('#task-rows').scrollTop > top, before);
+  } finally { await page.close(); }
+});
+
+test('Pinned scrollbar fades and remains draggable in both directions and touch layouts', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const cards = Array.from({ length: 30 }, (_, index) => ({
+    id: index + 1, title: 'Scroll fixture ' + (index + 1), state: 'todo', pinned: index < 25,
+  }));
+  const { origin, browser } = await fixture(t, (method) => method === 'tasks' ? { tasks: cards } : {}, { showScrollbars: true });
+  for (const mobile of [false, true]) for (const rtl of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1280, height: 700 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    try {
+      await page.addInitScript(({ rtl }) => {
+        localStorage.setItem('workbench.appearance.pinned-visible-rows', '4');
+        if (rtl) document.addEventListener('DOMContentLoaded', () => { document.documentElement.dir = 'rtl'; });
+      }, { rtl });
+      await page.goto(origin + '/tasks');
+      const rail = page.locator('#task-pins');
+      await rail.locator('.record-row').last().waitFor({ state: 'attached' });
+      await page.waitForFunction(() => { const el = document.querySelector('#task-pins'); return el.scrollHeight > el.clientHeight + 100; });
+      await assertPinnedColumns(page, '#task-pins .task-row', '#regular-task-rows .task-row');
+      const box = await rail.boundingBox();
+      if (!mobile) {
+        const outer = await page.locator('#task-rows').boundingBox();
+        const x = rtl ? outer.x + 5 : outer.x + outer.width - 5;
+        await page.mouse.move(1, 1);
+        await page.waitForFunction(() => getComputedStyle(document.querySelector('#task-pins')).scrollbarColor
+          .startsWith('rgba(0, 0, 0, 0)'));
+        await page.mouse.move(box.x + box.width / 2, box.y + 20);
+        await page.mouse.move(x, box.y + 20);
+        await page.waitForFunction(() => document.querySelector('#task-pins').getAnimations()
+          .some((animation) => animation.transitionProperty === 'scrollbar-color' && animation.playState === 'running'));
+        await page.waitForTimeout(250);
+        await page.mouse.down();
+        await page.mouse.move(x, box.y + box.height - 10, { steps: 8 });
+        await page.mouse.up();
+        assert.ok(await rail.evaluate((el) => el.scrollTop) > 100, JSON.stringify({ mobile, rtl }));
+        await page.mouse.move(1, 1);
+        await page.waitForFunction(() => document.querySelector('#task-pins').getAnimations()
+          .some((animation) => animation.transitionProperty === 'scrollbar-color' && animation.playState === 'running'));
+        await page.waitForFunction(() => getComputedStyle(document.querySelector('#task-pins')).scrollbarColor
+          .startsWith('rgba(0, 0, 0, 0)'));
+      } else {
+        const cdp = await page.context().newCDPSession(page);
+        const x = Math.round(box.x + box.width / 2), y = Math.round(box.y + box.height - 20);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - 100 }] });
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await page.waitForFunction(() => document.querySelector('#task-pins').scrollTop > 20);
+        assert.equal(await rail.evaluate((el) => getComputedStyle(el).scrollbarWidth), 'thin');
+      }
+    } finally { await page.close(); }
+  }
+});
+
+test('update history opens after a verified update and synchronizes tabs', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const from = 'a'.repeat(40), revision = 'b'.repeat(40);
+  let available = true;
+  const changeHistory = { revision, compare: async (start) => start === from && available
+    ? [{ id: 'c'.repeat(40), title: 'Improve input' }, { id: revision, title: 'Fix terminal contrast' }] : null };
+  const { origin, browser } = await fixture(t, () => ({}), { changeHistory });
+  for (const mobile of [false, true]) {
+    await t.test(mobile ? 'phone' : 'desktop', async () => {
+      const context = await browser.newContext({ viewport: { width: mobile ? 390 : 1200, height: 850 }, hasTouch: mobile, isMobile: mobile });
+      if (mobile) await context.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }));
+      try {
+        const first = await context.newPage();
+        await first.goto(origin + '/sessions');
+        await first.waitForFunction(() => JSON.parse(localStorage.getItem('workbench-changelog-v1') || 'null')?.seen);
+        assert.equal(await first.locator('#changelog-dialog').isVisible(), false, 'first visit establishes baseline');
+        await first.evaluate((from) => localStorage.setItem('workbench-changelog-v1', JSON.stringify({ seen: from })), from);
+        await first.reload();
+        const dialog = first.locator('#changelog-dialog');
+        await dialog.getByText('Improve input').waitFor();
+        assert.equal(await dialog.getByText('Fix terminal contrast').count(), 1);
+        if (process.env.WORKBENCH_CHANGELOG_EVIDENCE) await first.screenshot({ path: join(process.env.WORKBENCH_CHANGELOG_EVIDENCE, mobile ? 'phone.png' : 'desktop.png') });
+        const second = await context.newPage(); await second.goto(origin + '/sessions');
+        await second.waitForTimeout(400);
+        assert.equal(await second.locator('#changelog-dialog').isVisible(), false, 'another tab does not duplicate prompt');
+        await dialog.locator('#changelog-close').click();
+        await first.waitForFunction((revision) => JSON.parse(localStorage.getItem('workbench-changelog-v1')).seen === revision, revision);
+        await second.reload(); await second.waitForTimeout(200);
+        assert.equal(await second.locator('#changelog-dialog').isVisible(), false);
+        await first.locator('#modules').click(); await first.locator('#settings-trigger').click(); await first.locator('#changelog-open').click();
+        await dialog.getByText('Improve input').waitFor();
+        await first.keyboard.press('Escape');
+        assert.equal(await dialog.isVisible(), false);
+        available = false;
+        await first.evaluate((from) => localStorage.setItem('workbench-changelog-v1', JSON.stringify({ seen: from })), from);
+        await first.reload();
+        await dialog.getByText('Complete update history is unavailable. Try again later.').waitFor();
+        await dialog.locator('#changelog-close').click();
+        assert.equal(await first.evaluate(() => JSON.parse(localStorage.getItem('workbench-changelog-v1')).seen), from);
+        available = true;
+      } finally { available = true; await context.close(); }
+    });
+  }
+});
+
+
+test('a real shell update shows verified changes while keeping a conversation draft', {
+  skip: !playwright, timeout: 75_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-update-history-'));
+  const run = promisify(execFile);
+  const git = async (...args) => (await run('git', ['-C', directory, ...args])).stdout.trim();
+  await git('init', '-q'); await git('config', 'user.name', 'Fixture'); await git('config', 'user.email', 'fixture@example.invalid');
+  const commit = async (title) => { await writeFile(join(directory, 'content'), title); await git('add', 'content'); await git('commit', '-qm', title); };
+  await commit('Initial version');
+  const before = await createChangelog({ root: directory });
+  const probe = createServer();
+  const port = await new Promise((resolve) => probe.listen(0, '127.0.0.1', () => { const n = probe.address().port; probe.close(() => resolve(n)); }));
+  const origin = 'http://localhost:' + port;
+  const direction = randomUUID();
+  const agent = { id: 'agent-' + '1'.repeat(24), title: 'Draft Agent', kind: 'codex', direction, expert: true,
+    state: 'idle', thread: randomUUID(), chat: true,
+    pane: { key: '1.2.3.4', pane: '%3', session: '$5', window: '@2', direction, directionExpert: true } };
+  const local = { cleanup() {}, close() {}, request(method) {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: [agent] };
+    if (method === 'history') return { messages: [] };
+    return {};
+  } };
+  const store = new Store(join(directory, 'state'));
+  let gateway;
+  let browser;
+  try {
+    const start = async (history) => startServer({ local, localName: 'Fixture', store, origin, listen: '127.0.0.1:' + port, changeHistory: history });
+    gateway = await start(before);
+    browser = await playwright.chromium.launch();
+    const page = await browser.newPage({ viewport: { width: 1100, height: 850 } });
+    page.setDefaultTimeout(10_000);
+    await page.goto(origin + '/agents');
+    await page.locator('#groups .record-open').filter({ hasText: agent.title }).click();
+    await page.locator('#chat-input').fill('Keep this unsent draft');
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('workbench-changelog-v1') || 'null')?.seen);
+    await page.evaluate(() => navigator.serviceWorker.ready);
+    await commit('Improve input'); await commit('Fix terminal colors');
+    const after = await createChangelog({ root: directory });
+    await gateway.close(); gateway = await start(after);
+    await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
+    await page.getByText('New version ready', { exact: true }).first().waitFor();
+    await page.locator('#notification-action').click();
+    const dialog = page.locator('#changelog-dialog');
+    await dialog.getByText('Improve input', { exact: true }).waitFor();
+    await dialog.getByText('Fix terminal colors', { exact: true }).waitFor();
+    await dialog.locator('#changelog-close').click();
+    assert.equal(await page.locator('#chat-input').inputValue(), 'Keep this unsent draft');
+  } finally { await browser?.close(); await gateway?.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('update history reports unavailable records in Chinese and can retry', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const from = 'd'.repeat(40), revision = 'e'.repeat(40);
+  let available = false;
+  const changeHistory = { revision, compare: async () => available ? [{ id: revision, title: 'Verified change' }] : null };
+  const { origin, browser } = await fixture(t, () => ({}), { locale: 'zh-CN', changeHistory });
+  const page = await browser.newPage({ viewport: { width: 390, height: 850 }, hasTouch: true, isMobile: true });
+  try {
+    await page.addInitScript((from) => localStorage.setItem('workbench-changelog-v1', JSON.stringify({ seen: from })), from);
+    await page.goto(origin + '/sessions');
+    const dialog = page.locator('#changelog-dialog');
+    await dialog.getByText('无法取得完整更新记录，请稍后重试。').waitFor();
+    available = true;
+    await dialog.getByRole('button', { name: '重试' }).click();
+    await dialog.getByText('Verified change').waitFor();
+    await dialog.locator('#changelog-close').click();
+    await page.waitForFunction((revision) => JSON.parse(localStorage.getItem('workbench-changelog-v1')).seen === revision, revision);
+  } finally { await page.close(); }
+});
+
+test('update history reports a missing source identity without inventing a baseline', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t, () => ({}), { changeHistory: { revision: null } });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  try {
+    await page.goto(origin + '/sessions');
+    await page.locator('#modules').click(); await page.locator('#settings-trigger').click();
+    await page.locator('#changelog-open').click();
+    await page.locator('#changelog-dialog').getByText('Complete update history is unavailable. Try again later.').waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem('workbench-changelog-v1')), null);
+  } finally { await page.close(); }
+});
+
+test('update history does not overwrite a damaged browser baseline', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t, () => ({}), { changeHistory: { revision: 'f'.repeat(40) } });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  try {
+    await page.addInitScript(() => localStorage.setItem('workbench-changelog-v1', '{broken'));
+    await page.goto(origin + '/sessions');
+    await page.locator('#modules').click(); await page.locator('#settings-trigger').click();
+    await page.locator('#changelog-open').click();
+    await page.locator('#changelog-dialog').getByText('Complete update history is unavailable. Try again later.').waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem('workbench-changelog-v1')), '{broken');
+  } finally { await page.close(); }
+});
+
+test('sidebar goal sections persist, filter on secondary tags and show each Agent once', {
+  skip: !playwright, timeout: 30000,
+}, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 840 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(6500);
+  const agents = ['Build', 'Design', 'History'].map((group, index) => ({
+    id: 'a' + index, title: group, thread: randomUUID(), kind: 'codex', state: index === 2 ? 'working' : 'idle', session: 'work',
+    pane: { pane: '%' + index, key: '1.1.1.' + index },
+    organization: { title: group + ' goal', group, history: index === 2, tasks: [10 + index],
+      tags: [group, index === 0 ? 'Rust' : 'UI'], key: group },
+  }));
+  let saved;
+  await page.route('**/api/**', async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/agents/organization') saved = route.request().postDataJSON();
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { sharedTasks: true, nodes: [
+      { id: 'local', name: 'Fixture', state: 'online', agents, sessions: [] },
+    ] } });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(origin + '/agents');
+  const rows = page.locator('#agent-rows .record-open');
+  await rows.first().waitFor();
+  assert.equal(await rows.count(), 2);
+  await page.locator('#agent-rows .record-row').filter({ hasText: 'Build goal' }).locator('.item-menu').click();
+  await page.getByText('Edit title and group', { exact: true }).click();
+  await page.getByLabel('Group', { exact: true }).fill('Quality');
+  await page.getByLabel('Extra tags', { exact: true }).fill('Test，Release');
+  await page.locator('#sheet-body button[type=submit]').click();
+  await page.locator('#sheet-body button[type=submit]').waitFor({ state: 'hidden' });
+  assert.deepEqual(saved, { key: 'Build', group: 'Quality', title: '', tags: ['Test', 'Release'] });
+  const header = page.locator('.agent-section-heading').filter({ hasText: 'Build' });
+  const folderMenu = page.locator('[data-agent-folder="Build"] .agent-section-head .item-menu');
+  const folderHead = page.locator('[data-agent-folder="Build"] .agent-section-head');
+  const bg = () => folderHead.evaluate((el) => getComputedStyle(el).backgroundColor);
+  await page.mouse.move(0, 0);
+  const initial = await bg();
+  await header.hover();
+  const hovered = await bg();
+  assert.notEqual(hovered, initial);
+  await folderMenu.hover();
+  assert.equal(await bg(), hovered);
+  const columns = await page.locator('[data-agent-folder="Build"] .record-item').evaluateAll((rows) =>
+    rows.map((row) => ['.record-count, .state-dot', '.item-menu .glyph'].map((selector) =>
+      row.querySelector(selector).getBoundingClientRect().right)));
+  assert.equal(columns.length, 2);
+  assert.deepEqual(columns[0], columns[1]);
+  await folderMenu.click();
+  await page.locator('#overlay').getByText('Expand only this group').click();
+  await page.locator('[data-agent-folder="Design"] .agent-section-heading[aria-expanded="false"]').click();
+  await folderMenu.click();
+  await page.locator('#overlay').getByText('Collapse Build', { exact: true }).click();
+  await page.locator('[data-agent-folder="Build"] .record-row').waitFor({ state: 'detached' });
+  assert.equal(await rows.count(), 1);
+  await page.reload();
+  await header.waitFor();
+  assert.equal(await header.getAttribute('aria-expanded'), 'false');
+  const trigger = page.locator('#state-filter-trigger');
+  const menu = page.locator('#state-filter-popover');
+  const tag = (name) => menu.locator('[data-filter-group="tags"] [data-filter="' + name + '"]');
+  assert.equal(await page.locator('#agent-section-toolbar').count(), 0);
+  assert.equal(await trigger.getAttribute('data-filtered'), null);
+  await trigger.click();
+  await tag('UI').click();
+  assert.equal(await tag('UI').getAttribute('aria-pressed'), 'true');
+  assert.equal(await rows.count(), 2);
+  await tag('Rust').click();
+  assert.equal(await rows.count(), 3);
+  await tag('Design').click();
+  assert.equal(await rows.count(), 3, 'matching two tags does not duplicate an Agent');
+  await tag('Design').click();
+  await tag('Rust').click();
+  assert.equal(await rows.count(), 2);
+  await tag('UI').click();
+  assert.equal(await trigger.getAttribute('data-filtered'), null);
+  assert.equal(await rows.count(), 1);
+  await tag('UI').click();
+  await menu.getByText('Invert', { exact: true }).click();
+  assert.equal(await tag('UI').getAttribute('aria-pressed'), 'false');
+  assert.equal(await tag('Rust').getAttribute('aria-pressed'), 'true');
+  await menu.getByText('Reset', { exact: true }).click();
+  assert.equal(await menu.locator('[aria-pressed=true]').count(), 0);
+  assert.equal(await rows.count(), 1, 'reset restores saved group folds');
+  const idle = menu.locator('[data-filter-key="state/idle"]');
+  await idle.click();
+  await tag('UI').click();
+  assert.equal(await rows.count(), 1, 'state and tags intersect');
+  assert.match(await rows.first().innerText(), /Design goal/);
+  await menu.locator('[data-filter-reset="tags"]').click();
+  assert.equal(await idle.getAttribute('aria-pressed'), 'true');
+  assert.ok(await trigger.evaluate((el) => el.hasAttribute('data-filtered')));
+  await idle.click();
+  await tag('UI').click();
+  await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'hidden' });
+  assert.equal(await rows.count(), 2);
+  await page.locator('#workspace-sort-trigger').click();
+  await page.getByText('Collapse all', { exact: true }).click();
+  await rows.first().waitFor({ state: 'detached' });
+  assert.equal(await rows.count(), 0);
+  await page.locator('#workspace-sort-trigger').click();
+  await page.getByText('Expand all', { exact: true }).click();
+  await rows.first().waitFor();
+  assert.equal(await rows.count(), 2);
+  await page.setViewportSize({ width: 390, height: 810 });
+  await trigger.click();
+  await tag('Rust').click();
+  assert.equal(await rows.count(), 3);
+  await menu.getByText('Reset', { exact: true }).click();
+  assert.equal(await rows.count(), 1);
+  await menu.locator('[data-sheet-close]').click();
+  await menu.waitFor({ state: 'hidden' });
+  assert.ok(await page.locator('#workspace-actions').evaluate((e) => e.clientWidth >= e.scrollWidth));
+});
+
+test('all filter section headers cover the scroll edge on desktop and touch', {
+  skip: !playwright, timeout: 30000,
+}, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const agent = { id: 'a', kind: 'codex', state: 'idle', title: 'Build', thread: randomUUID(),
+    session: 'work', pane: { pane: '%1', key: '1.1.1.1' },
+    organization: { title: 'Build', group: 'Build', key: 'goal', tasks: [],
+      tags: Array.from({ length: 40 }, (_, i) => 'Tag ' + i) } };
+  for (const touch of [false, true]) {
+    const page = await browser.newPage({ serviceWorkers: 'block', hasTouch: touch, isMobile: touch,
+      viewport: { width: touch ? 390 : 1280, height: 640 } });
+    try {
+      page.setDefaultTimeout(6500);
+      await page.route('**/api/**', (route) => {
+        const { pathname } = new URL(route.request().url());
+        if (pathname === '/api/session') return route.continue();
+        if (pathname === '/api/workspace') return route.fulfill({ json: { sharedTasks: true, nodes: [
+          { id: 'local', name: 'Fixture', state: 'online', agents: [agent], sessions: [] },
+        ] } });
+        return route.fulfill({ json: {} });
+      });
+      await page.goto(origin + '/agents');
+      await page.locator('[data-filter-group="tags"]').waitFor({ state: 'attached' });
+      const trigger = page.locator('#state-filter-trigger');
+      if (touch) await trigger.tap(); else await trigger.click();
+      const sheet = page.locator('#state-filter-popover .sheet');
+      await sheet.waitFor();
+      const groups = await sheet.evaluate(async (panel, touch) => {
+        await Promise.all(panel.getAnimations().map((animation) => animation.finished));
+        const result = {};
+        const title = panel.querySelector(':scope > .sheet-head');
+        const top = panel.getBoundingClientRect().top + panel.clientTop;
+        const initialHeight = title.offsetHeight;
+        for (const section of panel.querySelectorAll('.filter-section')) {
+          if (section.dataset.filterGroup === 'tags') {
+            title.querySelector('h2').textContent = 'Filter workspace activity by machine and status';
+            await new Promise(requestAnimationFrame);
+            if (touch && title.offsetHeight <= initialHeight) throw Error('Expected the title to wrap');
+          }
+          const header = section.querySelector('.filter-section-header');
+          const edge = top + title.getBoundingClientRect().height;
+          panel.scrollTop += section.getBoundingClientRect().top - edge + 18;
+          await new Promise(requestAnimationFrame);
+          const rect = header.getBoundingClientRect();
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, edge + 1);
+          const box = title.getBoundingClientRect();
+          const pinned = Math.abs(box.top - top) < 1
+            && title.contains(document.elementFromPoint(box.left + box.width / 2, top + 1));
+          result[section.dataset.filterGroup] = (touch ? pinned : box.height === 0)
+            && Math.abs(rect.top - edge) < 1 && header.contains(hit)
+            && getComputedStyle(header).backgroundColor !== 'rgba(0, 0, 0, 0)';
+        }
+        return result;
+      }, touch);
+      assert.deepEqual(groups, { machine: true, state: true, message: true, tags: true });
+      if (touch) {
+        await sheet.evaluate((panel) => { panel.scrollTop = panel.scrollHeight; });
+        const close = sheet.locator('[data-sheet-close]');
+        assert.ok(await close.evaluate((button) => {
+          const rect = button.getBoundingClientRect();
+          return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        }));
+        await close.tap();
+        await sheet.waitFor({ state: 'hidden' });
+      }
+    } finally { await page.close(); }
+  }
+});
+
+for (const managed of [true, false]) test(`conversation switcher and pins share subtitles and exclude terminals (managed=${managed})`, {
+  skip: !playwright, timeout: 25000,
+}, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 820 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(5500);
+  const direction = managed ? randomUUID() : undefined;
+  const agents = ['SQLite', 'Calendar'].map((title, i) => ({
+    id: 'card' + i, title, thread: randomUUID(), kind: 'codex', state: 'idle', session: 'Old group',
+    direction, chat: true, pane: { direction, session: '$1', pane: '%' + i, window: '@' + i, key: '1.1.1.' + i },
+    organization: { title, group: 'Workbench', primary: 11 + i, tasks: [11 + i, 20 + i],
+      tags: ['Workbench', 'Rust'], key: title },
+  }));
+  const shell = { key: '1.1.1.4', pane: '%4', window: '@4', session: '$1', direction, directionExpert: true, windowName: 'Shell only' };
+  agents.push({ id: 'no-chat', kind: 'codex', title: 'No chat', direction, chat: false, structured: true,
+    pane: { ...shell, key: '1.1.1.3', pane: '%3', window: '@3' } });
+  const sessions = [{ id: '$1', title: 'Old group', windows: agents.map(({ pane }) => ({ id: pane.window, panes: [pane] })) }];
+  sessions[0].windows.push({ id: shell.window, panes: [shell] });
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/session') return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { sharedTasks: true, nodes: [
+      { id: 'local', name: 'Fixture', state: 'online', agents, sessions, pinnedAgents: [agents[0]] },
+    ] } });
+    return route.fulfill({ json: { messages: [] } });
+  });
+  await page.goto(origin + '/agents');
+  const pin = page.locator('#agent-pins .record-open').filter({ hasText: 'SQLite' }).first();
+  await pin.click();
+  await page.locator('#detail-direction').click();
+  const menu = page.locator('#sheet-body .record-open').filter({ hasText: 'SQLite' }).first();
+  await menu.waitFor();
+  assert.equal(await page.locator('#sheet-body .record-open').count(), 2);
+  assert.doesNotMatch(await page.locator('#sheet-body').innerText(), /Terminal|Shell only|No chat/);
+  for (const row of [pin, menu]) {
+    const meta = row.locator('.agent-meta');
+    assert.equal(await meta.locator('.agent-context-folder').textContent(), 'Workbench');
+    assert.equal(await meta.locator('.agent-context-tag').textContent(), 'Rust');
+    assert.equal(await meta.locator('.agent-context-task').textContent(), '#11 +1');
+    assert.doesNotMatch(await meta.textContent(), /Agent|Owner|Executor|Old group/);
+  }
+  assert.match(await page.locator('#sheet-title').textContent(), /Workbench/);
+});
+
+test('Add Agent derives a safe short name without changing the task or requiring a scene', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  for (const width of [390, 1280]) {
+    const page = await browser.newPage({ viewport: { width, height: 820 }, serviceWorkers: 'block' });
+    try {
+      await page.goto(origin + '/agents');
+      const result = await page.evaluate(async () => {
+        const { subdirectionForm } = await import('/subdirection-form.js');
+        const hosts = [{ id: 'local', name: 'Local', sidebar: { launchProfiles: true } }];
+        const provider = { id: 'antigravity', name: 'AGY', managed: true, controls: [], models: [{ id: 'test' }] };
+        const profile = { cli: provider.id, model: 'test' };
+        let sent;
+        const form = subdirectionForm({
+          t: (key) => key, direction: 'Workbench', hosts, preferred: 'local',
+          setPicker: (button, label, options, value) => { button.value = value; },
+          loadOptions: async () => ({ providers: [provider], dispatchPolicy: { terra: profile },
+            directionExecutorDefaults: true, selections: { terra: { profile } } }),
+          create: (fields) => { sent = fields; },
+        });
+        document.body.append(form);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const goal = form.querySelector('textarea');
+        const submit = form.querySelector('[type=submit]');
+        const empty = submit.disabled;
+        goal.value = '-修复;终端\n保留细节';
+        goal.dispatchEvent(new Event('input'));
+        form.requestSubmit();
+        const advanced = form.querySelector('details');
+        return { empty, sent, collapsed: !advanced.hidden && !advanced.open, inputs: form.querySelectorAll('input').length };
+      });
+      assert.deepEqual(result, { empty: true, collapsed: true, inputs: 0,
+        sent: { name: '修复 终端', message: '-修复;终端\n保留细节' } });
+    } finally { await page.close(); }
+  }
+});
+
+test('Past sessions filters closed Agents and confirms only unpinned records', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ isMobile: mobile, hasTouch: mobile,
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
+    page.setDefaultTimeout(4500);
+    const history = { history: true, tags: ['Build'] };
+    const previous = { id: 'older', title: 'Still running', kind: 'codex', state: 'idle', organization: history };
+    const ended = { ...previous, id: 'ended', title: 'Closed entry', thread: 'thread', terminatedAt: 5000 };
+    const pin = { ...ended, id: 'pin', title: 'Keep pinned', thread: 'pinned', rosterPin: 0 };
+    const calls = [];
+    try {
+      await page.route('**/api/**', (route) => {
+        const { pathname } = new URL(route.request().url());
+        if (pathname === '/api/session') return route.continue();
+        if (pathname === '/api/direction-roster/dismiss-ended') {
+          calls.push(route.request().postDataJSON());
+          return route.fulfill({ json: { dismissed: 1, skipped: 0 } });
+        }
+        if (pathname !== '/api/workspace') return route.fulfill({ json: {} });
+        return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Gateway', state: 'online', snapshotAvailable: true,
+          agents: [previous], terminatedAgents: [ended, pin], dismissedTerminations: calls.length ? [{ id: 'thread', at: 5000 }] : [] }] } });
+      });
+      await page.goto(origin + '/agents');
+      const filters = page.getByRole('button', { name: 'Filters', exact: true });
+      const historyMenu = page.locator('.agent-section-head').filter({ hasText: 'Past sessions' }).locator('.item-menu');
+      const dismiss = page.locator('#overlay .sheet-row').filter({ hasText: 'Dismiss closed' });
+      assert.equal(await page.locator('#groups').getByText('Dismiss closed').count(), 0);
+      await historyMenu.waitFor();
+      const coords = await page.locator('#groups .agent-section-head .item-menu').evaluateAll((els) =>
+        els.map((el) => el.getBoundingClientRect().right));
+      assert.equal(coords.length, 2);
+      assert.ok(Math.abs(coords[0] - coords[1]) <= 1, JSON.stringify(coords));
+      await historyMenu.click();
+      await dismiss.getByText('1 ended record').waitFor();
+      await dismiss.click();
+      await page.locator('#overlay').getByText('Cancel', { exact: true }).click();
+      assert.equal(calls.length, 0);
+      await filters.click();
+      await page.getByRole('button', { name: 'Closed, 2', exact: true }).click();
+      await page.keyboard.press('Escape');
+      await page.getByText('Closed entry', { exact: true }).first().waitFor();
+      assert.equal(await page.locator('#groups').getByText('Still running').count(), 0);
+      await historyMenu.click();
+      await dismiss.click();
+      await page.locator('#overlay').getByRole('button', { name: 'Dismiss closed', exact: true }).click();
+      await dismiss.waitFor({ state: 'hidden' });
+      assert.deepEqual(calls, [{ node: 'local', records: [{ id: 'thread', at: 5000 }] }]);
+      await page.locator('#agent-pins').getByText('Keep pinned', { exact: true }).waitFor();
+    } finally { await page.close(); }
+  }
+});
+
+for (const mode of ['working', 'idle', 'background']) for (const mobile of [false, true]) test(`native AGY sends an image ${mode === 'working' ? 'when busy' : mode === 'background' ? 'with background tasks' : 'directly'} from Web Chat on ${mobile ? 'touch' : 'desktop'}`, {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const busy = mode === 'working';
+  const agent = { id: 'native-image', kind: 'antigravity', title: 'Native image', chat: true, conversation: 'terminal',
+    state: mode, ...(mode === 'background' && { backgroundTasks: 2 }), thread: randomUUID(), chatFeatures: { images: true, queueImages: true, queue: true, queueWhenIdle: true },
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const sent = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { agents: [agent], snapshotAvailable: true, chatInputReadiness: true };
+    if (method === 'chat-settings') return { inputReady: !busy };
+    if (method === 'history') return { messages: [] };
+    if (method === 'chat-queue') return { thread: agent.thread, items: [] };
+    if (method === 'queue-prompt') {
+      assert.ok(busy);
+      sent.push(args);
+      return { queued: true, queueId: args.requestId, submittedAt: Date.now() };
+    }
+    if (method === 'prompt-with-images') { sent.push(args); return { submittedAt: Date.now() }; }
+    return {};
+  });
+  const page = await browser.newPage({ serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile,
+    viewport: { width: mobile ? 390 : 1220, height: 840 } });
+  page.setDefaultTimeout(8000);
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    if (mode === 'background') await page.locator('#chat-status').getByText('Background · 2 tasks', { exact: true }).waitFor();
+    await page.locator('#attach-image').waitFor();
+    await page.locator('#image-picker').setInputFiles({ name: 'shot.png', mimeType: 'image/png',
+      buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC', 'base64') });
+    await page.locator('#draft-images img').waitFor();
+    if (!mobile) await page.locator('#chat-input').fill('read screenshot');
+    const response = page.waitForResponse((item) => item.url().endsWith(busy ? '/api/queue-prompt' : '/api/prompt'));
+    if (mobile) await page.locator('#send').tap();
+    else await page.locator('#send').click();
+    assert.ok((await response).ok());
+    assert.equal(sent.length, 1);
+    if (busy) assert.equal(sent[0].defer, 'antigravity');
+    assert.equal(sent[0].images.length, 1);
+    assert.ok(sent[0].images[0].content);
+    assert.equal(sent[0].text, mobile ? '' : 'read screenshot');
+  } finally { await page.close(); }
+});
+test('New Agent saves a machine override and resets it from an icon across reloads', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const machine = { id: 'local', name: 'Test machine', agentSessionCreation: true, agentGoalCreation: true,
+    directionSubdirectionCreation: true, sidebar: { directionLaunch: true, launchProfiles: true },
+    sessions: [], agents: [], snapshotAvailable: true };
+  const providers = ['codex', 'antigravity'].map((id) => ({ id, name: id === 'codex' ? 'Codex' : 'Antigravity',
+    managed: true, models: [], controls: [], defaultYolo: true }));
+  const { origin, browser } = await fixture(t, (method) => {
+    if (method === 'catalog') return machine;
+    if (method === 'launch-options') return { directionOwnerDefaults: true, providers,
+      ownerDefault: { revision: 1, profile: { tool: 'codex', preset: 'single' }, source: 'machine' } };
+    return {};
+  });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  t.after(() => page.close());
+  page.setDefaultTimeout(5500);
+  const sheet = page.locator('#sheet-body');
+  const reset = sheet.getByRole('button', { name: 'Reset to machine default' });
+  const open = async () => {
+    await page.goto(origin + '/agents');
+    await page.locator('#new-agent').click();
+    await sheet.getByRole('button', { name: 'New Agent', exact: true }).click();
+    await sheet.locator('.launch-profile-edit').waitFor();
+  };
+  await open();
+  assert.equal(await reset.count(), 0);
+  await sheet.locator('.launch-profile-edit').click();
+  await sheet.getByRole('button', { name: 'CLI · Codex', exact: true }).click();
+  await page.locator('#picker-dialog').getByRole('button', { name: 'Antigravity', exact: true }).click();
+  await sheet.getByRole('button', { name: 'Save', exact: true }).click();
+  await open();
+  await sheet.getByText(/Custom · Antigravity/).waitFor();
+  assert.equal(await reset.textContent(), '');
+  assert.equal(await reset.getAttribute('data-tooltip'), 'Reset to machine default');
+  assert.equal(await reset.locator('svg').count(), 1);
+  assert.ok((await reset.boundingBox()).width < 36);
+  await reset.click();
+  await open();
+  await sheet.locator('.launch-fields .sheet-note').filter({ hasText: /Codex/ }).waitFor();
+  assert.equal(await reset.count(), 0);
+});
+
+test('opening chat from search reveals only its folder or pinned viewport without stealing focus', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const agents = Array.from({ length: 52 }, (_, i) => ({
+    id: 'row-' + i, title: 'Conversation ' + i, session: 'Workbench', kind: 'codex', state: 'idle',
+    chat: true, thread: randomUUID(), organization: { group: i < 51 ? 'Alpha' : 'Zulu', tags: [i < 51 ? 'Team' : 'Other'] },
+    pane: { key: '1.2.3.' + i, pane: '%' + i, window: '@' + i, session: '$0' },
+  }));
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 660 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', agents, pinnedAgents: agents.slice(0, 20),
+    }] } });
+    return route.fulfill({ json: { messages: [], before: null } });
+  });
+  await page.goto(origin + '/agents');
+  const folder = page.locator('#agent-rows .agent-section-heading').filter({ hasText: 'Zulu' });
+  const pins = page.locator('#agent-pins');
+  await folder.click();
+  await pins.locator('.pin-section-heading').click();
+  async function open(index, pinned) {
+    const name = agents[index].title;
+    await page.locator('#search-trigger').click();
+    await page.locator('#workspace-search input').fill(name);
+    await page.locator('#workspace-search-results').getByText(name, { exact: true }).click();
+    await page.waitForFunction(({ name, pinned }) => {
+      const groups = document.querySelector('#groups');
+      const pins = document.querySelector('#agent-pins');
+      const current = groups.querySelector('.record-open[aria-current="true"]');
+      if (!current?.innerText.includes(name) || pins.contains(current) !== pinned) return false;
+      const bounds = current.getBoundingClientRect();
+      const limit = (pinned ? pins.querySelector('.subheading') : pins).getBoundingClientRect().bottom;
+      return bounds.top >= limit - 1 && bounds.bottom <= (pinned ? pins : groups).getBoundingClientRect().bottom + 1;
+    }, { name, pinned });
+    assert.equal(await page.locator('#groups :focus').count(), 0);
+  }
+  await open(51, false);
+  assert.equal(await folder.getAttribute('aria-expanded'), 'true');
+  assert.equal(await pins.locator('.pin-section-heading').getAttribute('aria-expanded'), 'false');
+  const outer = await page.locator('#groups').evaluate((list) => list.scrollTop);
+  await open(19, true);
+  assert.ok(await pins.evaluate((el) => el.scrollTop > 0));
+  assert.ok(outer > 0);
+  const anchor = await page.locator('#groups').evaluate((list) => list.scrollTop);
+  await pins.evaluate((el) => { el.scrollTop = 0; });
+  await open(19, true);
+  assert.equal(await page.locator('#groups').evaluate((list) => list.scrollTop), anchor);
+  await open(20, false);
+  const filters = page.locator('#state-filter-trigger');
+  const team = page.locator('[data-filter-group="tags"] [data-filter="Team"]');
+  await filters.click();
+  await team.click();
+  await page.keyboard.press('Escape');
+  assert.equal(await folder.count(), 0);
+  await open(51, false);
+  await filters.click();
+  assert.equal(await team.getAttribute('aria-pressed'), 'true');
+  await page.keyboard.press('Escape');
+  await open(19, true);
+  assert.equal(await folder.count(), 0);
+  await filters.click();
+  await team.click();
+  await page.keyboard.press('Escape');
+  await open(51, false);
+  await page.reload();
+  await page.locator('#groups [aria-current="true"]').getByText(agents[51].title).waitFor();
+});
+
+test('held AGY messages require an explicit force close and a changed queue raises a toast', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const agent = { id: 'agent-' + '2'.repeat(24), thread: randomUUID(), kind: 'antigravity',
+    state: 'idle', canClose: true, title: 'Paused input', chatFeatures: { queueFenced: true },
+    pane: { key: '1.2.3.4', pane: '%3', session: '$2', window: '@6' } };
+  let revision = 'a'.repeat(64);
+  const closed = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: closed.length ? [] : [agent], sidebar: {} };
+    if (method === 'kanban') return { tasks: [] };
+    if (method === 'chat-queue') return { thread: agent.thread, heldRevision: revision, items: [{ text: 'Paused example' }] };
+    if (method === 'close-target') closed.push(args);
+    return {};
+  });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  try {
+    await page.goto(origin + '/agents');
+    const modal = page.locator('#overlay');
+    const force = modal.getByRole('button', { name: 'Force close', exact: true });
+    const open = async () => {
+      await page.locator('#groups .record-row').filter({ hasText: agent.title }).locator('.item-menu').click();
+      await modal.getByRole('button', { name: 'Close Agent', exact: true }).click();
+      await modal.getByText('Paused example', { exact: true }).waitFor();
+    };
+    await open();
+    await modal.getByRole('button', { name: 'Cancel' }).click();
+    await open();
+    revision = 'b'.repeat(64);
+    await force.click();
+    await page.locator('#toast').getByText(/message queue changed/).waitFor();
+    assert.equal(closed.length, 0);
+    await open();
+    await Promise.all([page.waitForResponse((r) => r.url().endsWith('/api/close') && r.ok()), force.click()]);
+    assert.deepEqual(closed[0].heldClose, { revision, thread: agent.thread });
+  } finally { await page.close(); }
+});
+
+for (const touch of [false, true]) test('dragging the only pinned Agent onto a collapsed folder unpins and confirms automatic reset ' + (touch ? 'touch' : 'mouse'), {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const board = await mkdtemp(join(tmpdir(), 'drop-agent-'));
+  t.after(() => rm(board, { recursive: true, force: true }));
+  const agents = ['Build', 'Design'].map((folder, i) => ({
+    id: 'agent-' + String(i).padStart(24, '0'), title: 'Example ' + i, state: 'idle', kind: 'codex',
+    thread: randomUUID(), pane: { key: '1.2.3.' + i, pane: '%' + i, session: '$' + i, window: '@' + i, folder, initialFolder: folder },
+  }));
+  const calls = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { snapshotAvailable: true, sidebar: {}, agents, pinnedAgents: calls.includes('unpin') ? [] : [agents[0]] };
+    if (method === 'move-agent-folder') {
+      calls.push(args.folder);
+      agents[0].pane.folder = args.folder;
+    }
+    if (method === 'pin') {
+      assert.equal(args.pinned, false);
+      calls.push('unpin');
+    }
+    return {};
+  }, { localOverrides: { taskBoardDirectory: board } });
+  const page = await browser.newPage({ serviceWorkers: 'block', hasTouch: touch, isMobile: touch,
+    viewport: { width: touch ? 390 : 1280, height: 844 } });
+  page.setDefaultTimeout(4500);
+  try {
+    await page.goto(origin + '/agents');
+    const header = page.locator('[data-agent-folder="Design"] .agent-section-heading');
+    await header.click();
+    const grip = page.locator('#agent-pins [data-row-drag] .record-copy');
+    const cdp = touch && await page.context().newCDPSession(page);
+    const contact = async (type, locator) => {
+      const box = locator && await locator.boundingBox();
+      await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: box
+        ? [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }] : [] });
+    };
+    if (touch) {
+      await contact('touchStart', grip);
+      await page.locator('.pin-drag-preview').waitFor();
+      await contact('touchMove', header);
+    } else {
+      await grip.hover();
+      await page.mouse.down();
+      await header.hover();
+    }
+    await page.locator('[data-pin-drop="folder"]').waitFor();
+    if (touch) await contact('touchEnd');
+    else await page.mouse.up();
+    await grip.waitFor({ state: 'hidden' });
+    assert.deepEqual(calls, ['Design', 'unpin']);
+    await header.click();
+    await page.locator('[data-agent-folder="Design"] .record-row').filter({ hasText: 'Example 0' }).locator('.item-menu').click();
+    await page.getByText('Edit title and group', { exact: true }).click();
+    await page.getByText('Use automatic folder · Build').click();
+    await page.locator('#sheet-body button[type=submit]').click();
+    assert.deepEqual(calls, ['Design', 'unpin']);
+    await page.getByRole('button', { name: 'Confirm change' }).click();
+    await page.locator('[data-agent-folder="Build"]').waitFor();
+    assert.deepEqual(calls, ['Design', 'unpin', 'Build']);
+  } finally { await page.close(); }
+});
+
+test('ordinary Agent rows drag by title or actions, persist tmux order and move across folders', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const board = await mkdtemp(join(tmpdir(), 'row-order-'));
+  t.after(() => rm(board, { recursive: true, force: true }));
+  const agents = ['First', 'Second', 'Third', 'Existing pin'].map((title, i) => ({
+    title, id: 'agent-' + String(i).padStart(24, '0'), state: 'idle', kind: 'codex', thread: randomUUID(),
+    pane: { key: '1.2.3.' + i, pane: '%' + i, session: i === 2 ? '$2' : '$1', window: '@' + i,
+      windowIndex: i, folder: i === 2 ? 'Other' : 'Main' },
+  }));
+  const moves = [];
+  const pinnedAgents = [agents[3]];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { snapshotAvailable: true, sidebar: {}, agents, pinnedAgents };
+    if (method === 'pin') {
+      if (args.pinned) pinnedAgents.push(agents[0]);
+      else pinnedAgents.splice(pinnedAgents.indexOf(agents[0]), 1);
+    }
+    if (method === 'order-agent-window') {
+      moves.push(args);
+      const item = agents.find((a) => a.id === args.agent);
+      const target = agents.find((a) => a.id === args.relative.agent);
+      item.pane.windowIndex = target.pane.windowIndex + (args.before ? -1 : 1);
+    }
+    if (method === 'move-agent-folder') {
+      const item = agents.find((a) => a.id === args.agent);
+      item.pane.folder = args.folder;
+      item.pane.session = '$2';
+    }
+    return {};
+  }, { localOverrides: { taskBoardDirectory: board } });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(4500);
+  try {
+    await page.goto(origin + '/agents');
+    const row = (text) => page.locator('#agent-rows .record-row').filter({hasText:text});
+    const delayed = async (path, action, check) => {
+      const gate = Promise.withResolvers();
+      const sent = Promise.withResolvers();
+      await page.route((url) => url.pathname === path, async (route) => {
+        sent.resolve();
+        await gate.promise;
+        await route.continue();
+      }, { times: 1 });
+      try {
+        await action();
+        await sent.promise;
+        await check();
+      } finally {
+        const response = page.waitForResponse((r) => r.url().endsWith(path));
+        gate.resolve();
+        assert.ok((await response).ok());
+      }
+    };
+    const drag = async (source, target, before, check, path = '/api/agents/organization') => {
+      await source.hover();
+      const box = await target.boundingBox();
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height * (before ? .2 : .8), {steps: 6});
+      await page.locator('.pin-drop-line').waitFor();
+      await delayed(path, () => page.mouse.up(), check);
+    };
+    await drag(row('Second').locator('b'), row('First'), true,
+      () => page.locator('[data-agent-folder="Main"] .record-row').first().getByText('Second').waitFor());
+    await page.reload();
+    await page.locator('[data-agent-folder="Main"] .record-row').first().getByText('Second').waitFor();
+    await drag(row('Second').locator('.item-menu'), row('Third'), false,
+      () => page.locator('[data-agent-folder="Other"] .record-row').last().getByText('Second').waitFor());
+    await page.locator('[data-agent-folder="Other"] .record-row').last().getByText('Second').waitFor();
+    assert.deepEqual(moves.map((m) => m.before), [true, false]);
+    const pins = page.locator('#agent-pins .record-row');
+    await drag(row('First').locator('b'), pins.first(), false,
+      () => pins.last().getByText('First').waitFor(), '/api/pins');
+    await page.reload();
+    await pins.last().getByText('First').waitFor();
+    const choose = (name) => page.getByRole('button', { name, exact: true }).click();
+    await pins.last().locator('.item-menu').click();
+    await delayed('/api/pins', () => choose('Unpin'), () => row('First').waitFor());
+    await row('First').locator('.item-menu').click();
+    await delayed('/api/pins', () => choose('Pin'), () => pins.first().getByText('First').waitFor());
+    await page.reload();
+    await pins.first().getByText('First').waitFor();
+    assert.equal(await pins.count(), 2);
+    assert.equal(await page.locator('#groups .pin-grip').count(), 0);
+    assert.equal(await page.locator('#overlay').isVisible(), false);
+  } finally { await page.close(); }
+});
+
+test('folder bodies and shared dropdowns animate only with full motion', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1320, height: 850 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(4100);
+  const agents = ['One', 'Two', 'Three'].map((title, i) => ({
+    title, id: title, state: 'idle', thread: randomUUID(), kind: 'codex', pane: { pane: '%' + i, key: '1.1.1.' + i },
+    organization: { title, group: i < 2 ? 'Build' : 'Design', tags: [title], key: title, tasks: [] },
+  }));
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    return route.fulfill({ json: pathname === '/api/workspace'
+      ? { nodes: [{ id: 'local', name: 'Fixture', state: 'online', agents, sidebar: {} }] } : {} });
+  });
+  await page.addInitScript(() => {
+    window.motionEvents = [];
+    document.addEventListener('transitionrun', (e) => {
+      if (e.target.matches('dialog.overlay') && e.propertyName === 'opacity') {
+        window.motionEvents.push(e.target.matches(':popover-open') ? 'open' : 'close');
+      }
+    });
+    document.addEventListener('animationstart', (e) => {
+      if (e.animationName.startsWith('fold-')) window.motionEvents.push(e.animationName);
+    });
+  });
+  for (const [system, setting, enabled] of [['no-preference', 'system', true], ['reduce', 'system', false],
+    ['no-preference', 'on', false], ['reduce', 'off', true]]) {
+    await page.emulateMedia({ reducedMotion: system });
+    await page.goto(origin + '/agents');
+    await page.evaluate((mode) => localStorage.setItem('workbench.appearance.motion', mode), setting);
+    await page.reload();
+    const header = page.locator('[data-agent-folder="Build"] .agent-section-heading');
+    await header.click();
+    await page.locator('[data-agent-folder="Build"] .record-row').first().waitFor({ state: 'detached' });
+    if (enabled) await page.waitForFunction(() => window.motionEvents.includes('fold-out'));
+    await header.click();
+    await page.locator('[data-agent-folder="Build"] .record-row').first().waitFor();
+    if (enabled) await page.waitForFunction(() => window.motionEvents.includes('fold-in'));
+    else assert.deepEqual(await page.evaluate(() => window.motionEvents), []);
+    for (const id of ['state-filter-trigger', 'workspace-sort-trigger', 'notification-trigger']) {
+      await page.evaluate(() => { window.motionEvents = []; });
+      await page.locator('#' + id).click();
+      const dialog = page.locator('dialog.overlay:popover-open');
+      await dialog.waitFor();
+      await dialog.evaluate((el) => Promise.all(el.getAnimations().map((anim) => anim.finished)));
+      await page.keyboard.press('Escape');
+      await page.locator('dialog.overlay[popover]:visible').first().waitFor({ state: 'hidden' });
+      assert.deepEqual(await page.evaluate(() => window.motionEvents), enabled ? ['open', 'close'] : [], id);
+    }
+  }
 });

@@ -23,14 +23,14 @@ for candidate in \
 	"$(command -v python 2>/dev/null || true)" \
 	"$(command -v python3 2>/dev/null || true)"; do
 	[ -n "$candidate" ] && [ -x "$candidate" ] || continue
-	if "$candidate" -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
+	if "$candidate" -c 'import sqlite3, sys; raise SystemExit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
 		python_bin=$candidate
 		break
 	fi
 done
 
 [ -n "$python_bin" ] || {
-	echo "tmux-agent-workbench: Python 3.11+ is required for verification" >&2
+	echo "tmux-agent-workbench: Python 3.11+ with SQLite is required for verification" >&2
 	exit 1
 }
 

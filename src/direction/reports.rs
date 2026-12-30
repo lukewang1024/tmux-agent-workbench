@@ -9,6 +9,10 @@ use crate::state_file;
 #[derive(Clone, Deserialize, Serialize)]
 struct Report {
     id: Uuid,
+    #[serde(default)]
+    task_id: Option<u64>,
+    #[serde(default)]
+    recipient: Option<Uuid>,
     direction: String,
     session: String,
     pane: String,
@@ -41,18 +45,23 @@ pub(super) fn pending_for(
         .any(|report| report.thread == Some(thread) || report.pane == pane))
 }
 
-pub fn stage_report(paths: &Paths, server: &ServerIdentity, message: &str) -> Result<(), String> {
+pub fn stage_report(
+    paths: &Paths,
+    server: &ServerIdentity,
+    message: &str,
+    task_id: Option<u64>,
+    recipient: Option<Uuid>,
+) -> Result<(), String> {
     validate_message(message)?;
-    let caller = require_caller(paths, server)?;
+    let caller = require_peer(paths, server)?;
+    caller.thread.ok_or(UNVERIFIED_CALLER_THREAD)?;
     let identity = caller.identity;
-    if !host_owner(&Tmux::new(server.clone()), &identity.session)?.is_empty() {
-        return Err(
-            "this Executor's Owner runs on another machine; record the result on the shared task"
-                .into(),
-        );
-    }
-    if identity.role == Role::DirectionOwner {
-        return Err("only the direction owner can assign, and members report to the owner".into());
+    if let Some(to) = recipient {
+        if Some(to) == caller.thread || Session::by_thread(paths, &caller.snapshot, to).is_none() {
+            return Err("choose another verified Agent thread".into());
+        }
+    } else {
+        return Err("specify the receiving Agent with --to".into());
     }
     let submitted = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -60,6 +69,8 @@ pub fn stage_report(paths: &Paths, server: &ServerIdentity, message: &str) -> Re
         .as_millis() as u64;
     let report = Report {
         id: Uuid::new_v4(),
+        task_id,
+        recipient,
         direction: identity.direction,
         session: identity.session,
         pane: identity.pane,
@@ -71,7 +82,7 @@ pub fn stage_report(paths: &Paths, server: &ServerIdentity, message: &str) -> Re
         finished: false,
     };
     state_file::update(&path(paths, server), |pending: &mut Pending| {
-        pending.insert(report.pane.clone(), report);
+        pending.insert(report.id.to_string(), report);
         Ok(())
     })
 }
@@ -79,7 +90,6 @@ pub fn stage_report(paths: &Paths, server: &ServerIdentity, message: &str) -> Re
 fn ready(paths: &Paths, report: &Report, snapshot: &Snapshot, roles: &[PaneRole]) -> bool {
     let Some(sender) = roles.iter().find(|pane| {
         !pane.dead
-            && !pane.is_expert()
             && pane.pane == report.pane
             && pane.session == report.session
             && pane.direction == report.direction
@@ -106,6 +116,11 @@ fn owner_thread(
     snapshot: &Snapshot,
     roles: &[PaneRole],
 ) -> Option<Uuid> {
+    if let Some(to) = report.recipient {
+        return Session::by_thread(paths, snapshot, to)
+            .filter(|session| !session.agent.needs_hook_review())
+            .map(|s| s.thread);
+    }
     let mut owners = roles.iter().filter(|pane| {
         !pane.dead
             && pane.is_expert()
@@ -196,16 +211,12 @@ impl Delivery {
             return Ok(());
         };
         let result = state_file::update(&path, |saved: &mut Pending| {
-            if saved
-                .get(&pending.pane)
-                .is_some_and(|report| report.id == pending.id)
-            {
-                let direction =
-                    Some(Uuid::parse_str(&pending.direction).map_err(|error| error.to_string())?);
+            if saved.values().any(|entry| entry.id == pending.id) {
+                let direction = Uuid::parse_str(&pending.direction).ok();
                 Envelope::new(
                     pending.id,
                     Sender {
-                        role: SenderRole::Executor,
+                        role: SenderRole::Agent,
                         title: pending.title.clone(),
                         address: Address {
                             direction,
@@ -215,16 +226,19 @@ impl Delivery {
                         pane: Some(pending.pane.clone()),
                     },
                     Address {
-                        direction,
+                        direction: direction.filter(|_| pending.recipient.is_none()),
                         thread: Some(thread),
                         node: None,
                     },
                     Content::DirectionReported,
-                    pending.message.clone(),
+                    pending.task_id.map_or_else(
+                        || pending.message.clone(),
+                        |id| format!("#{id} {}", pending.message),
+                    ),
                     None,
                 )
                 .queue(paths, server, thread)?;
-                saved.remove(&pending.pane);
+                saved.retain(|_, entry| entry.id != pending.id);
             }
             Ok(())
         });

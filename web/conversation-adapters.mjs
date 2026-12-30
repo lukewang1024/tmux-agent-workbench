@@ -1,7 +1,7 @@
 import { Failure } from './state.mjs';
 import { border, claude, frame, opencode, pi, stripStyle, trae, traeBorders, traeFooter, traeTop } from './terminal-composer.mjs';
 import { acpWorkbenchSession } from './acp-workbench-session.mjs';
-import { antigravitySession } from './antigravity-session.mjs';
+import { antigravitySession, readAntigravityImage } from './antigravity-session.mjs';
 import { openCodeSessionAdapter, openCodeSettings } from './opencode-session.mjs';
 import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
 
@@ -90,11 +90,11 @@ function imageDraft(screen, prompt) {
   return [...value.matchAll(/\[Image #(\d+)\]/gu)].length;
 }
 
-function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls, slash,
+function terminal(read, { steering, cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls, slash,
   ownedImageDraft, inputBlock, runningComposer, send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
   operations = {}, features = {} } = {}) {
   return Object.freeze({
-    mode: 'terminal', history, session, cursorProbe, permissions, controls,
+    mode: 'terminal', history, session, cursorProbe, ...(steering && { steering }), permissions, controls,
     features: Object.freeze({ ...((imagePrompt || imageCount) && { images: true }), ...(permissions && { permission: true }),
       ...(controls?.changeModel && { model: true }), ...(controls?.changeSpeed && { speed: true }), ...features }),
     operations: Object.freeze({ ...(permissions && { capabilities: 'terminalCapabilities', changePermission: 'changeTerminalPermission' }), ...operations }),
@@ -403,9 +403,10 @@ function claudeStatus(screen) {
   const rendered = screenRows(screen);
   const rows = rendered.slice(0, screen.cursor);
   const announcement = rows.findLast((line) => /^\s*⎿\s*(?:Set model to|Kept model as)\b/.test(line));
-  const header = rows.findLast((line) => /^\s*▝\S+\s{2,}.+? · /.test(line));
+  const headers = /^\s*(?:▝\S+|▐▛[█▛]+)\s{2,}(.+?) · /u;
+  const header = rows.findLast((line) => headers.test(line));
   const source = announcement?.replace(/^\s*⎿\s*(?:Set model to|Kept model as)\s+/, '')
-    || header?.trim().replace(/^▝\S+\s{2,}/, '').split(' · ', 1)[0];
+    || header?.match(headers)?.[1];
   const model = source?.split(/\s+(?:for this session only|with (?:low|medium|high|xhigh|max) effort)\b/)[0]
     .replace(/ \(default\)$/i, '').trim();
   const changedEffort = rows.findLast((line) => /^\s*⎿\s*Set effort level to (?:low|medium|high|xhigh|max)\b/.test(line));
@@ -483,7 +484,7 @@ const claudeControls = Object.freeze({
     });
   },
 });
-const traeAdapter = terminal(trae, { history: 'trae', ownedImageDraft: traeImageDraft,
+const traeAdapter = terminal(trae, { history: 'trae', steering: 'traex', ownedImageDraft: traeImageDraft,
   slash: (screen, command) => command === '/model' && traeModelArguments(screen) || terminalSlash(screen, command),
   inputBlock: (screen) => traeSignIn.test(screenRows({ text: screen.joinedText ?? screen.text }).join('\n')) ? 'trae_sign_in' : null,
   imageCount: (screen) => {
@@ -494,7 +495,7 @@ const traeAdapter = terminal(trae, { history: 'trae', ownedImageDraft: traeImage
   features: { interrupt: true }, operations: { changeSettings: 'changeTerminalSettings', interrupt: 'interruptTraeTurn',
     chatQueue: 'readTraeChatQueue' } });
 const codex = Object.freeze({
-  mode: 'native', history: 'codex', hookThread: true,
+  mode: 'native', history: 'codex', steering: 'codex', hookThread: true,
   features: Object.freeze({ images: true, model: true, permission: true, speed: true,
     commands: true, skills: true, queue: true, goal: true, interrupt: true, sendWhileWorking: true }),
   operations: Object.freeze({
@@ -510,7 +511,7 @@ const acpOperations = Object.freeze({ changeSettings: 'changeLocalSessionSetting
 const acpSend = (node, entry, prompt) => node.deliverLocalSessionPrompt(entry, prompt);
 const acpSettings = (node, entry, summary) => node.localConversationSettings(entry, summary);
 const antigravity = Object.freeze({
-  ...antigravitySession,
+  ...antigravitySession, steering: 'agy-acp',
   session: Object.freeze({
     async discover(agent, env) {
       return await acpWorkbenchSession.discover(agent) || antigravitySession.session.discover(agent, env);
@@ -520,14 +521,15 @@ const antigravity = Object.freeze({
       if (features) return { ...features, interruptRequiresTurn: source.features?.interruptRequiresTurn === true };
     },
     page: (source, before) => source.socket || source.acpArchive ? acpWorkbenchSession.page(source, before) : antigravitySession.session.page(source, before),
-    image: acpWorkbenchSession.image,
+    image: (source, message, index) => source.socket || source.acpArchive
+      ? acpWorkbenchSession.image(source, message, index) : readAntigravityImage(source, message, index),
   }),
   controls: Object.freeze({ ...antigravitySession.controls,
     observe: (node, entry, summary, screen) => node.agentHistories.get(entry)?.socket
       ? acpSettings(node, entry, summary) : antigravitySession.controls.observe(node, entry, summary, screen) }),
   send: acpSend,
-  operations: acpOperations,
-  terminalOperations: antigravitySession.operations,
+  operations: Object.freeze({ ...acpOperations, previewFile: 'readConversationFile' }),
+  terminalOperations: Object.freeze({ ...antigravitySession.operations, previewFile: 'readConversationFile' }),
 });
 const adapters = new Map([
   ['codex', codex],
@@ -540,14 +542,32 @@ const adapters = new Map([
     }), ...openCodeSessionAdapter.history },
     imageCount: openCodeSessionAdapter.imageCount,
     controls: { observe: (node, entry, _summary, screen) => openCodeSettings(node.agentHistories.get(entry), screen) } })],
-  ['pi', terminal(pi, { session: piHistoryAdapter, features: { model: true, permission: true, images: true },
+  ['pi', terminal(pi, { steering: 'pi-session', session: piHistoryAdapter, features: { model: true, permission: true, images: true },
     controls: { read: piStatus, profile: (node, entry) => piProfile(node.agentProcesses.get(entry)?.pid, node.env),
       observe: (node, entry, summary) => node.localConversationSettings(entry, summary, { id: 'cli', mode: 'default', labelKey: 'launchCliDefaultPermission' }) },
     send: (node, entry, prompt) => node.deliverLocalSessionPrompt(entry, prompt),
-    operations: { changeSettings: 'changeLocalSessionSettings' } })],
+    operations: { changeSettings: 'changeLocalSessionSettings', interrupt: 'interruptLocalSession' } })],
   ['dsh', terminal(() => null, { session: acpWorkbenchSession, features: { model: true },
     controls: { observe: acpSettings }, send: acpSend, operations: acpOperations })],
   ['antigravity', antigravity],
 ]);
+
+// The browser supplies a target and a decision only. Never accept a command,
+// package spec, script, working directory or executable path from a client.
+const lifecycle = Object.freeze({
+  codex: { command: 'codex', status: ['login', 'status'], login: ['login', '--device-auth'], startupUpdate: true },
+  claude: { command: 'claude', status: ['auth', 'status', '--json'], login: ['auth', 'login', '--claudeai'], update: 'update' },
+  antigravity: { command: 'agy', status: ['login', '--status'], login: ['login', '--no-browser'], update: 'update' },
+  opencode: { command: 'opencode', status: ['auth', 'list', '--pure'], update: 'upgrade' },
+  trae: { command: 'traex', status: ['login', 'status'], login: ['login', '--sso-device'], update: 'update' },
+  pi: { command: 'pi', update: 'update' }, dsh: { command: 'dsh', update: 'managed' },
+});
+
+for (const [kind, spec] of Object.entries(lifecycle)) {
+  if (spec.login) Object.freeze(spec.login);
+  if (spec.status) Object.freeze(spec.status);
+  adapters.set(kind, Object.freeze({ ...adapters.get(kind), lifecycle: Object.freeze(spec) }));
+}
+adapters.set('traex', adapters.get('trae'));
 
 export function conversationAdapter(kind) { return adapters.get(kind); }

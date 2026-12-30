@@ -12,6 +12,19 @@ const githubSections = new Set(['apps', 'collections', 'features', 'marketplace'
 
 // Browser-only rules apply to the domain and all of its subdomains.
 const browserOnlyDomains = ['feishu.cn', 'feishuapp.cn', 'larkoffice.com', 'larksuite.com', 'cloud.bytedance.net'];
+const appLinkClients = new Map([
+  ['applink.feishu.cn', { host: 'applink.feishu.cn', label: 'openInFeishu' }],
+  ['applink.larkoffice.com', { host: 'applink.feishu.cn', label: 'openInFeishu' }],
+  ['applink.larksuite.com', { host: 'applink.larksuite.com', label: 'openInLark' }],
+]);
+const appLinkPaths = new Set([
+  '/client/calendar/open',
+  '/client/chat/chatter/add_by_link',
+  '/client/chat/open',
+  '/client/message/link/open',
+  '/client/op/open',
+  '/client/web_url/open',
+]);
 const previewAllowlist = new Map([
   [githubOrigin, githubSource],
   [githubDocsOrigin, githubDocsSource],
@@ -20,6 +33,34 @@ const previewAllowlist = new Map([
   [androidMirror, androidSource],
   ...readerOrigins.map((origin) => [origin, readerSource]),
 ]);
+
+function secureWebViewURL(value) {
+  if (!value || !/^https:\/\/[^/?#]/i.test(value) || /[\\\x00-\x20\x7f]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+export function appLinkClient(href) {
+  if (typeof href !== 'string' || /[\\\x00-\x20\x7f]|%(?:[01][\da-f]|7f)|%(?![\da-f]{2})/i.test(href)) return null;
+  const match = /^https:\/\/([^/?#]+)(\/[^?#]*)([?#].*)?$/i.exec(href);
+  if (!match) return null;
+  const [, host, path, suffix = ''] = match;
+  const client = appLinkClients.get(host.toLowerCase());
+  if (!client || !appLinkPaths.has(path)) return null;
+  const { searchParams } = new URL(href);
+  // The landing page selects a different protocol for branded clients.
+  if (searchParams.has('brand_t') || searchParams.getAll('lk_unique').includes('true')) return null;
+  if (path === '/client/web_url/open') {
+    const urls = searchParams.getAll('url');
+    if (urls.length !== 1 || !secureWebViewURL(urls[0])) return null;
+  }
+  // Match the official launcher's regional host and keep the original encoding.
+  return { href: 'lark://' + client.host + path + suffix, label: client.label };
+}
 
 export function linkPreviewSource(url, mode = 'balanced') {
   if (mode === 'browser' || url.username || url.password || !['https:', 'http:'].includes(url.protocol)) return null;

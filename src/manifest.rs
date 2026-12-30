@@ -1,7 +1,8 @@
-use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -111,6 +112,7 @@ pub enum Matcher {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Classification {
+    pub background_tasks: u64,
     pub state: BaseState,
     pub reason_category: Option<String>,
     pub rule_id: Option<String>,
@@ -190,10 +192,14 @@ impl Manifest {
     }
 
     pub fn classify(&self, content: &str, title: &str) -> Classification {
+        let status = OnceCell::new();
         for rule in &self.rules {
-            let region = extract_region(content, title, &rule.region);
-            if matcher_matches(&rule.matcher, &region) {
+            let region = extract_region(content, title, &rule.region, &status);
+            if matcher_matches(&rule.matcher, region)
+                && (rule.id != "agy-idle-background" || valid_agy_background(region))
+            {
                 return Classification {
+                    background_tasks: background_tasks(&rule.id, region),
                     state: rule.state.unwrap_or(match rule.visible {
                         Visibility::Idle => BaseState::Idle,
                         Visibility::Blocker => BaseState::Blocked,
@@ -214,6 +220,7 @@ impl Manifest {
             }
         }
         Classification {
+            background_tasks: 0,
             state: BaseState::Unknown,
             reason_category: None,
             rule_id: None,
@@ -339,6 +346,18 @@ impl ManifestSet {
         content: &str,
         title: &str,
     ) -> Classification {
+        self.classify_sample(kind, content, title, || {
+            tmux.capture_visible(pane, 16_384).ok()
+        })
+    }
+
+    pub(crate) fn classify_sample(
+        &self,
+        kind: AgentKind,
+        content: &str,
+        title: &str,
+        viewport: impl FnOnce() -> Option<String>,
+    ) -> Classification {
         let manifest = self.get(kind);
         let sampled = manifest.classify(content, title);
         // The startup hook pickers and Antigravity's composer can sit above
@@ -357,7 +376,7 @@ impl ManifestSet {
             AgentKind::Antigravity => sampled.rule_id.is_none(),
             _ => false,
         };
-        if check_viewport && let Ok(visible) = tmux.capture_visible(pane, 16_384) {
+        if check_viewport && let Some(visible) = viewport() {
             let screen = manifest.classify(&visible, title);
             // A previous picker can remain in the scrollback after the live
             // screen clears. Only a visible picker can block sign-in.
@@ -445,15 +464,83 @@ fn validate_regex(rule: &str, value: &str) -> Result<(), ManifestError> {
         })
 }
 
+// Accept counts only after the adapter matched a native idle status region.
+fn background_tasks(rule: &str, content: &str) -> u64 {
+    let suffixes: &[&str] = match rule {
+        "agy-idle-background" => &[" task(s) · /tasks"],
+        "codex-idle-with-background-terminal" => &[
+            " background terminal running",
+            " background terminals running",
+        ],
+        _ => return 0,
+    };
+    content
+        .lines()
+        .rev()
+        .find_map(|line| {
+            suffixes.iter().find_map(|suffix| {
+                let prefix = line.trim().split(" · /ps").next()?.strip_suffix(suffix)?;
+                prefix.split_whitespace().next_back()?.parse().ok()
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn valid_agy_background(content: &str) -> bool {
+    let lines: Vec<_> = content.lines().collect();
+    let Some((index, count)) = lines.iter().enumerate().rev().find_map(|(index, line)| {
+        let count = line
+            .trim_end()
+            .strip_suffix(" task(s) · /tasks")?
+            .rsplit_once(" · ")?
+            .1
+            .parse::<usize>()
+            .ok()?;
+        line.starts_with("? for shortcuts")
+            .then_some((index, count))
+    }) else {
+        return false;
+    };
+    if index < 2 || !lines[index - 1].trim().chars().all(|c| c == '─') {
+        return false;
+    }
+    let visible = lines[..index - 1]
+        .iter()
+        .rev()
+        .take_while(|line| line.starts_with("  ● [") && line.trim_end().ends_with(" running"))
+        .count();
+    visible > 0 && count >= visible
+}
+
+// The daemon classifies many panes on one long-lived scanner thread. Key by
+// the actual pattern so manifest reloads cannot reuse a rule's old matcher.
+// Bound retained patterns across reloads and avoid a lock across IPC threads.
+fn compiled_regex(value: &str) -> Option<Rc<Regex>> {
+    thread_local! {
+        static PATTERNS: RefCell<HashMap<String, Rc<Regex>>> = RefCell::new(HashMap::new());
+    }
+    PATTERNS.with_borrow_mut(|patterns| {
+        if let Some(regex) = patterns.get(value) {
+            return Some(Rc::clone(regex));
+        }
+        let regex = Rc::new(Regex::new(value).ok()?);
+        if patterns.len() >= 256 {
+            patterns.clear();
+        }
+        patterns.insert(value.to_owned(), Rc::clone(&regex));
+        Some(regex)
+    })
+}
+
 fn matcher_matches(matcher: &Matcher, input: &str) -> bool {
     match matcher {
         Matcher::Contains { value } => input.contains(value),
-        Matcher::Regex { value } => Regex::new(value).is_ok_and(|regex| regex.is_match(input)),
+        Matcher::Regex { value } => {
+            compiled_regex(value).is_some_and(|regex| regex.is_match(input))
+        }
         Matcher::LineRegex { value, exclude } => {
-            let exclude = exclude
-                .as_deref()
-                .and_then(|pattern| Regex::new(pattern).ok());
-            Regex::new(value).is_ok_and(|regex| {
+            let exclude = exclude.as_deref().and_then(compiled_regex);
+            compiled_regex(value).is_some_and(|regex| {
                 input.lines().any(|line| {
                     regex.is_match(line)
                         && exclude
@@ -468,9 +555,14 @@ fn matcher_matches(matcher: &Matcher, input: &str) -> bool {
     }
 }
 
-fn extract_region<'a>(content: &'a str, title: &'a str, region: &Region) -> Cow<'a, str> {
-    Cow::Borrowed(match region {
-        Region::CodexStatus => return Cow::Owned(codex_status_content(content)),
+fn extract_region<'a>(
+    content: &'a str,
+    title: &'a str,
+    region: &Region,
+    status: &'a OnceCell<String>,
+) -> &'a str {
+    match region {
+        Region::CodexStatus => status.get_or_init(|| codex_status_content(content)),
         Region::PaneTitle => title,
         Region::WholeRecent => content,
         Region::TopLines => lines_range(content, 0, 30),
@@ -479,7 +571,7 @@ fn extract_region<'a>(content: &'a str, title: &'a str, region: &Region) -> Cow<
         Region::PromptBox => prompt_box(content),
         Region::AfterLastPrompt => after_last_prompt(content),
         Region::AfterLastRule => after_last_horizontal_rule(content),
-    })
+    }
 }
 
 // Keep only the current footer/status area. The composer is a boundary, not

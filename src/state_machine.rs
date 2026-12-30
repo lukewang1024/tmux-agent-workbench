@@ -315,10 +315,13 @@ impl StateMachine {
                     label: observation.label.clone(),
                     thread_name: None,
                     direction_manual_title: None,
+                    sidebar_tags: Vec::new(),
+                    sidebar_subtitle: None,
                     task_progress: None,
                     target: observation.target.clone(),
                     process: Some(observation.process.clone()),
                     base_state: observation.state,
+                    background_tasks: 0,
                     display_state: display_for(observation.state),
                     updated_at_unix_ms: observation.observed_at_ms,
                     state_entered_at_unix_ms: observation.observed_at_ms,
@@ -1041,6 +1044,10 @@ impl StateMachine {
                 .is_some_and(|exited| now_ms.saturating_sub(exited) >= TOMBSTONE_TTL_MS);
             !seen && !expired
         });
+    }
+
+    pub(crate) fn process(&self, instance_id: &str) -> Option<&ProcessFingerprint> {
+        self.agents.get(instance_id)?.snapshot.process.as_ref()
     }
 
     pub fn snapshots(&self) -> Vec<AgentSnapshot> {

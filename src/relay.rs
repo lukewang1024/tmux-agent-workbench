@@ -354,6 +354,8 @@ fn deliver_event<B: NotificationBackend>(
         label: event.agent_label,
         thread_name: None,
         direction_manual_title: None,
+        sidebar_tags: Vec::new(),
+        sidebar_subtitle: None,
         task_progress: None,
         target: TmuxTarget {
             session_id: focus
@@ -376,6 +378,7 @@ fn deliver_event<B: NotificationBackend>(
         } else {
             BaseState::Idle
         },
+        background_tasks: 0,
         display_state: if kind == AttentionKind::Blocked {
             DisplayState::Blocked
         } else {

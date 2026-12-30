@@ -7,13 +7,15 @@ const windowMs = 60_000;
 const maxBuckets = 8192;
 const auditSize = 5 * 1024 * 1024;
 const writes = new Set([
-  'prompt', 'interrupt', 'chat-settings', 'chat-permission', 'chat-command', 'chat-speed',
-  'terminal-mode', 'panes', 'sessions', 'agents', 'subdirections', 'direction-executor-defaults', 'move-agent', 'close', 'attention', 'confirmations',
-  'pins', 'pinned-agent-order', 'pinned-session-order', 'sidebar-sort', 'tasks', 'tasks/sort', 'tasks/pin-order',
+  'cli-lifecycle', 'acp-decision', 'choose-picker', 'prompt', 'steer-prompt', 'queue-prompt', 'hold-queued-prompt', 'resume-queued-prompt', 'remove-queued-prompt', 'interrupt', 'chat-settings',
+  'chat-permission', 'chat-command', 'chat-speed', 'codex-update',
+  'terminal-mode', 'panes', 'sessions', 'agents', 'subdirections', 'direction-executor-defaults', 'move-agent', 'close', 'executor-close-review', 'attention', 'confirmations',
+  'direction-cli-defaults', 'pins', 'pinned-agent-order', 'pinned-session-order', 'sidebar-sort', 'tasks', 'tasks/sort', 'tasks/pin-order',
   'usage', 'file-preview', 'file-download', 'push', 'logout', 'favorites', 'favorites/pin',
   'passkeys', 'passkeys/invitations', 'passkeys/access', 'branding',
 ]);
-const reads = new Set(['history-image', 'history-tool-result', 'history-skill', 'passkeys', 'branding', 'favorites', 'direction-executor-defaults']);
+const reads = new Set(['history-image', 'history-tool-result', 'history-skill', 'passkeys', 'branding', 'favorites',
+  'direction-cli-defaults', 'direction-executor-defaults']);
 
 export function auditRoute(path, method) {
   if (path === '/node/enroll' && method === 'POST') return 'node.enroll';
@@ -48,7 +50,7 @@ const conversationReads = new Set(['history', 'chat-settings', 'chat-queue', 'co
 const previewReads = new Set(['history-image', 'history-tool-result', 'history-skill',
   'android-doc', 'reader-source', 'github-markdown']);
 const previewPosts = new Set(['file-preview', 'file-download']);
-const knownReads = new Set(['branding', 'passkeys', 'agent-launch-options', 'direction-executor-defaults', 'agent-tasks',
+const knownReads = new Set(['branding', 'passkeys', 'agent-launch-options', 'direction-cli-defaults', 'direction-executor-defaults', 'agent-tasks',
   'usage', 'tasks', 'kanban', 'kanban/index', 'chat-capabilities', 'favorites']);
 
 export function browserRequestPolicy(path, method, asset) {

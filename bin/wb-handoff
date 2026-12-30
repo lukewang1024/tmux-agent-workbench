@@ -249,6 +249,12 @@ launch_target()
     exec "$command" "$prompt_file"
   fi
 
+  case "$adapter:$permissions" in
+    codex:|trae:|traex:)
+      mode=$("$self" agent-permission --plain)
+      case $mode in yolo) permissions=bypass ;; ask|auto) permissions=$mode ;; esac
+      ;;
+  esac
   prompt=$(cat "$prompt_file" && printf '.')
   prompt=${prompt%.}
   case $adapter in
@@ -256,6 +262,7 @@ launch_target()
       command -v codex >/dev/null 2>&1 || { echo "tmux-agent-workbench agent handoff: codex not found" >&2; exit 127; }
       set -- codex
       [ "$permissions" = bypass ] && set -- "$@" --yolo
+      [ "$permissions" = ask ] && set -- "$@" --sandbox workspace-write --ask-for-approval on-request -c 'approvals_reviewer="user"'
       [ "$permissions" = auto ] && set -- "$@" --approve-for-me
       [ -n "$model" ] && set -- "$@" --model "$model"
       [ -n "$effort" ] && set -- "$@" -c "model_reasoning_effort=\"$effort\""
@@ -277,6 +284,7 @@ launch_target()
       else echo "tmux-agent-workbench agent handoff: TraeCode CLI not found (tried traex, trae-agent, traecli)" >&2; exit 127
       fi
       set -- "$trae_command"
+      [ "$permissions" = ask ] && set -- "$@" --permission-mode default
       [ "$permissions" = bypass ] && set -- "$@" --dangerously-bypass-approvals-and-sandbox
       [ "$permissions" = auto ] && set -- "$@" --permission-mode auto
       [ -n "$model" ] && set -- "$@" --model "$model"

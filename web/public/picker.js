@@ -29,6 +29,7 @@ export function mountPicker(dialog, { root, choice }) {
     }
     trigger.onclick = () => {
       if (sheet.isOpen) return;
+      dialog.toggleAttribute('data-match-anchor', Boolean(trigger.closest('form, .workspace-form, .pane-form')));
       title.textContent = label;
       list.replaceChildren();
       let group;
@@ -45,7 +46,17 @@ export function mountPicker(dialog, { root, choice }) {
         row.disabled = Boolean(option.disabled);
         row.toggleAttribute('data-wrap', wrap);
         row.setAttribute('aria-current', String(option.value === trigger.value));
-        list.append(row);
+        if (option.info) {
+          const info = make('button', 'picker-info');
+          info.type = 'button';
+          info.setAttribute('aria-label', option.label + ' · ' + option.info);
+          info.dataset.tooltip = option.info;
+          info.dataset.tooltipTouch = '';
+          info.append(make('span', '', 'i'));
+          const group = make('div', 'picker-option-with-info');
+          group.append(row, info);
+          list.append(group);
+        } else list.append(row);
       }
       sheet.open({ anchor: trigger, trigger, menu: true, adaptive: true });
     };

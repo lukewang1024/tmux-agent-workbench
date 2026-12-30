@@ -1,3 +1,4 @@
+import { Queries, policies } from './queries.mjs';
 import { Failure } from './state.mjs';
 
 const unknownOperation = 'Unknown node operation.';
@@ -24,34 +25,25 @@ export function coreSnapshot(stdout, requireSessions = true) {
 }
 
 export class CoreCapabilities {
-  #probes = new Map();
   #legacySidebarUntil = 0;
 
-  constructor(run) { this.run = run; }
+  constructor(run, queries = new Queries()) { this.run = run; this.queries = queries; }
 
   async supports(args, options) {
     return (await this.supportStatus(args, options)) === true;
   }
 
   invalidate(args) {
-    this.#probes.delete(args.join(' '));
+    this.queries.invalidate('capability', args.join(' '));
   }
 
   supportStatus(args, options) {
     const command = args.join(' ');
-    const cached = this.#probes.get(command);
-    if (cached?.until > Date.now()) return cached.task;
     const usage = new RegExp('^[ \\t]*Usage: .* ' + command + '(?:\\s|$)', 'm');
-    const task = this.run([...args, '--help'], options).then(
+    return this.queries.read('capability', command, () => this.run([...args, '--help'], options).then(
       (help) => usage.test(help) ? true : null,
       (error) => unknownCoreCommand(error) ? false : null,
-    );
-    const probe = { task, until: Date.now() + 30_000 };
-    this.#probes.set(command, probe);
-    void task.then((status) => {
-      if (status === null) probe.until = Date.now() + 1_000;
-    });
-    return task;
+    ));
   }
 
   async snapshot(args, hidden) {
@@ -60,7 +52,7 @@ export class CoreCapabilities {
         return coreSnapshot(await this.run([...args, '--sidebar', ...hidden.flatMap((state) => ['--hide-state', state])]));
       } catch (error) {
         if (!/(?:unexpected|unknown) argument '--sidebar'/.test(error.stderr || '')) throw error;
-        this.#legacySidebarUntil = Date.now() + 30_000;
+        this.#legacySidebarUntil = Date.now() + policies.capability.ttl;
       }
     }
     return coreSnapshot(await this.run(args));

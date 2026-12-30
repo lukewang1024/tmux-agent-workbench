@@ -37,7 +37,7 @@ fn lock_with(path: &Path, acquire: impl FnOnce(&File) -> io::Result<()>) -> Resu
 }
 
 pub(crate) fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
-    match fs::read(path) {
+    match crate::state_db::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(error) => Err(error.to_string()),
@@ -48,9 +48,21 @@ pub(crate) fn update<T: DeserializeOwned + Serialize + Default, R>(
     path: &Path,
     change: impl FnOnce(&mut T) -> Result<R, String>,
 ) -> Result<R, String> {
-    let _lock = lock(&path.with_extension("lock"))?;
+    let guard = lock(&path.with_extension("lock"))?;
+    update_locked(path, &guard, change)
+}
+
+pub(crate) fn update_locked<T: DeserializeOwned + Serialize + Default, R>(
+    path: &Path,
+    _guard: &File,
+    change: impl FnOnce(&mut T) -> Result<R, String>,
+) -> Result<R, String> {
     let mut state = read(path)?;
     let result = change(&mut state)?;
+    let bytes = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
+    if crate::state_db::save(path, &bytes).map_err(|e| e.to_string())? {
+        return Ok(result);
+    }
     let directory = path.parent().ok_or("state directory unavailable")?;
     let temporary = directory.join(format!(".{}.tmp", Uuid::new_v4()));
     let save = (|| -> io::Result<()> {
@@ -59,7 +71,7 @@ pub(crate) fn update<T: DeserializeOwned + Serialize + Default, R>(
             .write(true)
             .mode(0o600)
             .open(&temporary)?;
-        serde_json::to_writer(&mut file, &state)?;
+        file.write_all(&bytes)?;
         file.flush()?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;

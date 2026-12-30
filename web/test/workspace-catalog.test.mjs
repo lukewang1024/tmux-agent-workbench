@@ -14,7 +14,7 @@ import { nodeProtocol } from '../connector.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
-import { WorkspaceCatalog } from '../workspace-catalog.mjs';
+import { WorkspaceCatalog, browserCatalog } from '../workspace-catalog.mjs';
 
 const catalog = (title) => ({ snapshotAvailable: true, agents: [{ id: title, title }] });
 const withScope = (...ids) => () => (id) => ids.includes(id);
@@ -82,6 +82,62 @@ test('catalog single-flights clients per node and filter, keeping a bounded stal
   slow.resolve(catalog('peer-late'));
 });
 
+test('a progressive catalog publishes local changes without waiting for peers and rechecks access after roster work', async () => {
+  const held = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let calls = 0;
+  const local = { request: () => catalog('local-' + ++calls) };
+  const peer = { request: () => { started.resolve(); return held.promise; } };
+  const service = new WorkspaceCatalog({
+    inventory: () => ['local', 'peer'].map((id) => ({ id, state: 'online' })),
+    lookup: (id) => id === 'local' ? local : peer, pinnedOrders: () => ({}), wait: 2000,
+  });
+  const both = withScope('local', 'peer');
+  const read = () => service.read([], both, { progressive: true });
+  let visible = true;
+  const constrained = service.read([], () => (id) => id === 'local' || visible, { progressive: true, ready: ready.promise });
+  try {
+    await started.promise;
+    const first = await Promise.race([read(), delay(500, null, { ref: false })]);
+    assert.equal(first?.nodes[0].agents[0].id, 'local-1');
+    assert.equal(first.pending, true);
+    assert.equal(first.nodes[1].snapshotAvailable, false);
+    visible = false;
+    ready.resolve();
+    assert.deepEqual(await constrained, { nodes: [first.nodes[0]] });
+    service.invalidate('local');
+    const changed = await read();
+    assert.equal(changed.nodes[0].agents[0].id, 'local-2');
+    assert.equal(changed.pending, true);
+  } finally {
+    ready.resolve();
+    held.resolve(catalog('late'));
+  }
+  await delay(0);
+  const final = await read();
+  assert.equal(final.pending, undefined);
+  assert.equal(final.nodes[1].agents[0].id, 'late');
+  assert.equal(calls, 2);
+});
+
+test('browser validators ignore only terminal cursor motion and still expose pending, stale and grant changes', () => {
+  const pane = { key: '1.2.3.4', pane: '%3', x: 8, y: 11, inMode: false };
+  const node = { ...catalog('agent'), id: 'local', terminals: [{ pane }] };
+  const first = browserCatalog({ nodes: [node] });
+  assert.deepEqual(JSON.parse(first.body).nodes[0].terminals[0].pane, { key: pane.key, pane: pane.pane, inMode: false });
+  pane.x++;
+  const same = browserCatalog({ nodes: [node], pending: true }, first.tag);
+  assert.equal(same.pending, true);
+  assert.equal(same.body, null);
+  for (const changed of [{ nodes: [] }, { nodes: [{ ...node, catalogStale: true }] },
+    { nodes: [node], directionAssignments: [{ revision: 2 }] }, { nodes: [{ ...node, executorExits: [{}] }] }]) {
+    assert.ok(browserCatalog(changed, first.tag).body);
+  }
+  pane.inMode = true;
+  assert.ok(browserCatalog({ nodes: [node] }, first.tag).body);
+});
+
 test('a failed or invalidated catalog read makes even a recent snapshot stale until renewed', async () => {
   let now = 1000;
   let reply = () => catalog('initial');
@@ -105,6 +161,46 @@ test('a failed or invalidated catalog read makes even a recent snapshot stale un
   assert.equal(afterWrite.agents[0].title, 'renewed');
   assert.equal(afterWrite.catalogStale, true);
   held.resolve(catalog('after write'));
+});
+
+test('an old response cannot carry an Agent across a connector or access change', async () => {
+  let now = 1000;
+  let online = true;
+  let authorized = true;
+  let reply = catalog('First instance');
+  const previous = { request: () => reply };
+  let machine = previous;
+  const service = new WorkspaceCatalog({
+    inventory: () => [{ id: 'peer', state: online ? 'online' : 'offline' }],
+    lookup: () => online ? machine : null, pinnedOrders: () => ({}), wait: 15, now: () => now,
+  });
+  const read = () => service.read([], () => () => authorized);
+  assert.equal((await read()).nodes[0].agents[0].id, 'First instance');
+
+  now += 6000;
+  const pending = Promise.withResolvers();
+  reply = pending.promise;
+  const stale = await read();
+  assert.equal(stale.nodes[0].catalogStale, true);
+  assert.equal(stale.nodes[0].agents[0].id, 'First instance');
+
+  online = false;
+  service.forget('peer', previous);
+  assert.deepEqual((await read()).nodes, [{ id: 'peer', state: 'offline' }]);
+  const reconnect = Promise.withResolvers();
+  machine = { request: () => reconnect.promise };
+  online = true;
+  const checking = read();
+  authorized = false;
+  pending.resolve(catalog('Old reply'));
+  assert.deepEqual((await checking).nodes, []);
+  authorized = true;
+  assert.deepEqual((await read()).nodes, [{ id: 'peer', state: 'online', snapshotAvailable: false }]);
+  reconnect.resolve(catalog('New instance'));
+  await delay(0);
+  const [fresh] = (await read()).nodes;
+  assert.equal(fresh.agents[0].id, 'New instance');
+  assert.equal(fresh.catalogStale, undefined);
 });
 
 test('a tmux Session leaves the catalog when its last user pane exits', async (t) => {
@@ -244,13 +340,39 @@ async function fixture(t, request, { loopback = false, kanbanCall, directionAssi
     await once(socket, 'open');
     return socket;
   };
-  const call = (path, actor = 'owner', body) => fetch('http://127.0.0.1:' + port + path, {
-    headers: { Cookie: cookies[actor], ...(body && { Origin: origin, 'Content-Type': 'application/json' }) },
+  const call = (path, actor = 'owner', body, headers) => fetch('http://127.0.0.1:' + port + path, {
+    headers: { Cookie: cookies[actor], ...(body && { Origin: origin, 'Content-Type': 'application/json' }), ...headers },
     ...(body && { method: 'POST', body: JSON.stringify(body) }),
   });
   const workspace = (actor, query = '') => call('/api/workspace' + query, actor);
   return { store, connect, workspace, call, browserOrigin: 'http://localhost:' + port };
 }
+
+test('workspace validators apply only after fresh access checks and retain the legacy representation', async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', x: 4, y: 9 };
+  const local = { ...catalog('local'), terminals: [{ pane }] };
+  const { workspace, call } = await fixture(t, () => local);
+  const read = (tag, actor) => call('/api/workspace', actor, null, {
+    'x-workbench-catalog': '1', ...(tag && { 'if-none-match': tag }),
+  });
+  const first = await read();
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('cache-control'), 'no-store');
+  const tag = first.headers.get('etag');
+  assert.ok(tag);
+  assert.equal((await first.json()).nodes[0].terminals[0].pane.x, undefined);
+  assert.equal((await read(tag)).status, 304);
+  const legacy = await workspace('owner');
+  assert.equal((await legacy.json()).nodes[0].terminals[0].pane.x, 4);
+  const changed = await read(tag, 'viewer');
+  assert.equal(changed.status, 200);
+  assert.deepEqual((await changed.json()).nodes.map(({ id }) => id), ['peer']);
+  const denied = await call('/api/workspace', 'owner', null, {
+    Cookie: '', 'x-workbench-catalog': '1', 'if-none-match': tag,
+  });
+  assert.equal(denied.status, 401);
+  await denied.body.cancel();
+});
 
 test('workspace publishes the fast node to two clients while keeping the slow node scoped', async (t) => {
   const hold = Promise.withResolvers();
@@ -314,6 +436,82 @@ test('legacy retained Sessions stay hidden across connector reconnects and viewe
   const [reconnected] = await read('viewer');
   assert.equal(reconnected.state, 'online');
   assert.deepEqual(reconnected.sessions.map(({ id }) => id), ['$3']);
+});
+
+test('Agent dots keep a bounded last known color during catalog delays and distinguish a disconnected peer', {
+  skip: !playwright, timeout: 60_000,
+}, async (t) => {
+  const agent = (title, index, state) => ({
+    id: 'agent-' + index, title, state, kind: 'codex',
+    pane: { key: '1.2.' + index + '.4', pane: '%' + index, session: '$2', window: '@' + index },
+  });
+  const local = agent('Local Agent', 3, 'done');
+  const oldAgents = [agent('Remote working', 4, 'working'), agent('Remote idle', 5, 'idle')];
+  const nextAgent = agent('Replacement Agent', 6, 'blocked');
+  const asCatalog = (agents) => ({ snapshotAvailable: true, agents });
+  const { connect, browserOrigin } = await fixture(t, () => asCatalog([local]), {
+    loopback: true, directionAssignments: async () => [], kanbanCall: async () => ({ deliveries: [] }),
+  });
+  let remoteReply = asCatalog(oldAgents);
+  const peer = await connect(() => remoteReply);
+  const browser = await playwright.chromium.launch({
+    ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(9000);
+  await page.goto(browserOrigin + '/agents');
+  const groups = page.locator('#groups');
+  const row = (item) => groups.locator('.record-row').filter({ hasText: item.title });
+  const badge = (item) => row(item).locator('.record-state');
+  const color = (item) => row(item).locator('.state-dot').evaluate((dot) => getComputedStyle(dot).backgroundColor);
+  const remoteStatus = page.locator('#toast[data-node-status] li').filter({ hasText: 'peer' });
+  await row(oldAgents[0]).waitFor();
+  const colors = await Promise.all([local, ...oldAgents].map(color));
+  assert.equal(new Set(colors).size, 3);
+
+  const firstDelay = Promise.withResolvers();
+  remoteReply = firstDelay.promise;
+  for (const item of oldAgents) {
+    await row(item).locator('.record-state:is([data-tooltip="Snapshot delayed"], [data-tooltip^="Last known status:"])')
+      .waitFor({ timeout: 13_000 });
+  }
+  assert.deepEqual(await Promise.all([local, ...oldAgents].map(color)), colors);
+  assert.equal(await badge(oldAgents[0]).getAttribute('data-tooltip'), 'Last known status: Working');
+  assert.equal(await row(oldAgents[1]).locator('.state-dot').evaluate((dot) => getComputedStyle(dot).outlineStyle), 'dashed');
+  await remoteStatus.getByText('Snapshot delayed', { exact: true }).waitFor();
+  assert.equal(await badge(local).getAttribute('data-tooltip'), 'Done');
+  firstDelay.resolve(asCatalog(oldAgents));
+  remoteReply = asCatalog(oldAgents);
+  await remoteStatus.waitFor({ state: 'detached' });
+  assert.equal(await badge(oldAgents[0]).getAttribute('data-tooltip'), 'Working');
+
+  const secondDelay = Promise.withResolvers();
+  remoteReply = secondDelay.promise;
+  await remoteStatus.getByText('Snapshot delayed', { exact: true }).waitFor({ timeout: 13_000 });
+  await remoteStatus.getByText('Snapshot unavailable', { exact: true }).waitFor({ timeout: 15_000 });
+  assert.equal(await row(oldAgents[0]).count(), 0);
+  assert.equal(await color(local), colors[0]);
+
+  const disconnected = once(peer, 'close');
+  peer.terminate();
+  await disconnected;
+  await remoteStatus.getByText('Offline', { exact: true }).waitFor();
+  const reconnect = Promise.withResolvers();
+  let reconnectedReply = reconnect.promise;
+  await connect(() => reconnectedReply);
+  await remoteStatus.getByText('Snapshot unavailable', { exact: true }).waitFor();
+  secondDelay.resolve(asCatalog(oldAgents));
+  assert.equal(await row(oldAgents[0]).count(), 0);
+  reconnect.resolve(asCatalog([{ ...nextAgent, state: 'unknown' }]));
+  await row(nextAgent).waitFor();
+  await remoteStatus.waitFor({ state: 'detached' });
+  assert.equal(await badge(nextAgent).getAttribute('data-tooltip'), 'Checking');
+  reconnectedReply = asCatalog([nextAgent]);
+  await row(nextAgent).locator('.record-state[data-tooltip="Blocked"]').waitFor();
+  assert.equal(await badge(nextAgent).getAttribute('data-tooltip'), 'Blocked');
+  assert.equal(await badge(nextAgent).getAttribute('data-stale'), null);
+  assert.equal(await row(oldAgents[0]).count(), 0);
 });
 
 test('two browser tabs render the fast directory before a connector replies', {
@@ -521,12 +719,13 @@ test('dragging an Executor retries its card handoff without moving twice', {
     page.setDefaultTimeout(6000);
     await page.route('**/api/workspace*', async (route) => {
       const response = await route.fetch();
+      if (response.status() === 304) return route.fulfill({ response });
       await route.fulfill({ response, json: { ...await response.json(), sharedTasks: true } });
     });
     await page.goto(browserOrigin + '/agents');
     const groups = page.locator('#groups');
     const fromRow = groups.locator('[data-move-session="$3"]').filter({ hasText: source.title });
-    await fromRow.locator('.team-toggle').click();
+    await fromRow.waitFor();
     const row = groups.locator('.agent-row[draggable="true"]').filter({ hasText: executor.title });
     const drop = groups.locator('[data-move-session="$6"]').filter({ hasText: destination.title });
     const accepted = page.waitForResponse((response) =>
@@ -644,10 +843,10 @@ async function dragPairedExecutor(t, task) {
       await page.locator('#groups .group').filter({ hasText: 'Source direction' }).waitFor();
     }
     const source = page.locator('#groups [data-move-node="peer"]').filter({ hasText: 'Source direction' });
-    await source.locator('.team-toggle').click();
+    await source.waitFor();
     const row = page.locator('#groups .agent-row[draggable="true"]').filter({ hasText: executor.title });
     const destination = page.locator('#groups [data-move-node="destination"]').filter({ hasText: 'Remote direction' });
-    await destination.locator('.team-toggle').click();
+    await destination.waitFor();
     const invalid = page.locator('#groups .record-row').filter({ hasText: resident.title });
     const newOwner = page.locator('#groups [data-move-node="peer"][data-move-session="$6"]');
     const machineGroup = (owner) => owner.locator('xpath=ancestor::section[contains(@class, "group")]');
@@ -686,12 +885,13 @@ async function dragPairedExecutor(t, task) {
       assert.deepEqual(body, { task, pane: '%13', session: '$3', node: 'peer' });
     };
     await dropOnOwner(destination);
-    await destination.locator('..').getByText(executor.title, { exact: true }).waitFor();
+    await row.waitFor();
     if (task === null) {
-      await machineGroup(destination).getByText(executor.title, { exact: true }).waitFor();
+      // Machine mode groups peers by physical machine even after a task changes hands.
+      await machineGroup(source).getByText(executor.title, { exact: true }).waitFor();
     }
     assert.equal(commits, 1);
-    await expectMachineCounts(2, 3);
+    await expectMachineCounts(3, 2);
     await dropOnOwner(newOwner);
     await expectMachineCounts(3, 2);
     assert.equal(commits, 2);
@@ -728,4 +928,27 @@ test('a successful Agent close removes only its identity from cached catalogs du
   assert.equal(stale.catalogStale, true);
   assert.deepEqual(stale.agents.map((item) => item.id), [sibling.id]);
   assert.deepEqual(stale.pinnedAgents.map((item) => item.id), [other.id]);
+});
+
+test('progressive polls serve a recent local catalog while refreshing and respect invalidation', async () => {
+  let now = 100;
+  let result = catalog('first');
+  const machine = { request: () => result };
+  const service = new WorkspaceCatalog({
+    inventory: () => [{ id: 'local', state: 'online' }],
+    lookup: () => machine, pinnedOrders: () => ({}), now: () => now,
+  });
+  const read = () => service.read([], withScope('local'), { progressive: true, background: true });
+  assert.equal((await read()).nodes[0].agents[0].title, 'first');
+  now += 100;
+  service.live.requestRefresh('local');
+  const slow = Promise.withResolvers();
+  result = slow.promise;
+  const warm = await read();
+  assert.equal(warm.pending, true);
+  assert.equal(warm.nodes[0].agents[0].title, 'first');
+  service.invalidate('local');
+  result = catalog('after mutation');
+  slow.resolve(catalog('obsolete'));
+  assert.equal((await read()).nodes[0].agents[0].title, 'after mutation');
 });

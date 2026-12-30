@@ -162,7 +162,7 @@ with tempfile.TemporaryDirectory(prefix='wb-team-sidebar-') as root, ExitStack()
         tmux('move-window', '-s', window, '-t', 'b-destination:')
         def team_in_destination():
             rows = screen()
-            return any(line.strip() == 'b-destination' and index + 1 < len(rows)
+            return any(line.strip() == 'Other Agents' and index + 1 < len(rows)
                        and '▾ Team Task' in rows[index + 1]
                        for index, line in enumerate(rows))
 
