@@ -13,11 +13,15 @@ test('changelog compares verified source history and fails closed on unknown rev
   git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
   const commit = async (title) => { await writeFile(join(directory, 'file'), title); git('add', 'file'); git('commit', '-qm', title); return git('rev-parse', 'HEAD'); };
   const first = await commit('Initial'); await commit('Improve layout'); const last = await commit('Fix input');
+  const equivalent = (id) => git('commit-tree', git('rev-parse', id + '^{tree}'), '-m', 'Staged build');
   const history = await createChangelog({ root: directory });
   assert.equal(history.revision, last);
   assert.deepEqual((await history.recent()).map((item) => item.title), ['Initial', 'Improve layout', 'Fix input']);
   assert.deepEqual((await history.compare(first)).map((item) => item.title), ['Improve layout', 'Fix input']);
   assert.deepEqual(await history.compare(last), []);
+  assert.deepEqual(await history.compare(equivalent(last)), []);
+  assert.deepEqual(await history.compare(equivalent(first)), await history.compare(first));
+  assert.equal(await history.compare(await commit('Unrelated contents')), null);
   assert.equal(await history.compare('bad'), null);
   assert.equal(await history.compare('0'.repeat(40)), null);
   await writeFile(join(directory, 'file'), 'uncommitted');

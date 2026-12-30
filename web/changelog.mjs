@@ -58,7 +58,20 @@ export async function createChangelog({ root = sourceRoot, repository } = {}) {
   async function history(previous) {
     if (previous === revision) return [];
     try {
-      if (previous) await git(repo, 'merge-base', '--is-ancestor', previous, revision);
+      if (previous) {
+        try {
+          await git(repo, 'merge-base', '--is-ancestor', previous, revision);
+        } catch {
+          // A staged build may have been squash-merged under a different ID.
+          // Only use a baseline with exactly the same tracked contents.
+          const tree = (await git(repo, 'rev-parse', '--verify', previous + '^{tree}')).trim();
+          const lineage = await git(repo, 'log', '--first-parent', '--max-count=501', '--format=%H %T', revision);
+          const match = lineage.split('\n').find((line) => line.endsWith(' ' + tree));
+          if (!match) return null;
+          previous = match.split(' ')[0];
+          if (previous === revision) return [];
+        }
+      }
       const log = await git(repo, 'log', '--reverse', previous ? '--max-count=501' : '--max-count=12', '--format=%H%x00%s%x00', previous ? previous + '..' + revision : revision);
       const parts = log.split('\0');
       const commits = [];

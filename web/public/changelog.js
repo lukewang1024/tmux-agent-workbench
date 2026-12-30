@@ -41,14 +41,25 @@ export function mountChangelog(dialog, { api, t, revision, canOpen }) {
     if (!valid(revision)) { failed(() => show(from, auto, trigger)); return; }
     if (!from && storageFailed) return failed(() => show(from, auto, trigger));
     try {
-      const result = await api(from ? '/api/changelog?from=' + encodeURIComponent(from) : '/api/changelog?recent');
+      let result = await api(from ? '/api/changelog?from=' + encodeURIComponent(from) : '/api/changelog?recent');
       if (id !== generation || !sheet.isOpen) return;
+      const recent = from && result.revision === revision && result.changes === null;
+      if (recent) {
+        result = await api('/api/changelog?recent');
+        if (id !== generation || !sheet.isOpen) return;
+      }
       if (result.revision !== revision || !Array.isArray(result.changes)) return failed(() => show(from, auto, trigger));
       if (auto && read()?.seen === revision) { sheet.close(); return; }
-      if (!result.changes.length) { message('changelogNone'); return; }
+      if (!result.changes.length) {
+        if (recent) return failed(() => show(from, auto, trigger));
+        if (from && read()?.seen === from) pending = { from, to: revision };
+        if (auto) { sheet.close(); return; }
+        message('changelogNone');
+        return;
+      }
       content.replaceChildren();
       const range = document.createElement('p');
-      range.textContent = !from ? t('changelogRecent') : t('changelogRange', { from: from.slice(0, 8), to: revision.slice(0, 8) });
+      range.textContent = recent ? t('changelogRecentOnly') : !from ? t('changelogRecent') : t('changelogRange', { from: from.slice(0, 8), to: revision.slice(0, 8) });
       const list = document.createElement('ul');
       for (const change of result.changes) {
         if (!valid(change.id) || typeof change.title !== 'string') throw new Error('Invalid change record');
