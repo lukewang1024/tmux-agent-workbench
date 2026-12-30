@@ -4186,6 +4186,10 @@ function paintDecision(host, view, card) {
   return true;
 }
 
+function pickerBlocksInput(view) {
+  return view.pickerBusy || (view.status?.picker && view.status.picker.kind !== 'queued-question');
+}
+
 function paintPicker(view) {
   const host = systemMessageCard(byId('chat-picker'), 'attention');
   if (view?.status?.decision && !view.status.error && !disconnected && accessRole === 'owner' && !active.pane.inMode) {
@@ -4203,7 +4207,8 @@ function paintPicker(view) {
   if (!host.hidden && host.dataset.version === version) return true;
   host.dataset.version = version;
   host.hidden = false;
-  const title = t(card.kind === 'permission' ? 'cliPermission' : card.kind === 'trust' ? 'pickerTrust' : card.kind === 'update' ? 'pickerUpdate' : 'pickerChoice');
+  const queued = card.kind === 'queued-question';
+  const title = queued ? t('codexQueuedQuestions', { count: card.count }) : t(card.kind === 'permission' ? 'cliPermission' : card.kind === 'trust' ? 'pickerTrust' : card.kind === 'update' ? 'pickerUpdate' : 'pickerChoice');
   const heading = make('h2', '', title);
   heading.id = 'chat-picker-heading';
   const label = card.options[card.selected];
@@ -4227,6 +4232,13 @@ function paintPicker(view) {
       }
     }
   };
+  if (queued) {
+    const open = button(t('openCodexQuestion'), 'primary', () => act('open-question'));
+    open.disabled = !writable;
+    actions.append(open);
+    host.replaceChildren(heading, actions);
+    return true;
+  }
   const confirm = (event) => {
     if (!['trust', 'permission'].includes(card.kind)) return act('confirm');
     showSheet(title, [make('p', 'sheet-note', card.cwd),
@@ -4307,7 +4319,8 @@ function paintComposer() {
   const runningAction = steering || Boolean(queueTurnId);
   const queueableAgy = agyQueue && (!draftImages.length || features.queueImages);
   const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'background', 'working'] : ['idle', 'background'] : ['idle', 'done', 'background', 'unknown'];
-  const ready = !hasPicker && !question && !view.transcript.questionMayStillBeActive && !terminalInMode
+  const blocksComposer = hasPicker && (view.status.decision || pickerBlocksInput(view));
+  const ready = !blocksComposer && !question && !view.transcript.questionMayStillBeActive && !terminalInMode
     && (queueableAgy || !inputBlock && (runningAction && !statusError || !agyQueue && writableStates.includes(active.state)
       && (!checksReadiness || (inputReady === true && !statusError))));
   if (stopRequests.get(key)?.delivered && (!(trae || agy) || stopRequests.get(key).finished)
@@ -6900,7 +6913,7 @@ async function send(text = chatInput.value, retry = null, nextTurn = null) {
   if (!retry && !quote && !images.length && features.commands
       && /^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text.trim())) return runSlash(text, view);
 
-  if (view.status?.picker || view.pickerBusy) return;
+  if (pickerBlocksInput(view)) return;
   const { steerTurnId, queueTurnId, deferAgy: deferred, steerIfBusy, nativeAgy } = deliveryRoute(view, features, images, chatState.settings(key).pending);
   if (previous && previous.steerTurnId !== steerTurnId && (previous.steerTurnId || steerTurnId)) {
     toast(t('steerChanged'));

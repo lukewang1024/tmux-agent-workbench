@@ -679,6 +679,8 @@
     "traeDraftInTerminal": "TraeX 终端里有草稿，可能是停止后恢复的文字。请在终端保存或清除，再发送聊天草稿。",
     "pickerTrust": "是否信任此目录？",
     "pickerUpdate": "命令行工具更新",
+    "codexQueuedQuestions": "待回答的问题 · {count}",
+    "openCodexQuestion": "查看问题",
     "pickerChoice": "请选择",
     "pickerToggle": "切换选中",
     "pickerConfirm": "确认选择",

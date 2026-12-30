@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { stripStyle } from './terminal-composer.mjs';
-import { codexUpdatePrompt } from './codex.mjs';
+import { codexComposer, codexUpdatePrompt } from './codex.mjs';
 
 // Only recognize a foreground picker with a known footer. Never interpret a
 // quoted command, an auth chooser, or an arbitrary transcript as instructions.
@@ -14,7 +14,24 @@ const trust = /do you trust (?:the (?:contents|files) (?:of|in) )?(?:this|the) (
 const choice = /^([›❯>])?\s*(?:(\d{1,2})[.)]\s+)?(.+)$/u;
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+// A collapsed Codex question lives immediately above the active composer.
+// Opening it is a separate action and must never submit the selected answer.
+function queuedQuestion(screen) {
+  if (!screen.bracketed || screen.previewFocused || screen.x !== 2 || codexComposer(screen) !== '') return;
+  const rows = screen.text.split('\n').map((row) => stripStyle(row).trimEnd());
+  const end = screen.cursor;
+  if (rows.findLastIndex(Boolean) - end > 8) return;
+  const start = rows.findLastIndex((row, i) => i < end && /^[•●]\s+Queued follow-up inputs$/u.test(row.trim()));
+  if (start < 0 || end - start > 7) return;
+  const count = rows[start + 1]?.trim().match(/^\?\s+([1-9]\d?) questions?$/i);
+  if (!count || !/^shift\s*\+\s*(?:←|left) to answer$/i.test(rows[start + 2]?.trim())
+      || rows.slice(start + 3, end).some(Boolean)) return;
+  const guards = [start, start + 1, start + 2, end].map((row) => ({ row, text: rows[row] }));
+  return { screen, guards, kind: 'queued-question', count: Number(count[1]), options: [] };
+}
+
 export function readPicker(kind, screen) {
+  if (kind === 'codex' && screen?.cursorVisible === true) return queuedQuestion(screen);
   if (!screen || screen.cursorVisible !== false || !Object.hasOwn(commands, kind)) return;
   const rows = screen.text.split('\n').map((row) => stripStyle(row).trimEnd());
   const last = rows.findLastIndex(Boolean);
@@ -88,5 +105,6 @@ export function pickerCard(view, entry, identity, cwd, now = Date.now()) {
     screen.tty, screen.x, screen.cursor, screen.cols, screen.height]);
   const group = digest([entry.id, entry.kind, entry.thread, entry.pane.key, identity.pid, identity.proc_start_ticks,
     identity.started_at_ticks, cwd, kind, view.prompt, options, view.descriptions, screen.tty, screen.foreground]);
+  if (kind === 'queued-question') return { kind, count: view.count, options, key, issued: Math.floor(now / 15000) };
   return { kind, options, context, prompt: view.prompt, descriptions: view.descriptions, group, selected, toggle, ...(view.cancel && { cancel: true }), cwd, key, issued: Math.floor(now / 15000) };
 }

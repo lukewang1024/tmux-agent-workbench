@@ -7514,10 +7514,12 @@ for (const mobile of [false, true]) test(`Chat handles a directory decision and 
       id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
     }] } });
     if (pathname === '/api/chat-settings') {
+      if (calls.length === 1) return route.fulfill({ json: { inputReady: true,
+        picker: { kind: 'queued-question', count: 2, options: [], issued: 5, key: 'v1' } } });
       const picker = calls.length === 0
         ? { kind: 'trust', cwd: '/work/example', prompt: '/work/example', context: 'Trust this directory?\n/work/example\n› 1. Yes\n  2. No', selected: 0, options: ['Yes', 'No'] }
-        : { kind: 'choice', cwd: '/work/example', context: 'Which file?\n1. One\n2. Two', selected: calls.length - 1, options: ['One', 'Two'] };
-      return route.fulfill({ json: calls.length >= 3 ? { inputReady: true }
+        : { kind: 'choice', cwd: '/work/example', context: 'Which file?\n1. One\n2. Two', selected: calls.length - 2, options: ['One', 'Two'] };
+      return route.fulfill({ json: calls.length >= 4 ? { inputReady: true }
         : { inputReady: false, inputBlock: 'picker', picker: { ...picker, issued: 5, key: 'v' + calls.length } } });
     }
     if (pathname === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
@@ -7537,11 +7539,14 @@ for (const mobile of [false, true]) test(`Chat handles a directory decision and 
     await page.locator('#overlay').getByText('/work/example').waitFor();
     assert.equal(calls.length, 0);
     await page.locator('#overlay').getByText('Confirm choice').click();
+    await card.getByText('Pending questions · 2').waitFor();
+    assert.equal(calls.length, 1);
+    await card.getByRole('button', { name: 'Review questions' }).click();
     await card.getByText('Confirm · One').waitFor();
     await card.getByRole('button', { name: 'Two', exact: true }).click();
     await card.getByText('Confirm · Two').click();
     await card.waitFor({ state: 'hidden' });
-    assert.deepEqual(calls.map(({ key, action }) => [key, action]), [['v0', 'confirm'], ['v1', 'select'], ['v2', 'confirm']]);
+    assert.deepEqual(calls.map(({ key, action }) => [key, action]), [['v0', 'confirm'], ['v1', 'open-question'], ['v2', 'select'], ['v3', 'confirm']]);
     assert.ok(calls.every(({ thread, pane }) => thread === null && pane === agent.pane.key));
   } finally { await page.close(); }
 });
@@ -7576,7 +7581,8 @@ for (const kind of ['trae', 'codex']) for (const mobile of [false, true]) test(`
         : { messages: [row(6)], before: 6 };
       return route.fulfill({ json: { ...batch, turn } });
     }
-    if (path === '/api/chat-settings') return route.fulfill({ json: { inputReady: true, interruptReady: true, steerReady: true, queueReady: true } });
+    if (path === '/api/chat-settings') return route.fulfill({ json: { inputReady: true, interruptReady: true, steerReady: true, queueReady: true,
+      ...(kind === 'codex' && turn.state === 'running' && { picker: { kind: 'queued-question', count: 1, options: [], issued: 5, key: 'queued' } }) } });
     return route.fulfill({ json: {} });
   });
   const input = page.locator('#chat-input');
@@ -7584,6 +7590,7 @@ for (const kind of ['trae', 'codex']) for (const mobile of [false, true]) test(`
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await page.getByText('history row 2', { exact: true }).waitFor();
+    if (kind === 'codex') await page.locator('#chat-picker').getByText('Pending questions · 1').waitFor();
     await input.fill('adjust current turn');
     const send = page.getByRole('button', { name: 'Steer current turn' });
     await send.waitFor();

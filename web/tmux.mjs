@@ -2990,7 +2990,7 @@ export class LocalNode {
   async choosePicker({ agent, pane, thread, key, issued, action, index }) {
     const stale = () => new Failure(409, 'The active choice changed. Review the latest options.', 'picker_changed');
     const keys = new Map([['confirm', 'Enter'], ['toggle', 'Space'], ['cancel', 'Escape']]);
-    if ((!keys.has(action) && action !== 'select') || !Number.isSafeInteger(issued) || this.terminalControls.has(pane)) throw stale();
+    if ((!keys.has(action) && action !== 'select' && action !== 'open-question') || !Number.isSafeInteger(issued) || this.terminalControls.has(pane)) throw stale();
     this.terminalControls.add(pane);
     try {
       const entry = await this.chatAgent(agent, thread, pane);
@@ -3000,12 +3000,21 @@ export class LocalNode {
       const { card, view } = result;
       const press = async (frame, name) => {
         const { screen } = frame;
-        const location = antigravityInputLocation(entry.pane, screen, false, 0, Number(screen.bracketed));
+        const location = antigravityInputLocation(entry.pane, screen, false, Number(screen.cursorVisible), Number(screen.bracketed));
         const guard = antigravityQuestionGuard(frame, location, screen.foreground);
         return this.runAntigravityQuestionCommand(entry.pane.pane, guard,
           'send-keys -t ' + entry.pane.pane + ' ' + name + ' ; display-message -p picker-sent',
           'display-message -p picker-skipped');
       };
+      if (card.kind === 'queued-question' || action === 'open-question') {
+        if (card.kind !== 'queued-question' || action !== 'open-question') throw stale();
+        if (await press(view, 'S-Left') !== 'picker-sent') throw stale();
+        for (let n = 0; n < 20; n++) {
+          await delay(65);
+          if ((await observe())?.card.kind === 'choice') return { changed: true };
+        }
+        return { changed: false };
+      }
       if (action === 'select') {
         if (!Number.isInteger(index) || index < 0 || index >= card.options.length) throw stale();
         let seen = result;
@@ -3631,7 +3640,8 @@ export class LocalNode {
   async readCodexSettings(entry, { summary }) {
     const screen = await this.codexScreen(entry.pane, true).catch(() => null);
     const picker = (await this.picker(entry, screen))?.card;
-    if (picker && picker.kind !== 'update') return { picker, inputBlock: 'picker', inputReady: false, modelWritable: false, permissionWritable: false };
+    const queued = picker?.kind === 'queued-question';
+    if (picker && !queued && picker.kind !== 'update') return { picker, inputBlock: 'picker', inputReady: false, modelWritable: false, permissionWritable: false };
     const terminalDialog = screen ? codexDialog(screen) : null;
     const update = await this.codexUpdates.observe(this.codexUpdateKey(entry), {
       entry, screen, identity: this.agentProcesses.get(entry),
@@ -3656,6 +3666,7 @@ export class LocalNode {
       && this.journal.available() && await this.queries.read('queue', 'steer/' + entry.thread,
         () => codexSteeringReady(codexControlSocket(this.env), entry.thread)));
     return { model, effort, label, speed, permission, inputBlock, codexUpdate: update, terminalDialog,
+      ...(queued && !inputBlock && !terminalDialog && { picker }),
       ...(working && { steerReady, terminalDraft: Boolean(codexComposer(screen)) }),
       ...(summary ? { inputReady: Boolean(screen && !inputBlock && codexComposer(screen) !== null) } : { models }) };
   }

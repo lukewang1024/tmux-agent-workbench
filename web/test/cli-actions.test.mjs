@@ -33,6 +33,22 @@ test('numbered choices are gated by a live picker, not a selection in scrollback
   }
 });
 
+test('Codex queued questions require a live empty composer and the adjacent shortcut', () => {
+  const screen = { cursorVisible: true, bracketed: true, x: 2, cursor: 6, cols: 80, text: [
+    '• Working (esc to interrupt)', '• Queued follow-up inputs', '  ? 2 questions',
+    '    shift+← to answer', '', '', '\x1b[1m› \x1b[2mAsk Codex to do anything', '? for shortcuts',
+  ].join('\n') };
+  assert.equal(readPicker('codex', screen).count, 2);
+  assert.equal(readPicker('codex', { ...screen, text: screen.text.replace('shift+←', 'shift + ←') }).kind, 'queued-question');
+  for (const override of [{ cursorVisible: false }, { bracketed: false }, { cursor: 5 }, { x: 5 },
+    { text: screen.text.replace('Ask Codex to do anything', 'draft') },
+    { text: screen.text.replace('to answer', 'to edit') },
+    { text: screen.text.replace('answer\n', 'answer\nolder output') }]) {
+    assert.equal(readPicker('codex', { ...screen, ...override }), undefined);
+  }
+  assert.equal(readPicker('trae', screen), undefined);
+});
+
 test('isolated tmux picker verifies physical rows before navigation and explicit confirmation', {
   skip: process.platform !== 'linux', timeout: 12000,
 }, async (t) => {
@@ -54,10 +70,11 @@ test('isolated tmux picker verifies physical rows before navigation and explicit
     process.title = 'codex';
     process.stdin.setRawMode(true);
     const draw = (line) => process.stdout.write('\\x1b[?25l\\x1b[2J\\x1b[H' + line);
-    draw('Which file?\\r\\n> 1. One\\r\\n  2. Two\\r\\nenter select · esc back');
+    process.stdout.write('\\x1b[?2004h• Queued follow-up inputs\\r\\n  ? 1 question\\r\\n    shift+← to answer\\r\\n\\r\\n\\x1b[1m› \\x1b[0;2mAsk Codex to do anything\\x1b[0m\\x1b[5;3H');
     process.stdin.on('data', (data) => {
+      if (data.toString() === '\\x1b[1;2D') return draw('Question 1/1 (1 unanswered)\\r\\nWhich file?\\r\\n> 1. One\\r\\n  2. Two\\r\\nenter submit answer · esc back');
       if (data.toString() === '\\r') draw('Done');
-      else draw('Which file?\\r\\n  1. One\\r\\n> 2. Two\\r\\nenter select · esc back');
+      else draw('Question 1/1 (1 unanswered)\\r\\nWhich file?\\r\\n  1. One\\r\\n> 2. Two\\r\\nenter submit answer · esc back');
     });`);
   await node.tmux(['-f', '/dev/null', 'new-session', '-d', '-c', dir, process.execPath, script]);
   const [pane, session, window, server, start, pid] = (await node.tmux(['display-message', '-p',
@@ -72,6 +89,18 @@ test('isolated tmux picker verifies physical rows before navigation and explicit
   for (let i = 0; i < 20 && !card; ++i) { await delay(70); card = await current(); }
   assert.ok(card);
   const send = (card, action) => node.request('choose-picker', { agent: entry.id, pane: key, key: card.key, issued: card.issued, action, index: 1 });
+  assert.equal(card.kind, 'queued-question');
+  node.models = async () => [];
+  const summary = await node.readCodexSettings(entry, { summary: true });
+  assert.equal(summary.picker?.key, card.key);
+  assert.equal(summary.inputReady, true);
+  assert.ok(!summary.inputBlock);
+  await assert.rejects(send(card, 'confirm'), { status: 409 });
+  assert.equal((await send(card, 'open-question')).changed, true);
+  await assert.rejects(send(card, 'open-question'), { status: 409 });
+  card = await current();
+  assert.equal(card.kind, 'choice');
+  await assert.rejects(send(card, 'open-question'), { status: 409 });
   await assert.rejects(send(card, 'arbitrary'), { status: 409 });
   assert.equal((await send(card, 'select')).changed, true);
   await assert.rejects(send(card, 'confirm'), { status: 409 });

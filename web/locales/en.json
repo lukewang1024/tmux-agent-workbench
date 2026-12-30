@@ -682,6 +682,8 @@
     "traeDraftInTerminal": "TraeX has a draft in Terminal. Save or clear it there, then send your chat draft.",
     "pickerTrust": "Trust this directory?",
     "pickerUpdate": "CLI update",
+    "codexQueuedQuestions": "Pending questions · {count}",
+    "openCodexQuestion": "Review questions",
     "pickerChoice": "Choose an option",
     "pickerToggle": "Toggle",
     "pickerConfirm": "Confirm choice",
