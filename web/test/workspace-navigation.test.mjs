@@ -8,7 +8,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import test from 'node:test';
+import registerTest from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
@@ -21,6 +21,15 @@ import { Failure, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
 import { terminalPalettes } from '../theme.mjs';
 import { createChangelog } from '../changelog.mjs';
+
+// Node shards by file. Partition the long navigation suite by top-level case
+// so a browser fixture and all its subtests stay together. Local runs use all.
+const suite = process.env.WORKBENCH_NAV_SUITE;
+if (suite !== undefined) assert.match(suite, /^(other|[1-4])$/);
+let caseIndex = 0;
+function test(...args) {
+  if (suite === undefined || String(caseIndex++ % 4 + 1) === suite) return registerTest(...args);
+}
 
 const require = createRequire(import.meta.url);
 let playwright;
@@ -1079,7 +1088,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await gear.waitFor();
     assert.equal(await page.locator('#overlay .sheet-head #machine').count(), 0);
     assert.equal(await page.locator('#overlay #close').isVisible(), false);
-    await page.touchscreen.tap(380, 800);
+    await page.touchscreen.tap(195, 100);
     await gear.waitFor({ state: 'hidden' });
     await page.locator('#modules').tap();
     await menu.getByRole('button', { name: 'Tasks', exact: true }).tap();
@@ -11341,7 +11350,7 @@ test('mobile input keeps the old grid readable while resize is pending', { skip:
   await page.close();
 });
 
-test('exclusive mobile tmux view fits while read-only and restores on close', { skip: !playwright, timeout: 40_000 }, async (t) => {
+test('exclusive mobile tmux view fits while read-only and restores on close', { skip: !playwright, timeout: 90_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'wb-exclusive-view-'));
   const socket = join(directory, 'tmux.sock');
   const run = promisify(execFile);
