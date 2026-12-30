@@ -6790,13 +6790,16 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await page.waitForFunction(() => window.testTerminal.cols < 90);
   await enable();
   await waitForFit();
+  // xterm can already fit while tmux is still applying the last drag event.
+  await settleLayoutFrames(page);
+  await t.waitFor(async () => assert.deepEqual(await webGeometry(), await geometry()));
   const narrow = await geometry();
-  assert.deepEqual(await webGeometry(), narrow);
   const enterFullScreen = actions.getByRole('button', { name: 'Full screen', exact: true });
   await enterFullScreen.click();
   await page.waitForFunction((cols) => window.testTerminal.cols > cols, narrow[0]);
   await waitForFit();
   assert.deepEqual(await page.locator('#link-panel').boundingBox(), { x: 0, y: 0, width: 1560, height: 900 });
+  await t.waitFor(async () => assert.deepEqual(await webGeometry(), await geometry()));
   const fullscreenCols = await page.evaluate(() => window.testTerminal.cols);
   await actions.getByRole('button', { name: 'Exit full screen' }).click();
   await page.waitForFunction((cols) => window.testTerminal.cols < cols, fullscreenCols);
