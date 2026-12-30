@@ -116,13 +116,25 @@ jobs:
       - name: Use a short, canonical macOS temporary directory
         if: runner.os == 'macOS'
         run: printf 'TMPDIR=%s\n' "$(mktemp -d /private/tmp/wbr.XXXXXX)" >> "$GITHUB_ENV"
-      - name: Configure Android NDK linker
+      - name: Configure Android NDK linker and bundled SQLite compiler
         if: matrix.android
         run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          target=$(printf '%s' '${{ matrix.target }}' | tr '-' '_')
+          compiler="$bin/${{ matrix.android_linker }}"
+          test -x "$compiler"
+          test -x "$bin/llvm-ar"
           mkdir -p .cargo
-          printf '[target.%s]\nlinker = "%s/toolchains/llvm/prebuilt/linux-x86_64/bin/%s"\n' \
-            '${{ matrix.target }}' "$ANDROID_NDK_LATEST_HOME" '${{ matrix.android_linker }}' \
-            > .cargo/config.toml
+          printf '[target.%s]\nlinker = "%s"\n' '${{ matrix.target }}' "$compiler" > .cargo/config.toml
+          echo "CC_${target}=$compiler" >> "$GITHUB_ENV"
+          echo "AR_${target}=$bin/llvm-ar" >> "$GITHUB_ENV"
+      - name: Prepare 32-bit musl headers for bundled SQLite
+        if: matrix.target == 'i586-unknown-linux-musl'
+        env:
+          VALIDATION_REF: ${{ needs.prepare.outputs.validation }}
+        run: |
+          git show "$VALIDATION_REF:.github/scripts/ish-headers.sh" > "$RUNNER_TEMP/ish-headers.sh"
+          sh "$RUNNER_TEMP/ish-headers.sh"
       - name: Configure the static iSH linker
         if: matrix.target == 'i586-unknown-linux-musl'
         run: echo "CARGO_TARGET_I586_UNKNOWN_LINUX_MUSL_LINKER=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" >> "$GITHUB_ENV"
