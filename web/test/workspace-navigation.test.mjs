@@ -5379,7 +5379,7 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
       await received.release.promise;
       await checkAlignment();
       send({ writable: false, control: 'other' });
-      await toolbar.getByRole('button', { name: 'Take control' }).waitFor();
+      await toolbar.getByRole('button', { name: 'Take control', exact: true }).waitFor();
       await checkAlignment();
       assert.equal(await dot.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(180, 109, 25)');
     } finally { await page.close(); }
@@ -10524,7 +10524,7 @@ test('Remote peers remain unique across pin changes on desktop and mobile', {
   }
 });
 
-test('ended Executor menu keeps only dismissal in both languages and themes', {
+test('closed Agent menu keeps only dismissal in both languages and themes', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const owner = { id: 'owner', title: 'Fixture Owner', direction: 'fixture', expert: true, kind: 'codex',
@@ -10567,9 +10567,10 @@ test('ended Executor menu keeps only dismissal in both languages and themes', {
             await sheet.waitFor();
             assert.deepEqual(await rows.locator('.choice').allTextContents(), labels);
             const icons = await rows.locator(':scope > svg.glyph').evaluateAll((glyphs) => glyphs.map((icon) => {
-              const { x, width, height } = icon.getBoundingClientRect();
+              const { width, height } = getComputedStyle(icon);
               return { name: icon.querySelector('use').getAttribute('href'), hidden: icon.getAttribute('aria-hidden'),
-                leading: icon === icon.parentElement.firstElementChild, x, width, height, color: getComputedStyle(icon).color };
+                leading: icon === icon.parentElement.firstElementChild,
+                width: parseFloat(width), height: parseFloat(height), color: getComputedStyle(icon).color };
             }));
             assert.deepEqual(icons.map(({ name, hidden, leading, width, height }) => ({ name, hidden, leading, width, height })),
               ['#icon-dismiss-records'].map((name) => ({ name, hidden: 'true', leading: true, width: 16, height: 16 })));
