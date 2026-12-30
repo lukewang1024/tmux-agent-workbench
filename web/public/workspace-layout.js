@@ -109,6 +109,10 @@ export function mountWorkspaceLayout(workspace) {
       return;
     }
     budget = width - chatMinimum - sides.length * separatorSize;
+    applyPreferences(sides);
+  }
+
+  function applyPreferences(sides) {
     const minimum = sides.reduce((sum, name) => sum + limits[name].min, 0);
     const preferred = sides.map((name) => {
       const { min, max, fraction } = limits[name];
@@ -136,9 +140,14 @@ export function mountWorkspaceLayout(workspace) {
     paintSizes();
   }
 
-  function remember() {
-    preference = { ...preference, ...sizes };
-    try { localStorage.setItem(storageKey, JSON.stringify(preference)); } catch {}
+  function remember(name, value) {
+    // Persist only the side the user changed. The other may be temporarily
+    // constrained by the window width or still following its default ratio.
+    preference = { ...preference, [name]: value };
+    try {
+      if (Object.values(preference).some(Number.isFinite)) localStorage.setItem(storageKey, JSON.stringify(preference));
+      else localStorage.removeItem(storageKey);
+    } catch {}
   }
 
   function endDrag() {
@@ -147,7 +156,8 @@ export function mountWorkspaceLayout(workspace) {
     drag = null;
     delete workspace.dataset.resizing;
     if (separator.hasPointerCapture(pointer)) separator.releasePointerCapture(pointer);
-    if (moved) remember();
+    const name = separator.dataset.resizePanel;
+    if (moved) remember(name, sizes[name]);
   }
 
   for (const separator of separators) {
@@ -171,14 +181,24 @@ export function mountWorkspaceLayout(workspace) {
     for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
       separator.addEventListener(event, ({ pointerId }) => { if (drag?.pointer === pointerId) endDrag(); });
     }
+    function reset() {
+      if (drag || !Object.hasOwn(sizes, name)) return;
+      remember(name, undefined);
+      applyPreferences(Object.keys(sizes));
+    }
+    separator.addEventListener('dblclick', reset);
     separator.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        return reset();
+      }
       if (!Object.hasOwn(sizes, name) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
       event.preventDefault();
       const { min, max } = rangeFor(name);
       const step = direction * (event.shiftKey ? 48 : 12);
       const next = { Home: min, End: max, ArrowLeft: sizes[name] - step, ArrowRight: sizes[name] + step };
       resize(name, next[event.key]);
-      remember();
+      remember(name, sizes[name]);
     });
   }
   for (const query of [single, touch, split]) query.addEventListener('change', refresh);

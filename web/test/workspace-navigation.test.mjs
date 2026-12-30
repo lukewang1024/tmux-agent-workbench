@@ -11863,34 +11863,80 @@ test('folding a touch workspace preserves sheets, draft, keyboard clearance and 
   }
 });
 
-test('Mermaid previews keep labels readable, use pane height and honor reduced motion', { skip: !playwright, timeout: 30_000 }, async (t) => {
-  const { origin, browser } = await fixture(t);
+async function openTestDiagram(page, origin, direction, mobile = false) {
   const agent = { id: 'diagram-fixture', title: 'Diagram fixture', kind: 'codex', state: 'idle', chat: true,
     thread: '01944000-1111-7777-aaaa-555555555555', pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+  const graph = 'flowchart ' + (direction) + '\n' +
+    Array.from({ length: 13 }, (_, n) => 'N' + n + '[Process step ' + n + ']').join(' --> ');
+  await page.route('**/api/**', (route) => {
+    switch (new URL(route.request().url()).pathname) {
+      case '/api/session': return route.continue();
+      case '/api/workspace': return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent] }] } });
+      case '/api/history': return route.fulfill({ json: { messages: [{ id: 1, role: 'assistant', text: '```mermaid\n' + graph + '\n```' }], before: null } });
+      default: return route.fulfill({ json: {} });
+    }
+  });
+  await page.goto(origin + '/agents');
+  await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+  const open = page.getByRole('button', { name: 'Preview diagram', exact: true });
+  if (mobile) await open.tap(); else await open.click();
+  const tab = page.locator('#link-tabs').getByRole('tab', { name: 'Mermaid diagram' });
+  await tab.waitFor();
+  const image = page.locator('.link-document > .mermaid-figure img');
+  await image.waitFor();
+  await image.evaluate((img) => img.decode());
+  return { image, graph, tab };
+}
+
+test('Panel separators restore independent widths and horizontal Mermaid fills the available frame', { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1600, height: 850 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  try {
+    const { image } = await openTestDiagram(page, origin, 'LR');
+    const list = page.locator('[data-resize-panel="list"]');
+    const preview = page.locator('[data-resize-panel="preview"]');
+    const widths = () => Promise.all([list, preview].map((el) => el.getAttribute('aria-valuenow')));
+    const visibleWidth = () => image.evaluate((img) => {
+      const viewport = img.parentElement;
+      const frame = viewport.parentElement;
+      return {
+        actual: viewport.clientWidth, expected: frame.clientWidth - 2 * parseFloat(getComputedStyle(frame).paddingLeft),
+        overflow: viewport.scrollWidth > viewport.clientWidth,
+      };
+    });
+    const initial = await widths();
+    const before = await visibleWidth();
+    assert.equal(before.actual, before.expected);
+    assert.ok(before.overflow);
+    await list.press('ArrowRight');
+    await preview.press('Shift+ArrowLeft');
+    const resized = await widths();
+    assert.notEqual(resized[0], initial[0]);
+    assert.notEqual(resized[1], initial[1]);
+    const after = await visibleWidth();
+    assert.equal(after.actual, after.expected);
+    assert.ok(after.actual > before.actual);
+    await list.dblclick();
+    assert.deepEqual(await widths(), [initial[0], resized[1]]);
+    await preview.dblclick();
+    assert.deepEqual(await widths(), initial);
+    assert.deepEqual(await visibleWidth(), before);
+    assert.equal(await page.evaluate(() => localStorage.getItem('workbench.panel-widths')), null);
+    await preview.press('Home');
+    await preview.press('Enter');
+    assert.deepEqual(await widths(), initial);
+  } finally { await page.close(); }
+});
+
+test('Mermaid previews keep labels readable, use pane height and honor reduced motion', { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
   for (const mobile of [false, true]) {
     const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 850 }, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
     page.setDefaultTimeout(6500);
     await page.emulateMedia({ reducedMotion: mobile ? 'reduce' : 'no-preference' });
-    const graph = 'flowchart ' + (mobile ? 'LR' : 'TD') + '\n' +
-      Array.from({ length: 13 }, (_, n) => 'N' + n + '[Process step ' + n + ']').join(' --> ');
-    await page.route('**/api/**', (route) => {
-      switch (new URL(route.request().url()).pathname) {
-        case '/api/session': return route.continue();
-        case '/api/workspace': return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent] }] } });
-        case '/api/history': return route.fulfill({ json: { messages: [{ id: 1, role: 'assistant', text: '```mermaid\n' + graph + '\n```' }], before: null } });
-        default: return route.fulfill({ json: {} });
-      }
-    });
     try {
-      await page.goto(origin + '/agents');
-      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-      const open = page.getByRole('button', { name: 'Preview diagram', exact: true });
-      if (mobile) await open.tap(); else await open.click();
-      const tab = page.locator('#link-tabs').getByRole('tab', { name: 'Mermaid diagram' });
-      await tab.waitFor();
-      const image = page.locator('.link-document > .mermaid-figure img');
-      await image.waitFor();
-      await image.evaluate((img) => img.decode());
+      const { image, graph, tab } = await openTestDiagram(page, origin, mobile ? 'LR' : 'TD', mobile);
       const size = () => image.evaluate((img) => {
         const panel = img.closest('.link-document');
         const viewport = img.closest('.diagram-viewport');
