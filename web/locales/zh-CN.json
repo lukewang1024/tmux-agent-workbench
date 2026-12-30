@@ -974,6 +974,7 @@
     "settingsUpdatesNav": "更新",
     "settingsUpdates": "更新与安装",
     "settingsAccount": "账户与安全",
+    "changelogRecentOnly": "无法匹配上次版本，仅显示最近更新。",
     "changelogRecent": "最近更新",
     "machineCliDefaults": "Agent 默认设置",
     "machineCliDefaultsHelp": "此机器上的新 Agent 共用一个默认 CLI。可在任务或单次启动时另选。",

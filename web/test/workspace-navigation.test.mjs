@@ -13959,6 +13959,33 @@ test('a real shell update shows verified changes while keeping a conversation dr
   } finally { await browser?.close(); await gateway?.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
+test('update history labels the recent fallback and acknowledges equivalent builds', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const from = 'a'.repeat(40), revision = 'b'.repeat(40);
+  const changeHistory = { revision, compare: async () => null,
+    recent: async () => [{ id: revision, title: 'Recent change' }] };
+  const { origin, browser } = await fixture(t, () => ({}), { changeHistory });
+  for (const equivalent of [false, true]) {
+    if (equivalent) changeHistory.compare = async () => [];
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    try {
+      await page.addInitScript((from) => localStorage.setItem('workbench-changelog-v1', JSON.stringify({ seen: from })), from);
+      await page.goto(origin + '/sessions');
+      const dialog = page.locator('#changelog-dialog');
+      if (equivalent) {
+        await page.waitForFunction((id) => JSON.parse(localStorage.getItem('workbench-changelog-v1')).seen === id, revision);
+        await dialog.waitFor({ state: 'hidden' });
+        continue;
+      }
+      await dialog.getByText(/Showing recent changes only/).waitFor();
+      await dialog.getByText('Recent change', { exact: true }).waitFor();
+      await dialog.locator('#changelog-close').click();
+      await page.waitForFunction((id) => JSON.parse(localStorage.getItem('workbench-changelog-v1')).seen === id, revision);
+    } finally { await page.close(); }
+  }
+});
+
 test('update history reports unavailable records in Chinese and can retry', {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {
