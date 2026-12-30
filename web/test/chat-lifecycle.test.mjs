@@ -591,8 +591,16 @@ browserTest('math survives submission and a live history refresh', { timeout: 30
 });
 
 async function scanQR(page, image) {
-  await image.evaluate((element) => element.decode());
-  const screenshot = await image.screenshot();
+  await image.evaluate(async (element) => {
+    await element.decode();
+    // A newly appended batch may still be scrolling to its last message.
+    // Center the code in the transcript before sampling the visible pixels.
+    if (element.closest('#messages')) {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      element.scrollIntoView({ block: 'center', behavior: 'instant' });
+    }
+  });
+  const screenshot = await image.screenshot({ animations: 'disabled' });
   const { width, height, rgba } = await page.evaluate(async (base64) => {
     const png = Uint8Array.fromBase64(base64);
     const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }));
@@ -696,9 +704,9 @@ for (const mobile of [false, true]) {
     assert.equal(await transcript.getByText('New QR message', { exact: true }).count(), 0);
     await appendFile(filename, fresh.slice(100));
     const latest = transcript.locator('article.message').filter({ hasText: 'New QR message' });
-    await scanQR(page, latest.getByRole('img', { name: 'QR code', exact: true }));
     assert.equal(await transcript.locator('pre code.language-js').textContent(), code);
     assert.equal(await transcript.locator('pre code.language-text').last().textContent(), truncated);
+    await scanQR(page, latest.getByRole('img', { name: 'QR code', exact: true }));
     assert.deepEqual(external, []);
   });
 }

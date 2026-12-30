@@ -2033,12 +2033,16 @@ test('many Agent pins leave ordinary rows visible and the last pin reachable aft
       await page.setViewportSize({ width, height });
       await page.waitForFunction(() => {
         const panel = document.querySelector('#agent-pins');
-        return panel.tabIndex === 0 && panel.clientHeight <= panel.parentElement.clientHeight / 3 + 1;
+        return panel.clientHeight > 0 && panel.tabIndex === 0 && panel.clientHeight <= panel.parentElement.clientHeight / 3 + 1;
       });
       await rail.press('End');
       await page.waitForFunction(() => {
         const panel = document.querySelector('#agent-pins');
-        return panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 1;
+        const last = panel.querySelectorAll('.record-row')[14];
+        const ordinary = document.querySelector('#agent-rows .record-row');
+        return last?.getClientRects().length && ordinary?.getClientRects().length
+          && panel.scrollHeight > panel.clientHeight
+          && panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 1;
       });
       assert.equal(await rows.count(), 15);
       assert.ok((await rows.last().boundingBox()).y >= (await rail.boundingBox()).y);
