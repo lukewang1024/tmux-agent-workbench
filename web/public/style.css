@@ -1858,7 +1858,9 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   border-radius: 10px;
   box-shadow: 0 7px 25px var(--shadow);
 }
-.overlay[data-menu][popover], .overlay[data-menu][open] > .sheet {
+/* Bottom menus share safe gutters. Content sheets use the full bottom edge.
+   Only floating menus size to a label or trigger. */
+.overlay[data-menu][popover], .overlay[data-menu][open]:not([data-drawer]) > .sheet {
   width: max-content;
   max-width: min(var(--menu-max-width, 28rem), calc(100% - 16px));
 }
@@ -1866,8 +1868,8 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   width: min(var(--menu-anchor-width), calc(100vw - 16px));
   max-width: calc(100vw - 16px);
 }
-#picker-dialog[data-match-anchor][open] > .sheet {
-  width: min(var(--menu-anchor-width), calc(100% - 2 * var(--drawer-gutter, 8px)));
+#picker-dialog[data-match-anchor][open]:not([data-drawer]) > .sheet {
+  width: min(var(--menu-anchor-width), calc(100% - 16px));
 }
 .overlay[data-menu][data-position][open] > .sheet {
   max-width: min(var(--menu-max-width, 28rem), 100%);
@@ -1891,9 +1893,9 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .overlay[popover]::backdrop { background: transparent; }
 .overlay[data-menu][popover] > .sheet { --sheet-top: 4px; padding: var(--sheet-top); }
 .overlay[data-menu][popover] .sheet-head { display: none; }
-#overlay:has(#navigation-actions:not([hidden])) { --menu-max-width: 248px; }
-#overlay[popover]:has(#navigation-actions:not([hidden])),
-#overlay[open]:has(#navigation-actions:not([hidden])) > .sheet {
+#overlay:not([data-drawer]):has(#navigation-actions:not([hidden])) { --menu-max-width: 248px; }
+#overlay[popover]:not([data-drawer]):has(#navigation-actions:not([hidden])),
+#overlay[open]:not([data-drawer]):has(#navigation-actions:not([hidden])) > .sheet {
   min-inline-size: min(224px, calc(100% - 16px));
   max-inline-size: min(var(--menu-max-width), calc(100% - 16px));
 }
@@ -1998,8 +2000,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   width: auto;
 }
 
-#overlay[data-wide][open] > .sheet { width: min(780px, calc(100% - 32px)); }
-#overlay[data-wide][data-presentation="bottom"][open]:has(.executor-defaults) > .sheet { width: 100%; }
+#overlay[data-wide][open]:not([data-presentation="bottom"], [data-drawer]) > .sheet { width: min(780px, calc(100% - 32px)); }
 .archived-transcript { min-width: 0; }
 .archived-message { padding-block: 10px; overflow-wrap: anywhere; }
 .archived-message + .archived-message { border-top: 1px solid var(--line); }

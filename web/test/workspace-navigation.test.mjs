@@ -4811,7 +4811,10 @@ test('New and existing sessions expand Agent launch fields inline with independe
       await modelField.tap();
       const picker = touch.locator('#picker-dialog[open][data-presentation="' + expected + '"]');
       const pickerBounds = await picker.locator(':scope > .sheet').boundingBox();
-      assert.ok(Math.abs(pickerBounds.width - modelBounds.width) < 1, 'touch picker must match its form field');
+      if (expected === 'bottom') {
+        assert.equal(pickerBounds.x, 12);
+        assert.equal(pickerBounds.width, touch.viewportSize().width - 24);
+      } else assert.ok(Math.abs(pickerBounds.width - modelBounds.width) < 1, 'floating picker must match its form field');
       await picker.getByRole('button', { name: 'CLI default', exact: true }).tap();
       assert.equal(await form.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
       await form.getByRole('button', { name: 'Use this configuration' }).tap();
@@ -9982,8 +9985,11 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       await navigation.click();
       await page.getByRole('heading', { name: 'Main nav', exact: true }).waitFor();
       assert.equal(await upgrade.isVisible(), false);
-      const { width: menuWidth } = await menu.boundingBox();
-      assert.ok(menuWidth >= 224 && menuWidth <= 250);
+      const { x, width: menuWidth } = await menu.boundingBox();
+      if (mobile) {
+        assert.equal(x, 12);
+        assert.equal(menuWidth, page.viewportSize().width - 24);
+      } else assert.ok(menuWidth >= 224 && menuWidth <= 250);
       await page.keyboard.press('Escape');
       await menu.waitFor({ state: 'hidden' });
       const version = (hash) => page.evaluate((value) => window.reportFixtureVersion(value), hash);
