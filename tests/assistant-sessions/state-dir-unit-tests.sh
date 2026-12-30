@@ -561,25 +561,26 @@ if [ -n "$mig_hazard" ]; then
 	skip "migrate_legacy_state_files (all cases)" \
 		"real pre-upgrade state dir(s) present, refusing to move them:$mig_hazard"
 else
-	fixture "$mig_legacy/claude-4242.json" '{"tool":"claude","session_id":"ses_legacy"}'
-	fixture "$mig_legacy/opencode-4243.json" '{"tool":"opencode","session_id":"ses_legacy_oc"}'
-	fixture "$mig_state/claude-4244.json" '{"tool":"claude","session_id":"ses_current"}'
-	fixture "$mig_legacy/claude-4244.json" '{"tool":"claude","session_id":"ses_legacy_LOSER"}'
+	# Use out-of-range process IDs so a live writer cannot turn migration into a copy.
+	fixture "$mig_legacy/claude-2147483242.json" '{"tool":"claude","session_id":"ses_legacy"}'
+	fixture "$mig_legacy/opencode-2147483243.json" '{"tool":"opencode","session_id":"ses_legacy_oc"}'
+	fixture "$mig_state/claude-2147483244.json" '{"tool":"claude","session_id":"ses_current"}'
+	fixture "$mig_legacy/claude-2147483244.json" '{"tool":"claude","session_id":"ses_legacy_LOSER"}'
 	fixture "$mig_legacy/unrelated.txt" 'not ours'
 	# Pin both mtimes: which of two files claiming one PID survives is decided by
 	# mtime, and fixtures written milliseconds apart can land in the same second.
-	touch -t 202601010000 "$mig_legacy/claude-4244.json"
-	touch -t 202601020000 "$mig_state/claude-4244.json"
+	touch -t 202601010000 "$mig_legacy/claude-2147483244.json"
+	touch -t 202601020000 "$mig_state/claude-2147483244.json"
 
 	in_env "HOME=$mig_home" "TMPDIR=$SANDBOX/mig-legacy" "TMUX_RESURRECT_DIR=$SANDBOX/mig-resurrect" \
 		"source '$SAVE'; migrate_legacy_state_files" >/dev/null
 
 	assert_eq "legacy claude file moved into the current dir" \
-		'{"tool":"claude","session_id":"ses_legacy"}' "$(cat "$mig_state/claude-4242.json" 2>/dev/null)"
+		'{"tool":"claude","session_id":"ses_legacy"}' "$(cat "$mig_state/claude-2147483242.json" 2>/dev/null)"
 	assert_eq "legacy opencode file moved into the current dir" \
-		'{"tool":"opencode","session_id":"ses_legacy_oc"}' "$(cat "$mig_state/opencode-4243.json" 2>/dev/null)"
+		'{"tool":"opencode","session_id":"ses_legacy_oc"}' "$(cat "$mig_state/opencode-2147483243.json" 2>/dev/null)"
 	assert_eq "a newer file already in the current dir is not clobbered" \
-		'{"tool":"claude","session_id":"ses_current"}' "$(cat "$mig_state/claude-4244.json" 2>/dev/null)"
+		'{"tool":"claude","session_id":"ses_current"}' "$(cat "$mig_state/claude-2147483244.json" 2>/dev/null)"
 	assert_eq "legacy claude file no longer in the old dir" "" "$(ls "$mig_legacy"/claude-*.json 2>/dev/null)"
 	assert_eq "files that are not ours are left alone" "not ours" "$(cat "$mig_legacy/unrelated.txt" 2>/dev/null)"
 
