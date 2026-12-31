@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { LocalNode } from '../tmux.mjs';
+import { Queries } from '../queries.mjs';
 import { orderWindows } from '../window-order.mjs';
 
 test('real tmux reorders Agent slots without switching focus or disturbing pins and unrelated windows', async (t) => {
@@ -21,6 +22,9 @@ test('real tmux reorders Agent slots without switching focus or disturbing pins 
   const agents = order().map((id) => ({ id, pane: { window: id, key: id } }));
   const local = Object.create(LocalNode.prototype);
   local.tmux = tmux;
+  local.queries = new Queries(() => 0);
+  const cachedOrder = () => local.queries.read('sidebarSnapshot', '', order);
+  assert.deepEqual(await cachedOrder(), order());
   local.catalog = async () => {
     for (const { pane } of agents) {
       const [session, key, index] = tmux(['display-message', '-p', '-t', pane.window,
@@ -33,13 +37,16 @@ test('real tmux reorders Agent slots without switching focus or disturbing pins 
   const move = (id, relative, before) => local.orderAgentWindow({ agent: id, pane: id,
     relative: { agent: relative, pane: relative }, before });
   await move(c, a, true);
+  assert.deepEqual(await cachedOrder(), order());
   assert.deepEqual(order(), [c, a, pin, shell, b, other]);
   assert.equal(tmux(['display-message', '-p', '#{window_id}']), a);
   await move(c, b, false);
   assert.deepEqual(order(), [a, b, pin, shell, c, other]);
   await assert.rejects(move(a, pin, false));
   local.coreCommand = async () => {};
+  assert.deepEqual(await cachedOrder(), order());
   await local.movePinnedAgent({ active: [pin, other], source: other, target: pin, before: true });
+  assert.deepEqual(await cachedOrder(), order());
   assert.deepEqual(order(), [a, b, other, shell, c, pin]);
   const stale = [agents[1].pane, agents[0].pane];
   tmux(['swap-window', '-d', '-s', a, '-t', c]);

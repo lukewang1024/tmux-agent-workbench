@@ -1,5 +1,5 @@
 import { Failure } from './state.mjs';
-import { border, claude, frame, opencode, pi, stripStyle, trae, traeBorders, traeFooter, traeTop } from './terminal-composer.mjs';
+import { border, claude, frame, opencode, pi, stripStyle, trae, traeBorders, traeCursor, traeFooter, traeTop } from './terminal-composer.mjs';
 import { acpWorkbenchSession } from './acp-workbench-session.mjs';
 import { antigravitySession, readAntigravityImage } from './antigravity-session.mjs';
 import { openCodeSessionAdapter, openCodeSettings } from './opencode-session.mjs';
@@ -90,7 +90,7 @@ function imageDraft(screen, prompt) {
   return [...value.matchAll(/\[Image #(\d+)\]/gu)].length;
 }
 
-function terminal(read, { steering, cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls, slash,
+function terminal(read, { steering, composerCursor, cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls, slash,
   ownedImageDraft, inputBlock, runningComposer, send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
   operations = {}, features = {} } = {}) {
   return Object.freeze({
@@ -98,7 +98,9 @@ function terminal(read, { steering, cursorProbe = 'End', history, session, image
     features: Object.freeze({ ...((imagePrompt || imageCount) && { images: true }), ...(permissions && { permission: true }),
       ...(controls?.changeModel && { model: true }), ...(controls?.changeSpeed && { speed: true }), ...features }),
     operations: Object.freeze({ ...(permissions && { capabilities: 'terminalCapabilities', changePermission: 'changeTerminalPermission' }), ...operations }),
-    read({ text, cursor, x }) {
+    ...(composerCursor && { composerCursor }),
+    read(screen) {
+      const { text, cursor, x } = composerCursor?.(screen) ?? screen;
       const raw = text.split('\n');
       if (!Number.isInteger(cursor) || !Number.isInteger(x) || raw[cursor] === undefined) return null;
       return read({ raw, rows: raw.map(stripStyle), cursor, x });
@@ -484,7 +486,7 @@ const claudeControls = Object.freeze({
     });
   },
 });
-const traeAdapter = terminal(trae, { history: 'trae', steering: 'traex', ownedImageDraft: traeImageDraft,
+const traeAdapter = terminal(trae, { composerCursor: traeCursor, history: 'trae', steering: 'traex', ownedImageDraft: traeImageDraft,
   slash: (screen, command) => command === '/model' && traeModelArguments(screen) || terminalSlash(screen, command),
   inputBlock: (screen) => traeSignIn.test(screenRows({ text: screen.joinedText ?? screen.text }).join('\n')) ? 'trae_sign_in' : null,
   imageCount: (screen) => {

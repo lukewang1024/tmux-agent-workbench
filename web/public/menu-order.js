@@ -25,3 +25,48 @@ export function orderMenuActions(items) {
   flush();
   return result;
 }
+
+export function hasCliControls(item) {
+  return Boolean(item.chat && !item.terminatedAt && !item.exited && !item.stale && item.pane?.key && item.chatFeatures?.cliLifecycle);
+}
+
+export function canSwitchPeer(item) {
+  return Boolean(!item.direction && item.chat && item.thread && !item.exited && !item.stale
+    && item.pane && !item.pane.teamPane && !item.pane.directionSubowner
+    && ['codex', 'trae', 'traex', 'antigravity', 'opencode', 'claude'].includes(item.kind));
+}
+
+export function localMoves(item, machine) {
+  if (!item.canMove || !item.pane) return [];
+  return (machine.sessions || []).filter(s => s.moveDirection && s.moveDirection !== item.direction && s.id !== item.pane.session);
+}
+
+// Publish capabilities only. The local command resolves the live target again on selection.
+export function sidebarMenu(item, machine) {
+  const actions = [];
+  if (hasCliControls(item)) actions.push('cli');
+  if (item.fixedPin || (item.worker && !item.worker.direction)) actions.push('no-pin');
+  if (item.direction && item.canRename) actions.push('rename');
+  if (item.organization?.key) actions.push('organize');
+  if (canSwitchPeer(item)) actions.push(item.pane.handoff ? 'progress' : 'switch');
+  if (localMoves(item, machine).length) actions.push('move');
+  return actions;
+}
+
+export const peerProfiles = [
+  { value: 'traex-machine', label: 'TraeX' },
+  { value: 'agy-machine', label: 'Antigravity (AGY)' },
+  { value: 'codex-machine', label: 'Codex' },
+  { value: 'claude-machine', label: 'Claude Code' },
+];
+
+export function peerHandoffText(profile, requestId, note) {
+  return [
+    'Please hand this work over now. Use the handoff skill if available with these exact options.',
+    'Review all active cards, stop edits, and prepare a summary of objectives, progress, worktree, verification, remaining steps, risks and task IDs. Omit secrets.',
+    'From your own pane run tmux-agent-workbench agent handoff --require-accept --target ' + profile
+      + ' --request-id ' + requestId + ' with your summary on stdin via a quoted heredoc. Do not substitute profiles or close panes yourself.',
+    'After launch stop work and yield to the successor. Report any failure and keep this session open.',
+    note.trim() && 'Additional context: ' + note.trim(),
+  ].filter(Boolean).join('\n');
+}

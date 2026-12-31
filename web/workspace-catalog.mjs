@@ -128,12 +128,33 @@ export class WorkspaceCatalog {
     }
   }
 
+  // Gateway-only ordering changes neither membership nor observation time.
+  // Update each filtered view without reviving a failed or invalidated read.
+  reorderPins(id, scope, order) {
+    // A pin could also have been added externally. Request a normal refresh
+    // without discarding the warm view or interrupting a pending read.
+    this.live.requestRefresh(id);
+    for (const entry of this.live.nodes.get(id)?.filters.values() || []) {
+      const good = entry.lastGood;
+      if (!good) continue;
+      const previous = good.payload;
+      const payload = { ...previous };
+      if (scope === 'session' && previous.sidebar) {
+        payload.sidebar = { ...previous.sidebar, pinnedSessions: orderedSessionPins(previous, order).map(({ id }) => id) };
+      } else if (scope === 'agent' && previous.pinnedAgents) {
+        payload.pinnedAgents = orderPins([...previous.pinnedAgents], order);
+      }
+      entry.lastGood = { ...good, payload };
+      if (entry.latest === previous) entry.latest = payload;
+    }
+  }
+
   invalidate(id) { this.live.invalidate(id); }
   forget(id, machine) { this.live.forget(id, machine); }
 
   #load(id, machine, hidden, entry) {
     return this.live.load(id, machine, entry, async (current) => {
-      const raw = await machine.request('catalog', { hidden });
+      const raw = await machine.request('catalog', { hidden, ...(entry.reason === 'invalidated' && { fresh: true }) });
       if (!current()) return;
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid workspace catalog');
       const display = withAssistantTitles(withoutRetainedSessions(raw), this.assistantTitle);
@@ -144,7 +165,9 @@ export class WorkspaceCatalog {
           const { fixedPin, ...record } = agent;
           return record;
         }) }),
-        ...(display.pinnedAgents && { pinnedAgents: await this.agentPins(machine, display, this.pinnedOrders('agent')[id]) }),
+        ...(display.pinnedAgents && { pinnedAgents: typeof display.sharedPinOrder === 'boolean'
+          ? await this.agentPins(machine, display, this.pinnedOrders('agent')[id])
+          : orderedAgentPins(display, this.pinnedOrders('agent')[id]) }),
         ...(display.sidebar && { sidebar: { ...display.sidebar,
           pinnedSessions: orderedSessionPins(display, this.pinnedOrders('session')[id]).map(({ id }) => id) } }),
       };
@@ -191,7 +214,15 @@ export class WorkspaceCatalog {
       // A regular refresh can outlast the HTTP wait. The previous successful
       // snapshot remains recent until its age, a failure, or a write says otherwise.
       if (age < freshFor && entry.latest === good.payload) return { ...good.payload, ...info, ...(observe && { catalogObservedAt: good.at }) };
-      if (age < retainFor) return { ...good.payload, ...info, catalogStale: true };
+      if (age < retainFor) {
+        if (info.id === 'local') {
+          const stats = this.live.queries.counter('live');
+          const reason = entry.reason || 'expired';
+          stats.lastLocalDelay = { at: this.now(), ageMs: age, reason, refreshing: Boolean(entry.refresh) };
+          stats.localDelayed = { ...stats.localDelayed, [reason]: (stats.localDelayed?.[reason] || 0) + 1 };
+        }
+        return { ...good.payload, ...info, catalogStale: true };
+      }
       const unavailable = entry?.latest?.snapshotAvailable === false ? entry.latest : undefined;
       return { ...unavailable, ...info, snapshotAvailable: false };
     });

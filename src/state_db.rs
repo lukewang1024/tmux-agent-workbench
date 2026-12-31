@@ -40,6 +40,8 @@ fn location(path: &Path) -> Option<(PathBuf, &str)> {
             | "codex-menu-fast.json"
             | "codex-menu-permission.json"
             | "agent-permission.json"
+            | "agent-cli-permissions.json"
+            | "dispatch-models.json"
             | "last-agent-launch.json"
             | "last-direction-launch.json"
             | "last-executor-launch.json"

@@ -162,7 +162,8 @@ async function piModels(env) {
   const output = await command('pi', ['--list-models'], env);
   return plain(output).split('\n').flatMap((line) => {
     const [, provider, model] = /^\s*(\S+)\s+(\S+)\s+\d+\S*\s+\d+\S*\s+(?:yes|no)\s+(?:yes|no)\s*$/i.exec(line) || [];
-    return provider && model ? [{ id: provider + '/' + model }] : [];
+    return provider && model ? [{ id: provider + '/' + model,
+      efforts: /\syes\s+(yes|no)\s*$/i.test(line) ? ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] : [] }] : [];
   });
 }
 
@@ -208,6 +209,12 @@ export function modelCatalogCache() {
     });
     return task;
   };
+}
+
+export async function readDispatchModels(id, env) {
+  if (!['opencode', 'pi'].includes(id)) throw new Error('Unsupported model catalog');
+  const models = await adapters[id].load(env);
+  return projectModels({ id, efforts: models.flatMap((model) => model.efforts || []) }, models);
 }
 
 export function loadLaunchCatalog(env, readCodex) {

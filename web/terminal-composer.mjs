@@ -41,6 +41,23 @@ export function traeFooter(box) {
   if (current && (nativeMode || current[2] || nativeContext)) return { current, nativeMode };
 }
 
+// TraeX sometimes parks the hidden hardware cursor at the end of the
+// permission bar after repainting. Only a known, dim, single-line hint in
+// the complete idle frame can stand in for the usual insertion point.
+export function traeCursor(screen) {
+  const { cursor, x, cols, text } = screen;
+  if (screen.cursorVisible !== false || !screen.bracketed || !Number.isInteger(cols)
+      || x !== cols - 2 || cursor < 4) return screen;
+  const raw = text.split('\n');
+  const rows = raw.map(stripStyle);
+  if (rows.findLastIndex((line) => line.trim()) !== cursor) return screen;
+  const view = { raw, rows, cursor: cursor - 3, x: 2 };
+  const box = frame(view, ...traeBorders);
+  if (!traeFooter(box)?.nativeMode || box.lines.length !== 1 || box.before !== cursor - 4
+      || !traePlaceholders.has(box.lines[0].slice(1).trim()) || trae(view) !== 'placeholder') return screen;
+  return { ...screen, cursor: view.cursor, x: view.x };
+}
+
 export function trae(screen) {
   const shaded = frame(screen, ...traeBorders);
   const box = shaded || frame(screen, traeTop, border);

@@ -817,7 +817,8 @@ test('task details expose research for an active task, preserve its Agent link, 
   await taskDialog.getByRole('button', { name: 'Adjust status' }).click();
   await overlay.getByRole('button', { name: /Task status.*In progress/ }).click();
   await page.locator('#picker-options').getByRole('button', { name: 'Done', exact: true }).click();
-  assert.equal(await overlay.getByRole('button', { name: 'Save status' }).isDisabled(), true);
+  assert.equal(await overlay.getByRole('button', { name: 'Save status' }).isEnabled(), true);
+  assert.equal(await overlay.getByRole('textbox').getAttribute('placeholder'), 'Manually changed status from In progress to Done.');
   await overlay.getByRole('textbox', { name: 'Reason for the change' }).fill('Accepted the verified count');
   await overlay.getByRole('button', { name: 'Save status' }).click();
   await taskDialog.getByText('Status adjusted', { exact: true }).waitFor();
@@ -856,10 +857,13 @@ test('Cancelled tasks remain visible and can be reopened in desktop and phone br
         await editor.locator('form .picker-button').click();
         await page.locator('#picker-options').getByRole('button', { name: next, exact: true }).click();
         const save = editor.getByRole('button', { name: states.save, exact: true });
-        assert.equal(await save.isDisabled(), true);
-        await editor.getByRole('textbox').fill(note);
+        assert.equal(await save.isEnabled(), true);
+        const reason = editor.getByRole('textbox');
+        const placeholder = await reason.getAttribute('placeholder');
+        assert.ok(placeholder.includes(next));
+        if (note) await reason.fill(note);
         await save.click();
-        await details.getByText(note, { exact: true }).first().waitFor();
+        await details.getByText(note?.trim() || placeholder, { exact: true }).first().waitFor();
       }
       await page.goto(origin + '/kanban/' + card.id);
       await changeStatus(states.adjust, states.cancelled, 'Scheduling conflict in the fixture');
@@ -886,7 +890,7 @@ test('Cancelled tasks remain visible and can be reopened in desktop and phone br
       assert.match(await results.innerText(), new RegExp(states.cancelled));
 
       await page.goto(origin + '/kanban/' + card.id);
-      await changeStatus(states.reopen, states.backlog, 'New window to do the work');
+      await changeStatus(states.reopen, states.backlog, mobile ? '   ' : '');
       const restored = await local.kanban({ id: card.id });
       assert.equal(restored.state, 'backlog');
       assert.equal(restored.description, 'Retain the original description');
@@ -4889,6 +4893,8 @@ test('machine permission defaults save independently and survive reload', {
       const open = async () => {
         await page.locator('#modules').click();
         await page.locator('#settings-trigger').click();
+        await page.locator('.settings-nav [aria-controls="dispatch-models-section"]').click();
+        await page.locator('#dispatch-defaults').click();
         await picker.waitFor();
       };
       await open();
@@ -4948,17 +4954,18 @@ test('one machine CLI applies to new Agents from Settings on desktop and mobile'
     async function openSettings() {
       await page.locator('#modules').click();
       await page.locator('#settings-trigger').click();
-      return page.getByRole('region', { name: words.heading });
+      const toc = page.locator('.settings-nav [aria-controls="dispatch-models-section"]');
+      await toc.click();
+      if (mobile && allowCatalog) {
+        assert.equal(await page.locator('#dispatch-defaults').isDisabled(), true);
+        allowCatalog();
+        allowCatalog = undefined;
+      }
+      await page.locator('#dispatch-defaults').click();
+      return page.locator('#machine-cli-defaults-section');
     }
     await page.goto(origin);
     const section = await openSettings();
-    if (mobile) {
-      assert.equal(await section.locator('#machine-agent-default-cli').isVisible(), false);
-      allowCatalog();
-    }
-    const toc = page.locator('.settings-nav [aria-controls="machine-cli-defaults-section"]');
-    await toc.click();
-    assert.equal(await toc.getAttribute('aria-current'), 'location');
     await section.locator('#machine-agent-default-cli').click();
     const picker = page.locator('#picker-dialog:is([open], :popover-open)');
     if (!mobile) {
@@ -5318,10 +5325,9 @@ test('workspace shortcuts escape the focused terminal without entering the pane'
       await page.locator('#chat-menu').filter({ visible: true }).first().click();
       await page.getByText('Agent terminal', { exact: true }).filter({ visible: true }).last().click();
     }
-    await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
     await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
     await page.locator('#link-panel .terminal-initial').waitFor({ state: 'detached' });
-    await page.locator('#link-panel .xterm-helper-textarea').focus();
+    await page.locator('#link-panel .xterm-helper-textarea:focus').waitFor({ state: 'attached' });
     assert.equal(await page.locator('#link-panel .xterm-helper-textarea').evaluate((element) => element === document.activeElement), true);
     await page.keyboard.press('Meta+3');
     await page.waitForFunction(() => document.querySelector('.workspace')?.dataset.module === 'sessions');
@@ -5385,7 +5391,9 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
       assert.equal(await toggle.evaluate((button) => button.style.getPropertyValue('--state-color')), '');
 
       send({ initial: '', cols: pane.cols, rows: pane.rows, control: null });
-      await toolbar.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+      await received.take.promise;
+      send({ writable: true, control: 'holder' });
+      await toolbar.getByRole('button', { name: 'Release input' }).waitFor();
       assert.equal(await dot.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(23, 103, 51)');
       const viewingWidth = await checkAlignment();
       assert.ok(viewingWidth >= 84 && viewingWidth <= 109);
@@ -5405,12 +5413,6 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
         return dot && getComputedStyle(dot).backgroundColor === 'rgb(180, 109, 25)';
       });
       assert.equal(await checkAlignment(), viewingWidth);
-      await click(toolbar.getByRole('button', { name: 'Enable input', exact: true }));
-      await received.take.promise;
-      await checkAlignment();
-      send({ writable: true, control: 'holder' });
-      await toolbar.getByRole('button', { name: 'Release input' }).waitFor();
-      await checkAlignment();
       await click(toolbar.getByRole('button', { name: 'Release input' }));
       await received.release.promise;
       await checkAlignment();
@@ -5968,7 +5970,7 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
     await openAgentTerminal(page);
     await page.locator('#link-panel .terminal-initial').waitFor({ state: 'detached' });
     assert.ok(resizeRequests > 0);
-    await page.getByRole('button', { name: 'Enable input', exact: true }).click();
+    await page.locator('#link-panel .terminal-screen .xterm-helper-textarea:focus').waitFor({ state: 'attached' });
     await page.locator('#link-panel .terminal-screen').getByText('Probe rendered', { exact: true }).waitFor();
     await page.locator('#link-panel .terminal-screen .xterm-helper-textarea').press('x');
     await typed.promise;
@@ -6338,6 +6340,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       const panel = page.locator('#link-panel .side-terminal');
       const screen = panel.locator('.terminal-screen');
       const actions = previewActions(page);
+      await actions.getByRole('button', { name: 'Release input' }).click();
       await page.waitForFunction(() => window.testTerminal?.buffer.active.baseY > 170);
       await screen.evaluate(() => window.testTerminal.scrollToLine(60));
       await settleLayoutFrames(page);
@@ -6454,7 +6457,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       await page.setViewportSize({ width, height: 545 });
       await settleLayoutFrames(page);
       assert.equal(await screen.evaluate(lastVisibleTerminalRow), alternateRow);
-      assert.deepEqual(sent, ['take', 'release']);
+      assert.deepEqual(sent, ['take', 'release', 'take', 'release']);
     } finally { await page.close(); }
   }
 });
@@ -6534,6 +6537,7 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
     const terminal = page.locator('#link-panel .side-terminal');
     const actions = previewActions(page);
     const links = actions.getByRole('button', { name: 'Links', exact: true });
+    await actions.getByRole('button', { name: 'Release input' }).click();
     await page.waitForFunction(() => window.testTerminal?.buffer.active.getLine(0)?.translateToString().includes('docs.github.com'));
     return { terminal, actions, links, sheet: page.locator('#overlay') };
   }
@@ -6771,6 +6775,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   const separator = page.locator('[data-resize-panel="preview"]');
   const open = async () => {
     await openAgentTerminal(page);
+    await actions.getByRole('button', { name: 'Release input' }).click();
     await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   };
   const enable = () => actions.getByRole('button', { name: 'Enable input', exact: true }).click();
@@ -7497,6 +7502,118 @@ for (const mobile of [false, true]) test(`ACP Chat handles forms, permissions, s
   } finally { await page.close(); }
 });
 
+test('Agent terminal keyboard focus stays in xterm until explicit release', { skip: !playwright, timeout: 20000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  const agent = { id: 'focus', kind: 'codex', title: 'Focus fixture', state: 'working', chat: true, thread: randomUUID(),
+    pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4', cols: 80, rows: 24 } };
+  const packets = [];
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, canControl: true }));
+    socket.onMessage((message) => {
+      const packet = JSON.parse(message);
+      packets.push(packet);
+      if (packet.type === 'take') socket.send(JSON.stringify({ writable: true, control: 'self' }));
+      if (packet.type === 'release') socket.send(JSON.stringify({ writable: false, control: null }));
+    });
+  });
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture',
+    state: 'online', snapshotAvailable: true, agents: [agent] }] } }));
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-header-terminal').click();
+    await page.locator('.side-terminal .xterm-helper-textarea:focus').waitFor({ state: 'attached' });
+    for (const key of ['ArrowDown', 'Escape', 'Tab']) await page.keyboard.press(key);
+    await t.waitFor(() => assert.ok(packets.filter((p) => p.type === 'input').length >= 3));
+    await page.keyboard.press('Control+Shift+F6');
+    await t.waitFor(() => assert.ok(packets.some((p) => p.type === 'release')));
+    assert.equal(await page.locator('#link-panel [role="tab"]:focus').count(), 1);
+  } finally { await page.close(); }
+});
+
+test('Codex question yields to a new chat message without submitting the selected answer', {
+  skip: !playwright, timeout: 20000,
+}, async (t) => {
+  const agent = { id: 'question', kind: 'codex', title: 'Question fixture', state: 'blocked', chat: true,
+    thread: randomUUID(), pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
+  const calls = [];
+  let ticket = 1;
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'choose-picker') calls.push([args.action, args.issued]);
+    if (method === 'prompt') calls.push(args.text);
+    return { changed: true, after: 0 };
+  });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+    }] } });
+    if (pathname === '/api/chat-settings') return route.fulfill({ json: calls.length ? { inputReady: true }
+      : { inputReady: false, inputBlock: 'picker', picker: { kind: 'choice', canCompose: true, prompt: 'Choose?',
+        selected: 0, options: ['One', 'Two', 'Other'], key: 'q', issued: ticket } } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [] } });
+    return route.continue();
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-picker').getByText('Confirm · One').waitFor();
+    ticket = 2;
+    await page.locator('#chat-input').fill('Another message');
+    await page.locator('#send').click();
+    await t.waitFor(() => assert.deepEqual(calls, [['main-prompt', 2], 'Another message']));
+  } finally { await page.close(); }
+});
+
+test('TraeX picker releases its own terminal input before confirming and preserves drafts', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4', cols: 80, rows: 24 };
+  const agent = { id: 'trae-picker', kind: 'trae', title: 'TraeX fixture', state: 'blocked', chat: true,
+    conversation: 'terminal', pane, thread: randomUUID() };
+  const calls = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'open') return { watch: 1, initial: '', seq: 0, rows: pane.rows, cols: pane.cols };
+    if (method === 'read') return { seq: args.after };
+    if (method === 'choose-picker') calls.push(args);
+    return { changed: true };
+  });
+  const page = await browser.newPage({ hasTouch: true, viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+    }] } });
+    if (pathname === '/api/chat-settings') return route.fulfill({ json: calls.length ? { inputReady: true }
+      : { inputReady: false, inputBlock: 'picker', picker: { kind: 'choice', cwd: '/work', context: '请选择？',
+        selected: 0, options: ['允许', '拒绝', 'Other'], key: 'v1', issued: 5 } } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [] } });
+    return route.continue();
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await openAgentTerminal(page);
+    const enable = previewActions(page).getByRole('button', { name: 'Enable input', exact: true });
+    await previewActions(page).getByRole('button', { name: /^(Enable|Release) input$/ }).waitFor();
+    if (await enable.isVisible()) await enable.click();
+    await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
+    const draft = page.locator('#link-panel .side-terminal [data-terminal-form] input');
+    await draft.fill('unsent text');
+    const response = page.waitForResponse((r) => r.url().endsWith('/api/choose-picker'));
+    await page.locator('#chat-picker').getByText('Confirm · 允许').click();
+    assert.equal((await response).status(), 200);
+    assert.deepEqual(calls.map((args) => args.action), ['confirm']);
+    await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+    assert.equal(await draft.inputValue(), 'unsent text');
+  } finally { await page.close(); }
+});
+
 for (const mobile of [false, true]) test(`Chat handles a directory decision and numbered choices on ${mobile ? 'mobile' : 'desktop'}`, {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {
@@ -7961,7 +8078,6 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await queuePermission();
     await openAgentTerminal(page);
-    await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
     await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
     await terminal.locator('[data-key="Esc"]').click();
     assert.deepEqual(await inputStarted.promise, { watch: 1, data: '\x1b', bracketed: false, submit: false });
@@ -7988,7 +8104,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     assert.deepEqual(promptRequests, Array(mobile ? 2 : 1).fill(delivered[0]));
     if (mobile) {
       await openAgentTerminal(page);
-      await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
+      await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
       await terminalDraft.waitFor();
     }
     assert.equal(await terminalDraft.inputValue(), 'Unsent terminal text');
@@ -9027,7 +9143,7 @@ test('the Agent breadcrumb switches conversations and opens a pinned pane previe
       assert.equal(await page.locator('#detail-session-pane').isVisible(), false);
       await previewActions(page).locator('[data-terminal-state]').getByText('Viewing', { exact: true }).waitFor();
       assert.deepEqual(watches, [['local', opencode.pane.key]]);
-      assert.equal(control.includes('take'), false);
+      await t.waitFor(() => assert.equal(control.filter(type => type === 'take').length, 1));
       await click(page.locator('#close-link-panel:visible, #back-link-panel:visible'));
       await terminal.waitFor({ state: 'hidden' });
       assert.equal(page.url(), chatUrl);
@@ -9435,11 +9551,22 @@ test('Settings opens with the platform shortcut and restores composer focus', {
       assert.equal(await settings.isVisible(), false);
       await page.keyboard.press(modifier + '+,');
       await settings.waitFor();
-      assert.equal(await page.locator('#settings-close').evaluate((control) => control === document.activeElement), true);
+      assert.equal(await settings.locator('.settings-sheet').evaluate((panel) => panel === document.activeElement), true);
       assert.equal(await composer.inputValue(), 'Keep this keyboard draft');
       await page.keyboard.press('Escape');
       await settings.waitFor({ state: 'hidden' });
       await page.waitForFunction(() => document.activeElement?.id === 'chat-input');
+
+      for (const dismissal of ['Escape', 'click']) {
+        await page.locator('#history').focus();
+        await page.keyboard.press(modifier + '+,');
+        await settings.waitFor();
+        if (dismissal === 'Escape') await page.keyboard.press('Escape');
+        else await page.locator('#settings-close').click();
+        await page.waitForFunction(() => document.activeElement?.id === 'detail-name');
+        assert.equal(await page.locator('#history:focus-visible').count(), 0);
+        assert.equal(await composer.inputValue(), 'Keep this keyboard draft');
+      }
 
       await page.locator('#modules').click();
       const trigger = page.locator('#settings-trigger');
@@ -11111,7 +11238,7 @@ test('mobile Agent terminal preview reflows safely and keeps shared output reada
   const terminal = page.locator('#link-panel .side-terminal');
   const screen = terminal.locator('.terminal-screen');
   await page.waitForFunction(() => window.testTerminal?.cols < 80 && window.testTerminal.options.fontSize >= 13.9);
-  await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
+  await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
   await page.waitForFunction(() => window.testTerminal.cols < 80 && window.testTerminal.options.fontSize >= 13.9);
   assert.ok(Number(await tmux('display-message', '-p', '-t', id, '#{pane_width}')) < 80);
   await tmux('send-keys', '-t', id, "i=0; while [ \"$i\" -lt 150 ]; do i=$((i + 1)); printf 'preview-%03d\\n' \"$i\"; done", 'Enter');
@@ -11749,6 +11876,9 @@ test('a shared large alternate-screen grid stays readable and pans without input
         await page.locator('#groups').getByText(agent.title, { exact: true }).click();
         if (await page.locator('#chat-header-terminal').isVisible()) await openAgentTerminal(page);
         else { await page.locator('#chat-menu').filter({ visible: true }).first().click(); await page.getByText('Agent terminal', { exact: true }).filter({ visible: true }).last().click(); }
+        // Opening Agent terminal now requests input. Pan only after returning to Viewing.
+        await previewActions(page).getByRole('button', { name: 'Release input', exact: true }).click();
+        await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
       } else {
         await page.locator('#groups').getByText(session.title, { exact: true }).click();
         await page.locator('#groups .pane-row').first().click();
@@ -11987,7 +12117,11 @@ test('Mermaid previews keep labels readable, use pane height and honor reduced m
       const trigger = page.locator('#link-tab-trigger');
       assert.equal(await trigger.locator('.link-tab-kind use').getAttribute('href'), '#icon-grouped-sort');
       if (mobile) await trigger.tap(); else await trigger.click();
-      assert.equal(await page.locator('.link-tab-options').getByRole('button', { name: 'Mermaid diagram', exact: true }).locator('use').getAttribute('href'), '#icon-grouped-sort');
+      const option = page.locator('.link-tab-options').getByRole('button', { name: 'Mermaid diagram', exact: true });
+      assert.equal(await option.locator('use').getAttribute('href'), '#icon-grouped-sort');
+      await page.locator('.link-tab-options .link-tab-close').press('Shift+Tab');
+      assert.ok(await option.evaluate((el) => el.matches(':focus-visible')
+        && getComputedStyle(el.closest('.link-tab')).outlineStyle === 'solid'));
     } finally { await page.close(); }
   }
 });
@@ -12438,7 +12572,12 @@ test('mobile terminal entries use the available character grid at a readable siz
         measured.push(sizes);
         return sizes;
       };
-      const viewing = await snapshot('Viewing');
+      const initialControl = side ? await snapshot('Automatic input') : null;
+      if (side) {
+        await actions.getByRole('button', { name: 'Release input' }).click();
+        await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+      }
+      const viewing = await snapshot('Viewing', (size) => !initialControl || size.rows > initialControl.rows);
       await actions.getByRole('button', { name: 'Enable input', exact: true }).click();
       await actions.getByRole('button', { name: 'Release input' }).waitFor();
       const controlling = await snapshot('Controlling', (size) => size.rows < viewing.rows);
@@ -12859,7 +12998,6 @@ test('chat and terminal retire real tmux completion events with native alerts mu
         await groups.locator('[data-record^="completion-peer/' + target.id + '/"]').first().click();
         if (view === 'preview' || view === 'thumb') {
           await openAgentTerminal(page);
-          await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
           await previewActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
         } else await page.locator('#chat-input').waitFor();
       }
@@ -13886,6 +14024,10 @@ test('update history opens after a verified update and synchronizes tabs', {
         await first.reload();
         const dialog = first.locator('#changelog-dialog');
         await dialog.getByText('Improve input').waitFor();
+        assert.equal(await dialog.locator('.sheet:focus').count(), 1);
+        assert.equal(await dialog.locator('button:focus-visible').count(), 0);
+        await first.keyboard.press('Tab');
+        assert.equal(await dialog.locator('#changelog-close:focus-visible').count(), 1);
         assert.equal(await dialog.getByText('Fix terminal contrast').count(), 1);
         if (process.env.WORKBENCH_CHANGELOG_EVIDENCE) await first.screenshot({ path: join(process.env.WORKBENCH_CHANGELOG_EVIDENCE, mobile ? 'phone.png' : 'desktop.png') });
         const second = await context.newPage(); await second.goto(origin + '/sessions');
@@ -14765,5 +14907,358 @@ test('folder bodies and shared dropdowns animate only with full motion', {
       await page.locator('dialog.overlay[popover]:visible').first().waitFor({ state: 'hidden' });
       assert.deepEqual(await page.evaluate(() => window.motionEvents), enabled ? ['open', 'close'] : [], id);
     }
+  }
+});
+
+test('folder state counts follow visible rows and remain readable when folded', {
+  skip: !playwright, timeout: 30000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const group = 'Build and integration across multiple platforms';
+  const agents = ['blocked', 'done', 'working', 'background', 'blocked', 'idle', 'blocked', 'working'].map((state, i) => ({
+    id: 'row-' + i, title: 'Conversation ' + i, session: 'Workbench', kind: 'codex', state, stale: i === 7,
+    thread: randomUUID(), organization: { group, tags: ['Team', 'Build'] },
+    pane: { key: '1.2.3.' + i, pane: '%' + i, window: '@' + i, session: '$0' },
+  }));
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 320 : 1280, height: 760 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(5000);
+    try {
+      await page.route('**/api/**', (route) => {
+        const { pathname } = new URL(route.request().url());
+        if (pathname === '/api/session') return route.continue();
+        if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+          id: 'local', name: 'Fixture', state: 'online', agents, pinnedAgents: [agents[6]],
+        }] } });
+        return route.fulfill({ json: {} });
+      });
+      await page.goto(origin + '/agents');
+      const folder = page.locator('[data-agent-folder] .agent-section-head');
+      const header = folder.locator('.agent-section-heading');
+      const distribution = folder.locator('.record-state-counts');
+      await distribution.waitFor();
+      assert.equal(await folder.locator('.record-count').textContent(), '7');
+      assert.deepEqual(await distribution.locator('span').allTextContents(), ['2', '1', '1', '1']);
+      assert.equal(await page.locator('#agent-pins .record-state-counts').textContent(), '1');
+      assert.equal(await header.getAttribute('aria-description'), 'Blocked 2 · Done 1 · Working 1 · Background 1');
+      if (mobile) await header.tap();
+      else {
+        await distribution.hover();
+        await page.getByText('Blocked 2 · Done 1 · Working 1 · Background 1', { exact: true }).waitFor();
+        await header.press('Enter');
+      }
+      await folder.locator('[aria-expanded=false].agent-section-heading').waitFor();
+      assert.equal(await distribution.isVisible(), true);
+      assert.ok(await folder.evaluate((row) => row.scrollWidth <= row.clientWidth
+        && row.querySelector('.record-copy').clientWidth > 36));
+      if (process.env.WORKBENCH_FOLDER_SCREENSHOTS) await folder.screenshot({
+        path: join(process.env.WORKBENCH_FOLDER_SCREENSHOTS, mobile ? 'phone.png' : 'desktop.png'),
+      });
+      await folder.locator('.item-menu').click();
+      const detail = page.locator('#overlay .record-state-counts.detailed');
+      await detail.waitFor();
+      assert.deepEqual(await detail.locator('span').allTextContents(), ['Blocked 2', 'Done 1', 'Working 1', 'Background 1']);
+      assert.ok(await detail.evaluate((el) => el.scrollWidth <= el.clientWidth));
+      await page.keyboard.press('Escape');
+      await page.locator('#state-filter-trigger').click();
+      const filter = page.locator('#state-filter-popover');
+      const blocked = filter.locator('[data-filter-key="state/blocked"]');
+      await blocked.click();
+      assert.equal(await folder.locator('.record-count').textContent(), '2');
+      assert.deepEqual(await distribution.locator('span').allTextContents(), ['2']);
+      await filter.locator('[data-filter-key="state/idle"]').click();
+      await blocked.click();
+      assert.equal(await folder.locator('.record-count').textContent(), '1');
+      assert.equal(await distribution.count(), 0);
+      assert.equal(await header.getAttribute('aria-expanded'), 'false');
+    } finally { await page.close(); }
+  }
+});
+
+test('keyboard focus frames complete preview tabs and the visible chat viewport', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1600, height: 850 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  try {
+    const { tab } = await openTestDiagram(page, origin, 'LR');
+    const close = page.locator('#link-tabs .link-tab-close');
+    const row = page.locator('#link-tabs .link-tab');
+    const initial = await row.boundingBox();
+    const screenshot = async (name, locator) => {
+      if (process.env.WORKBENCH_FOCUS_SCREENSHOTS) await locator.screenshot({
+        path: join(process.env.WORKBENCH_FOCUS_SCREENSHOTS, name + '.png'),
+      });
+    };
+    await close.press('Shift+Tab');
+    assert.ok(await tab.evaluate((el) => el.matches(':focus-visible') && getComputedStyle(el).outlineStyle === 'none'));
+    for (const target of [tab, close]) {
+      if (target === close) await page.keyboard.press('Tab');
+      assert.ok(await target.evaluate((el) => el.matches(':focus-visible')));
+      assert.ok(await row.evaluate((el) => {
+        const style = getComputedStyle(el);
+        const frame = el.getBoundingClientRect();
+        const clip = el.closest('.link-tabs').getBoundingClientRect();
+        return style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2
+          && parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset) <= 0
+          && frame.left >= clip.left && frame.right <= clip.right
+          && frame.right >= el.lastElementChild.getBoundingClientRect().right;
+      }));
+      assert.deepEqual(await row.boundingBox(), initial);
+      await screenshot(target === tab ? 'tab' : 'close', page.locator('#link-tabs'));
+    }
+    assert.equal(await close.evaluate((el) => getComputedStyle(el).outlineStyle), 'solid');
+    const history = page.locator('#history');
+    await history.focus();
+    assert.ok(await history.evaluate((el) => {
+      const frame = getComputedStyle(el.parentElement, '::before');
+      return el.matches(':focus-visible') && getComputedStyle(el).outlineStyle === 'none'
+        && frame.outlineStyle === 'solid' && frame.outlineOffset === '-2px' && frame.pointerEvents === 'none'
+        && Math.abs(parseFloat(frame.height) - el.parentElement.getBoundingClientRect().height) < 1
+        && el.clientHeight > el.parentElement.clientHeight;
+    }));
+    await screenshot('chat', page.locator('#chat'));
+  } finally { await page.close(); }
+});
+
+test('Switch coding agent requests a guarded peer handoff on the selected thread', {
+  skip: !playwright, timeout: 25000,
+}, async (t) => {
+  const source = { id: 'agent-' + '1'.repeat(24), thread: randomUUID(), title: 'Peer fixture',
+    kind: 'codex', state: 'idle', chat: true, canClose: true,
+    pane: { key: '1.2.3.5', pane: '%3', session: '$1', window: '@3' } };
+  const { origin, browser } = await fixture(t, (method) => method === 'catalog'
+    ? { snapshotAvailable: true, agents: [source] } : {});
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  const requests = [];
+  await page.route('**/api/prompt', (route) => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(origin + '/agents');
+  for (const [label, profile] of [['TraeX', 'traex-machine'], ['Antigravity (AGY)', 'agy-machine']]) {
+    await page.locator('.record-row').filter({ hasText: 'Peer fixture' }).locator('button.item-menu').click();
+    await page.getByRole('button', { name: 'Switch coding agent', exact: true }).click();
+    const overlay = page.locator('#overlay');
+    await overlay.getByRole('button', { name: /Target CLI/ }).click();
+    await page.locator('#picker-options').getByText(label, { exact: true }).click();
+    await overlay.locator('textarea').fill('Keep the tests');
+    await overlay.getByRole('button', { name: 'Request handoff' }).click();
+    await overlay.waitFor({ state: 'hidden' });
+    const body = requests.at(-1);
+    assert.equal(body.agent, source.id);
+    assert.equal(body.thread, source.thread);
+    assert.equal(body.pane, source.pane.key);
+    assert.ok(body.text.includes('agent handoff --require-accept --target ' + profile));
+    assert.ok(body.text.includes('--request-id ' + body.requestId));
+    assert.ok(body.text.includes('Keep the tests'));
+  }
+  assert.equal(requests.length, 2);
+});
+
+test('selected pinned chat follows only an accepted in-place replacement', {
+  skip: !playwright, timeout: 25000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 760 } });
+  page.setDefaultTimeout(10000);
+  const first = { id: 'source', thread: randomUUID(), title: 'Queue fix', kind: 'codex', chat: true, state: 'idle',
+    pane: { key: '1.2.3.4', pane: '%3', session: '$1', window: '@9' } };
+  let agent = first;
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', agents: [agent], pinnedAgents: [agent],
+    }] } });
+    return route.fulfill({ json: { messages: [], before: null } });
+  });
+  await page.goto(origin + '/agents');
+  await page.locator('#agent-pins .record-open').click();
+  agent = { ...first, id: 'target', kind: 'trae', thread: randomUUID(),
+    pane: { ...first.pane, pane: '%7', key: '1.2.7.8' },
+    organization: { group: 'Tools', tags: [], replaces: 'source/1.2.3.4' } };
+  await page.waitForFunction((thread) => JSON.parse(sessionStorage.getItem('workbench.navigation-v1/' + history.state?.workbench))?.view?.conversation?.thread === thread, agent.thread);
+  assert.match(await page.locator('#agent-pins .record-open[aria-current=true]').innerText(), /Queue fix/);
+});
+
+test('peer handoff progress survives reload, retries the accepted pair and cancels the countdown', {
+  skip: !playwright, timeout: 25000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  const source = { id: 'source', thread: randomUUID(), title: 'Queue fix', kind: 'codex', chat: true, state: 'idle',
+    pane: { key: '1.2.3.4', pane: '%3', session: '$1', window: '@9' } };
+  const profile = 'traex-machine';
+  const token = randomUUID();
+  const state = (phase, time) => ({ marker: [token, profile, phase, time, '%7'].join(':'), phase, profile, time, target: '%7' });
+  source.pane.handoff = state('blocked', 0);
+  const actions = [];
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', agents: [source], pinnedAgents: [source],
+    }] } });
+    if (pathname === '/api/peer-handoff') {
+      const { action, expected } = route.request().postDataJSON();
+      assert.equal(expected, source.pane.handoff.marker);
+      actions.push(action);
+      source.pane.handoff = action === 'retry' ? state('countdown', Math.floor(Date.now() / 1000) + 15) : undefined;
+    }
+    if (pathname === '/api/prompt') actions.push('prompt');
+    return route.fulfill({ json: { messages: [], before: null } });
+  });
+  await page.goto(origin + '/agents');
+  await page.locator('#agent-pins .record-open').click();
+  const progress = page.locator('#peer-progress');
+  await progress.getByText(/Automatic close stopped/).waitFor();
+  await page.reload();
+  await progress.getByRole('button', { name: 'Retry' }).click();
+  await progress.getByText(/Safe close check/).waitFor();
+  assert.match(await progress.getByRole('timer').innerText(), /s left/);
+  await progress.getByRole('button', { name: 'Cancel handoff' }).click();
+  await progress.waitFor({ state: 'hidden' });
+  assert.deepEqual(actions, ['retry', 'cancel']);
+});
+
+test('dispatch matrix edits and resets one verified cell on desktop and phone', {
+  skip: !playwright, timeout: 50000,
+}, async (t) => {
+  const policy = { terra: { cli: 'codex', model: 'core', effort: 'medium', speed: 'standard' } };
+  const providers = ['codex', 'traex', 'antigravity'].map((id) => ({ id, managed: true, executorVerifiedLaunch: true,
+    models: id === 'antigravity' ? ['low', 'high'].map((e) => ({ id: 'gem-' + e, label: 'Gem (' + e + ')', efforts: [] }))
+      : [{ id: 'core', label: 'Core', efforts: ['medium', 'high'] }] }));
+  providers[0].permissionModes = ['ask', 'auto', 'default', 'yolo'];
+  providers.push({ id: 'opencode', managed: true, executorVerifiedLaunch: false, permissionModes: ['auto', 'default'],
+    models: [{ id: 'vendor/model', label: 'Model', efforts: [] }] });
+  const machineCliDefaults = { permission: { revision: 1, mode: 'yolo' }, permissionOverrides: { revision: 0, modes: {} } };
+  const matrix = { revision: 0, cells: {} };
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { agents: [], sessions: [], snapshotAvailable: true };
+    if (method === 'launch-options' && args.target === 'dispatch-models') return { providers, matrix, policy, machineCliDefaults };
+    if (method === 'launch-options' && args.target === 'machine-defaults') return {
+      machineCliDefaultsProtocol: 1, machineCliDefaults, providers,
+    };
+    if (method === 'set-machine-cli-default') {
+      const saved = machineCliDefaults.permissionOverrides;
+      assert.equal(args.role, 'cli-permission');
+      assert.equal(args.revision, saved.revision);
+      assert.equal(args.cli, 'codex');
+      saved.revision++;
+      if (args.mode === 'inherit') delete saved.modes.codex;
+      else saved.modes.codex = args.mode;
+      return saved;
+    }
+    if (method === 'set-dispatch-model') {
+      assert.equal(args.revision, matrix.revision);
+      matrix.revision++;
+      matrix.cells[args.tier] = args.profile ? { [args.cli]: args.profile } : {};
+      return matrix;
+    }
+    return {};
+  });
+  for (const width of [1280, 390]) {
+    const page = await browser.newPage({ viewport: { width, height: 850 }, isMobile: width < 600, hasTouch: width < 600,
+      serviceWorkers: 'block' });
+    page.setDefaultTimeout(5000);
+    page.on('pageerror', (e) => console.error(e.message));
+    try {
+      let release;
+      const pending = new Promise((resolve) => { release = resolve; });
+      await page.route('**/api/dispatch-models?*', async (route) => { await pending; await route.continue(); });
+      await page.goto(origin + '/agents');
+      await page.locator('#modules').click();
+      await page.locator('#settings-trigger').click();
+      await page.locator('.settings-nav [aria-controls="dispatch-models-section"]').click();
+      const table = page.locator('.dispatch-table');
+      const cell = table.locator('[data-tier="terra"][data-cli="codex"]');
+      await table.locator('.dispatch-placeholder').first().waitFor();
+      const height = await table.evaluate((e) => e.closest('section').offsetHeight);
+      release();
+      await cell.waitFor();
+      assert.equal(await table.evaluate((e) => e.closest('section').offsetHeight), height);
+      assert.equal(await table.locator('thead th').count(), 8);
+      assert.ok(await table.evaluate((e) => {
+        const host = e.parentElement;
+        const section = e.closest('section');
+        return host.scrollWidth > host.clientWidth && section.scrollWidth <= section.clientWidth + 1;
+      }));
+      const control = table.locator('[data-permission-cli=codex]');
+      const modeEditor = page.locator('.dispatch-editor');
+      const setPermission = async (label) => {
+        await control.click();
+        await modeEditor.locator('.picker-button').click();
+        await page.locator('#picker-options').getByText(label, { exact: true }).click();
+        await modeEditor.getByText('Save', { exact: true }).click();
+        await modeEditor.waitFor({ state: 'hidden' });
+      };
+      await setPermission('Ask when needed');
+      assert.equal(machineCliDefaults.permissionOverrides.modes.codex, 'ask');
+      assert.match(await control.innerText(), /Ask/);
+      await setPermission('Inherit · YOLO');
+      assert.deepEqual(machineCliDefaults.permissionOverrides.modes, {});
+      assert.match(await control.innerText(), /YOLO/);
+      assert.equal(await table.locator('[data-tier=terra][data-cli=opencode]').isEnabled(), true);
+      assert.equal(await table.locator('[data-permission-cli=pi]').isEnabled(), false);
+      const grid = page.locator('#dispatch-grid');
+      await grid.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+      assert.ok(await table.evaluate((el) => {
+        const row = el.rows[1];
+        const host = el.parentElement.getBoundingClientRect();
+        return Math.abs(row.cells[0].getBoundingClientRect().left - host.left) <= 1
+          && row.cells[7].getBoundingClientRect().right <= host.right;
+      }));
+      await grid.evaluate((el) => { el.scrollLeft = 0; });
+      if (width > 600) {
+        await cell.focus();
+        await page.keyboard.press('ArrowRight');
+        assert.equal(await page.evaluate(() => document.activeElement.dataset.cli), 'traex');
+        await page.keyboard.press('ArrowLeft');
+        await page.keyboard.press('Enter');
+      } else await cell.tap();
+      const editor = page.locator('.dispatch-editor');
+      const pick = async (label, value) => {
+        await editor.getByRole('button', { name: new RegExp(label) }).click();
+        await page.locator('#picker-options').getByText(value, { exact: true }).click();
+      };
+      await pick('Thinking level', 'high');
+      await pick('Speed', 'fast');
+      assert.match(await editor.locator('.dispatch-preview').innerText(), /medium.*standard[\s\S]+high.*fast/);
+      await editor.getByText('Save', { exact: true }).click();
+      await cell.getByText('Set on this machine').waitFor();
+      assert.deepEqual(matrix.cells.terra.codex, { ...policy.terra, effort: 'high', speed: 'fast' });
+      await cell.click();
+      await editor.getByText('Restore inheritance').click();
+      await page.keyboard.press('Escape');
+      await editor.waitFor({ state: 'hidden' });
+      assert.equal(matrix.cells.terra.codex.speed, 'fast');
+      await cell.click();
+      await editor.getByText('Restore inheritance').click();
+      await editor.getByText('Save', { exact: true }).click();
+      await cell.getByText('Inherited · Global').waitFor();
+      assert.deepEqual(matrix.cells.terra, {});
+      if (width < 600) {
+        await cell.focus();
+        await page.keyboard.press('ArrowRight');
+        await page.keyboard.press('ArrowRight');
+        assert.ok(await grid.evaluate((el) => el.scrollLeft > 0));
+        await page.keyboard.press('ArrowLeft');
+        assert.ok(await table.evaluate((el) => document.activeElement.getBoundingClientRect().left >=
+          el.rows[1].cells[0].getBoundingClientRect().right));
+        const agy = table.locator('[data-tier="sol"][data-cli="antigravity"]');
+        await agy.evaluate((el) => el.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+        await agy.tap();
+        await pick('Model', 'Gem');
+        await pick('Thinking level', 'low');
+        await editor.getByText('Save', { exact: true }).tap();
+        await table.getByText('Set on this machine').waitFor();
+        assert.equal(matrix.cells.sol.antigravity.model, 'gem-low');
+      }
+    } finally { await page.close(); }
   }
 });

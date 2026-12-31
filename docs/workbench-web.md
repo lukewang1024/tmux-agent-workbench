@@ -629,6 +629,26 @@ description, history, assignments, confirmations, and related tasks remain
 available. A Web Administrator can choose **Reopen task** and enter a reason.
 Check the current assignments before restarting work.
 
+## Diagnose delayed snapshots
+
+Open `/api/query-metrics` as the gateway administrator. Timings are in
+milliseconds. Each stage keeps the most recent 256 durations in memory.
+Counts and failures cover the running gateway process and reset on restart.
+No process IDs, file paths or conversation content appear in these metrics.
+
+- Compare `gatewayLocal` and `gatewayPeer` with the 300 ms wait budget.
+  A wait can expire while the previous snapshot is still fresh.
+- Check `live.localWaitExpired` for waits over budget and `live.localDelayed`
+  for responses that actually served a delayed local snapshot. The reasons
+  are `invalidated` after a write, `failed` on a rejected read, `unavailable`
+  on an incomplete inventory and `expired` after the freshness window.
+  These fields appear on the first occurrence. `live.lastLocalDelay`
+  includes the observation time in Unix milliseconds and snapshot age.
+- Compare `snapshotTotal`, `snapshotInventory`, `snapshotCore`,
+  `snapshotPanes`, `snapshotPs`, `adapterDiscovery` and `adapterStatus`.
+  Provider checks overlap. Their durations cannot be added together.
+  `layout`, `chatRead` and `chatCheck` measure narrower requests separately.
+
 ## Switching a coding agent
 
 In **Agents**, open **Switch coding agent** from the Agent menu.
@@ -718,8 +738,14 @@ current revision before each change.
 
 Use `kanban update ID --revision N --requires-user --note REASON` whenever
 verification is unavailable or the change involves credentials, permissions,
-irreversible production writes or bulk cleanup. Automatic text checks are
-only a fallback. The user decides the outcome in the task status editor.
+irreversible production writes or bulk cleanup. Before acting, request a linked confirmation
+with `direction confirmations request --task ID --title DECISION --message QUESTION`.
+The user can reply with exactly `/approve` or `批准` for each request since
+the latest escalation. Wait for delivery before proceeding. A skipped request,
+a peer reply or any other text does not authorize the action. If the scope
+changes, escalate again and request a new decision. Verified completion still
+requires evidence. The user can also set the outcome in the task status editor.
+Title and description text do not determine whether approval is required.
 
 ## Automatic Agent close
 

@@ -182,7 +182,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     if (trigger?.ownerDocument === panel.ownerDocument && !panel.contains(trigger)) view.opener = trigger;
     view.selected = key;
     show();
-    tabBar.focusCurrent();
+    if (source.kind !== 'terminal') tabBar.focusCurrent();
     return true;
   }
 
@@ -364,6 +364,15 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       closeTabsToRight: tabsToRight().length ? () => closeTabs(tabsToRight()) : undefined,
     });
   }
+
+  panel.addEventListener('keydown', (event) => {
+    if (event.key !== 'F6' || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey
+        || !event.target.closest('.side-terminal')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    tabs.get(view.selected)?.terminal?.releaseInput();
+    tabBar.focusCurrent();
+  }, { capture: true });
 
   toggle.addEventListener('click', () => {
     if (toggle.hidden) return;

@@ -30,7 +30,7 @@ use crate::ui_language::text as tr;
 #[derive(Debug, Clone)]
 enum Row {
     Section(&'static str),
-    AgentGroup(String),
+    AgentGroup(Folder),
     Session(SessionSnapshot),
     SessionSub(SessionSnapshot),
     Task(TaskSummary),
@@ -43,6 +43,99 @@ enum Row {
     Detail(String, String),
     Conversation(AgentSnapshot, ConversationSnapshot),
     Spacer,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Folder {
+    name: String,
+    folded: bool,
+    total: usize,
+    counts: [usize; 4],
+}
+impl Folder {
+    fn count(&mut self, agent: &AgentSnapshot) {
+        self.total += 1;
+        if !agent.exited
+            && !agent.stale
+            && let Some(i) = FILTERED_AGENT_STATES[..4]
+                .iter()
+                .position(|state| *state == agent.display_state)
+        {
+            self.counts[i] += 1;
+        }
+    }
+    fn line(&self, width: u16, selected: bool, palette: SidebarPalette) -> Line<'static> {
+        let width = usize::from(width);
+        let style = Style::default()
+            .fg(if selected {
+                palette.foreground
+            } else {
+                palette.muted
+            })
+            .add_modifier(Modifier::BOLD);
+        let mut suffix = vec![Span::styled(format!(" {} ⋯ ", self.total), style)];
+        let mut room = width.saturating_sub(suffix[0].width());
+        if width < 12 {
+            suffix.clear();
+            room = width;
+        }
+        for (state, count) in FILTERED_AGENT_STATES.iter().zip(self.counts) {
+            if count == 0 {
+                continue;
+            }
+            let text = format!(" {}{}", glyph(*state), count);
+            let size = Span::raw(&text).width();
+            if suffix.is_empty() || room < size + 7 {
+                break;
+            }
+            room -= size;
+            let pos = suffix.len() - 1;
+            suffix.insert(
+                pos,
+                Span::styled(
+                    text,
+                    Style::default().fg(state_color_with_palette(*state, palette)),
+                ),
+            );
+        }
+        let title = fit_text(
+            &format!("{} {}", if self.folded { "▸" } else { "▾" }, self.name),
+            room,
+        );
+        let pad = room.saturating_sub(Span::raw(&title).width());
+        suffix.insert(
+            0,
+            Span::styled(format!("{title}{}", " ".repeat(pad)), style),
+        );
+        let line = Line::from(suffix);
+        if selected {
+            line.style(Style::default().bg(palette.selection))
+        } else {
+            line
+        }
+    }
+}
+enum FolderEdit {
+    Set(String, bool),
+    All(bool, Vec<String>),
+    Only(String, Vec<String>),
+}
+impl FolderEdit {
+    fn apply(self, folded: &mut HashSet<String>) {
+        match self {
+            Self::Set(name, fold) => set_membership(folded, &name, fold),
+            Self::All(fold, names) => {
+                folded.clear();
+                if fold {
+                    folded.extend(names)
+                }
+            }
+            Self::Only(name, names) => {
+                folded.extend(names);
+                folded.remove(&name);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1241,16 +1334,9 @@ fn style_hover(line: Line<'static>, hovered: bool, palette: SidebarPalette) -> L
     }
 }
 
-fn mark_foreground(
-    mut line: Line<'static>,
-    state: DisplayState,
-    palette: SidebarPalette,
-) -> Line<'static> {
+fn mark_foreground(mut line: Line<'static>, palette: SidebarPalette) -> Line<'static> {
     if let Some(first) = line.spans.iter_mut().find(|span| !span.content.is_empty()) {
-        let marker = Span::styled(
-            "▏",
-            first.style.fg(state_color_with_palette(state, palette)),
-        );
+        let marker = Span::styled("▏", first.style.fg(palette.accent));
         if first.content.starts_with(' ') {
             first.content.to_mut().remove(0);
         } else {
@@ -1301,9 +1387,18 @@ struct AgentFacets {
     query: String,
     selected: HashSet<String>,
     folded: HashSet<String>,
+    search_folded: HashSet<String>,
 }
 
 impl AgentFacets {
+    fn folds(&self) -> &HashSet<String> {
+        if self.query.trim().is_empty() {
+            &self.folded
+        } else {
+            &self.search_folded
+        }
+    }
+
     fn filtering(&self) -> bool {
         !self.selected.is_empty() || !self.query.trim().is_empty()
     }
@@ -1343,7 +1438,7 @@ impl AgentFacets {
 
     fn options(&self, snapshot: &Snapshot, groups: bool) -> Vec<String> {
         let mut options = if groups {
-            self.folded.clone()
+            self.folds().clone()
         } else {
             self.selected.clone()
         };
@@ -1507,6 +1602,8 @@ enum AgentChoice {
     Sort(AgentSort),
     FoldAll(bool),
     Group(usize),
+    OnlyFolder,
+    FolderStatus(usize, usize),
     Clear,
     Notice(String, String),
     Empty,
@@ -1561,6 +1658,23 @@ fn notification_header(
 }
 
 impl HeaderDropdown {
+    fn folder(folder: &Folder, facets: &AgentFacets, snapshot: &Snapshot) -> Self {
+        use AgentChoice::*;
+        let mut options = facets.options(snapshot, true);
+        options.retain(|name| name != &folder.name);
+        options.insert(0, folder.name.clone());
+        let mut choices = vec![Group(0), OnlyFolder, FoldAll(false), FoldAll(true)];
+        for (i, count) in folder.counts.iter().enumerate() {
+            if *count > 0 {
+                choices.push(FolderStatus(i, *count));
+            }
+        }
+        let mut menu = DropdownKind::Facets(choices.len(), 'i').open(0);
+        menu.options = options;
+        menu.choices = choices;
+        menu
+    }
+
     fn agents(key: char, snapshot: &Snapshot, facets: &AgentFacets) -> Self {
         use AgentChoice::*;
         let options = if key == 'b' {
@@ -1604,7 +1718,7 @@ impl HeaderDropdown {
                     Sort(AgentSort::Grouped),
                     Sort(AgentSort::Prioritized),
                     Heading(tr("Groups", "分组")),
-                    FoldAll(!options.iter().any(|x| facets.folded.contains(x))),
+                    FoldAll(!options.iter().any(|x| facets.folds().contains(x))),
                 ]);
                 choices.extend((0..options.len()).map(Group));
             }
@@ -1783,8 +1897,21 @@ impl HeaderDropdown {
                             .into(),
                             accent,
                         ),
+                        OnlyFolder => (
+                            "›",
+                            tr("Expand only this folder", "仅展开此文件夹").into(),
+                            accent,
+                        ),
+                        FolderStatus(i, n) => {
+                            let state = FILTERED_AGENT_STATES[*i];
+                            (
+                                glyph(state),
+                                format!("{}  {n}", state_name(state)),
+                                state_color_with_palette(state, palette),
+                            )
+                        }
                         Group(i) => (
-                            if facets.folded.contains(&self.options[*i]) {
+                            if facets.folds().contains(&self.options[*i]) {
                                 "▸"
                             } else {
                                 "▾"
@@ -2003,6 +2130,7 @@ fn event_loop(
     };
     let mut disclosure = store.read().unwrap_or_default();
     let mut pending_disclosure = None;
+    let mut folder_edit: Option<FolderEdit> = None;
     let mut expanded = HashSet::new();
     for (key, open) in &disclosure.teams {
         set_membership(&mut expanded, key, *open);
@@ -2204,15 +2332,30 @@ fn event_loop(
             }
             dirty = true;
         }
-        if let Some(latest) = pending_disclosure.take()
-            && latest != disclosure
+        let mut refold = false;
+        if let Some(edit) = folder_edit.take() {
+            if facets.query.trim().is_empty() {
+                pending_disclosure = Some(store.change(|state| edit.apply(&mut state.folded))?);
+            } else {
+                edit.apply(&mut facets.search_folded);
+                refold = true;
+            }
+        }
+        if refold
+            || pending_disclosure
+                .as_ref()
+                .is_some_and(|latest| latest != &disclosure)
         {
-            disclosure = latest;
+            if let Some(latest) = pending_disclosure.take() {
+                if latest.pins_collapsed != disclosure.pins_collapsed {
+                    pinned_scroll = 0;
+                }
+                disclosure = latest;
+            }
             facets.folded.clone_from(&disclosure.folded);
             for (key, open) in &disclosure.teams {
                 set_membership(&mut expanded, key, *open);
             }
-            pinned_scroll = 0;
             navigation.cancel_press();
             if let Some(snapshot) = &snapshot {
                 if let Some(menu) = &mut dropdown
@@ -2220,7 +2363,7 @@ fn event_loop(
                 {
                     for choice in &mut menu.choices {
                         if let AgentChoice::FoldAll(fold) = choice {
-                            *fold = !menu.options.iter().any(|x| facets.folded.contains(x));
+                            *fold = !menu.options.iter().any(|x| facets.folds().contains(x));
                         }
                     }
                 }
@@ -2388,13 +2531,12 @@ fn event_loop(
                     let lines = render_pinned_card_with_palette(
                         card, selected, area.width, palette, &branches,
                     );
-                    let foreground_state = card
-                        .agent()
-                        .filter(|agent| is_foreground_agent(agent, foreground_pane.as_deref()))
-                        .map(|agent| agent.display_state);
+                    let foreground = card.agent().is_some_and(|agent| {
+                        is_foreground_agent(agent, foreground_pane.as_deref())
+                    });
                     header.extend(lines.map(|line| {
-                        let line = if let Some(state) = foreground_state {
-                            mark_foreground(line, state, palette)
+                        let line = if foreground {
+                            mark_foreground(line, palette)
                         } else {
                             line
                         };
@@ -2459,7 +2601,7 @@ fn event_loop(
                         | Row::TeamWorkerSub(agent, _)
                             if is_foreground_agent(agent, foreground_pane.as_deref()) =>
                         {
-                            mark_foreground(line, agent.display_state, palette)
+                            mark_foreground(line, palette)
                         }
                         _ => line,
                     };
@@ -2689,6 +2831,7 @@ fn event_loop(
                         if let (Some(menu), Some(snapshot)) = (&mut dropdown, &mut snapshot) {
                             let mut close = false;
                             let mut new_sort = None;
+                            let filter_folder = matches!(menu.choices[index], FolderStatus(..));
                             match menu.choices[index].clone() {
                                 ShowStates => state_filter = AgentStateFilter::default(),
                                 State(i, _) => state_filter.select(i),
@@ -2701,20 +2844,26 @@ fn event_loop(
                                 }
                                 Group(i) => {
                                     new_sort = Some(AgentSort::Grouped);
-                                    let group = &menu.options[i];
-                                    let fold = !facets.folded.contains(group);
-                                    pending_disclosure = Some(store.change(|state| {
-                                        set_membership(&mut state.folded, group, fold);
-                                    })?);
+                                    let name = &menu.options[i];
+                                    folder_edit = Some(FolderEdit::Set(
+                                        name.clone(),
+                                        !facets.folds().contains(name),
+                                    ));
+                                    close = matches!(kind, DropdownKind::Facets(_, 'i'));
                                 }
                                 FoldAll(fold) => {
                                     new_sort = Some(AgentSort::Grouped);
-                                    pending_disclosure = Some(store.change(|state| {
-                                        state.folded.clear();
-                                        if fold {
-                                            state.folded.extend(menu.options.iter().cloned());
-                                        }
-                                    })?);
+                                    folder_edit = Some(FolderEdit::All(fold, menu.options.clone()));
+                                    close = true;
+                                }
+                                OnlyFolder | FolderStatus(..) => {
+                                    let name = menu.options[0].clone();
+                                    if let FolderStatus(i, _) = menu.choices[index] {
+                                        state_filter = AgentStateFilter::default();
+                                        state_filter.select(i);
+                                    }
+                                    folder_edit =
+                                        Some(FolderEdit::Only(name, menu.options.clone()));
                                     close = true;
                                 }
                                 Clear => {
@@ -2761,6 +2910,12 @@ fn event_loop(
                             }
                             if close {
                                 dropdown = None;
+                            }
+                            if folder_edit.is_some()
+                                && matches!(kind, DropdownKind::Facets(_, 'i'))
+                                && !filter_folder
+                            {
+                                continue;
                             }
                             pinned_scroll = 0;
                             rows = sidebar_rows(
@@ -2882,6 +3037,7 @@ fn event_loop(
                 _ => {}
             }
             if refilter {
+                facets.search_folded.clear();
                 pinned_scroll = 0;
                 if let Some(snapshot) = &snapshot {
                     rows = sidebar_rows(
@@ -2909,6 +3065,23 @@ fn event_loop(
                             && matches!(key.code, KeyCode::Char('c' | 'd'))))
                 {
                     return Ok(());
+                }
+                if navigation.selection_visible
+                    && navigation.focused_action().is_none()
+                    && let Some(Row::AgentGroup(folder)) = rows.get(navigation.selected)
+                {
+                    if key.code == KeyCode::Char('m')
+                        && let Some(snapshot) = &snapshot
+                    {
+                        dropdown = Some(HeaderDropdown::folder(folder, &facets, snapshot));
+                        continue;
+                    }
+                    if let Some(open) = key_event_direction(key.code, !folder.folded)
+                        .or_else(|| (key.code == KeyCode::Enter).then_some(folder.folded))
+                    {
+                        folder_edit = Some(FolderEdit::Set(folder.name.clone(), !open));
+                        continue;
+                    }
                 }
                 match key.code {
                     KeyCode::Char('?') => {
@@ -3381,7 +3554,11 @@ fn event_loop(
                                 })?);
                                 continue;
                             }
-                            let navigated = if right_click {
+                            let more = size.width >= 24
+                                && mouse.column >= size.width - 3
+                                && usize::from(mouse.row) == 1 + tools + 2 * index
+                                && matches!(card,PinnedCard::Agent(item) if item.team.as_ref().is_none_or(|team| !team.direction()) && item.agent.is_some());
+                            let navigated = if right_click || more {
                                 show_pinned_card_menu(
                                     card,
                                     Some((mouse.column, mouse.row)),
@@ -3399,6 +3576,18 @@ fn event_loop(
                     Hit::Item(_) => {
                         let clicked_row = navigation.scroll
                             + usize::from(mouse.row.saturating_sub(viewport.first_row as u16));
+                        if let Some(Row::AgentGroup(folder)) = rows.get(clicked_row) {
+                            if right_click || (size.width >= 12 && mouse.column >= size.width - 3) {
+                                if let Some(snapshot) = &snapshot {
+                                    dropdown =
+                                        Some(HeaderDropdown::folder(folder, &facets, snapshot));
+                                }
+                            } else if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
+                                folder_edit =
+                                    Some(FolderEdit::Set(folder.name.clone(), !folder.folded));
+                            }
+                            continue;
+                        }
                         if mouse.kind == MouseEventKind::Up(MouseButton::Left)
                             && let Some(Row::Team(agent, summary)) = rows.get(clicked_row)
                             && team_arrow_hit(agent, summary, mouse.column, size.width)
@@ -3408,10 +3597,14 @@ fn event_loop(
                             })?);
                             continue;
                         }
-                        let navigated = if right_click {
+                        let more = size.width >= 24
+                            && mouse.column >= size.width - 3
+                            && (matches!(rows.get(clicked_row), Some(Row::Agent(_)))
+                                || matches!(rows.get(clicked_row), Some(Row::Team(_, team)) if !team.direction()));
+                        let navigated = if right_click || more {
                             show_row_menu(
                                 &rows,
-                                navigation.selected,
+                                clicked_row,
                                 Some((mouse.column, mouse.row)),
                                 &focused,
                                 &focused_sessions,
@@ -3523,6 +3716,7 @@ fn apply_topics(paths: &Paths, snapshot: &mut Snapshot) {
                 tr("History", "历史会话")
             }
             Some(t) if !t.group.trim().is_empty() => &t.group,
+            _ if !agent.target.session_name.trim().is_empty() => &agent.target.session_name,
             _ => tr("Other Agents", "其他任务"),
         };
         agent.sidebar_subtitle = topic
@@ -3627,7 +3821,7 @@ pub fn add_web_view(
     let agents: Vec<_> = rows(SidebarView::Agents, filter)
         .into_iter()
         .filter_map(|row| match row {
-            Row::AgentGroup(name) => Some(json!({ "group": name })),
+            Row::AgentGroup(folder) => Some(json!({ "group": folder.name })),
             Row::Agent(agent) => Some(json!({ "id": agent.instance_id })),
             Row::Team(agent, team) => Some(json!({
                 "id": agent.instance_id,
@@ -3963,7 +4157,10 @@ fn build_team_rows_filtered(
                 ),
             };
             if previous_session.as_ref() != Some(&session) {
-                rows.push(Row::AgentGroup(session.0.clone()));
+                rows.push(Row::AgentGroup(Folder {
+                    name: session.0.clone(),
+                    ..Default::default()
+                }));
                 previous_session = Some(session);
             }
         }
@@ -4067,9 +4264,7 @@ fn sidebar_rows(
         view,
         state_filter,
     );
-    if view != SidebarView::Agents
-        || (focused.is_empty() && !facets.filtering() && facets.folded.is_empty())
-    {
+    if view != SidebarView::Agents {
         return rows;
     }
     let pins = build_pinned_cards(
@@ -4089,18 +4284,19 @@ fn sidebar_rows(
         .collect();
     let mut result = Vec::new();
     let mut heading = None;
+    let mut header_index = None;
     let mut folded = false;
     let mut hide_team_workers = false;
     let mut hidden = false;
     for row in rows {
         match &row {
-            Row::AgentGroup(group) => {
-                folded = facets.query.trim().is_empty() && facets.folded.contains(group);
-                heading = Some(if folded {
-                    Row::AgentGroup(format!("▸ {group}"))
-                } else {
-                    row
-                });
+            Row::AgentGroup(folder) => {
+                folded = facets.folds().contains(&folder.name);
+                heading = Some(Row::AgentGroup(Folder {
+                    folded,
+                    ..folder.clone()
+                }));
+                header_index = None;
                 continue;
             }
             Row::Team(agent, _) => {
@@ -4117,7 +4313,16 @@ fn sidebar_rows(
             _ => {}
         }
         if !hidden {
-            result.extend(heading.take());
+            if let Some(header) = heading.take() {
+                header_index = Some(result.len());
+                result.push(header);
+            }
+            if let Some(i) = header_index
+                && let Row::AgentGroup(folder) = &mut result[i]
+                && let Row::Agent(agent) | Row::Team(agent, _) = &row
+            {
+                folder.count(agent);
+            }
             if !folded {
                 result.push(row);
             }
@@ -4335,7 +4540,7 @@ fn render_focus_card_with_palette(
     } else {
         aligned_line_with_palette(
             format!("   {}", card.window.session_name),
-            state_name(card.window.state).into(),
+            String::new(),
             width,
             muted_style_with_palette(palette),
             Style::default().fg(state_color_with_palette(card.window.state, palette)),
@@ -4573,10 +4778,7 @@ fn render_row_with_branches(
             },
             muted_style_with_palette(palette).add_modifier(Modifier::BOLD),
         )),
-        Row::AgentGroup(name) => Line::from(Span::styled(
-            fit_text(name, usize::from(width)),
-            muted_style_with_palette(palette).add_modifier(Modifier::BOLD),
-        )),
+        Row::AgentGroup(folder) => folder.line(width, selected, palette),
         Row::Session(session) => icon_title_line_with_palette(
             glyph(session.rollup_state),
             &session.session_name,
@@ -4603,50 +4805,38 @@ fn render_row_with_branches(
         Row::Team(agent, summary) if summary.direction() => {
             direction_title_line(agent, summary, selected, width, palette).0
         }
-        Row::Team(agent, summary) => icon_title_line_with_palette(
-            if summary.expanded { "▾" } else { "▸" },
-            agent_topic(agent),
-            width,
-            Style::default().fg(state_color_with_palette(agent.display_state, palette)),
-            Style::default().fg(palette.foreground),
-            selected,
-            palette,
-        ),
         Row::TeamSub(agent, ..) | Row::TeamWorkerSub(agent, ..) | Row::AgentSub(agent, ..)
             if agent.sidebar_subtitle.is_some() =>
         {
-            let mut left = agent.sidebar_subtitle.clone().unwrap_or_default();
+            let mut left = agent
+                .sidebar_subtitle
+                .as_deref()
+                .unwrap_or_default()
+                .replacen("📁 ", " ", 1);
             if let Some(progress) = agent.task_progress {
                 left.push_str(&format!(" · {}/{}", progress.completed, progress.total));
             }
-            let status = agent_status(agent);
-            let full = format!("{} · {}", status, agent_kind_name(agent.kind));
-            let available = usize::from(width);
-            let right = if available >= 18 + Span::raw(&full).width() {
-                full
-            } else if available >= 13 + Span::raw(&status).width() {
-                status
+            let indent = if matches!(row, Row::TeamWorkerSub(..)) {
+                7
             } else {
-                String::new()
+                2
             };
-            aligned_line_with_palette(
-                format!("   {left}"),
-                right,
-                width,
-                muted_style_with_palette(palette),
-                Style::default().fg(state_color_with_palette(agent.display_state, palette)),
+            agent_subtitle(
+                agent,
+                format!("{:indent$}{left}", ""),
                 selected,
+                width,
                 palette,
             )
         }
         Row::TeamSub(agent, sort, summary) => {
             let mut text = if summary.direction() {
-                format!("   {} {}", summary.workers, tr("Agents", "个智能体"))
+                format!("  {} {}", summary.workers, tr("Agents", "个智能体"))
             } else if crate::ui_language::name() == "zh" {
-                format!("   {} 个工作代理", summary.workers)
+                format!("  {} 个工作代理", summary.workers)
             } else {
                 format!(
-                    "   {} worker{}",
+                    "  {} worker{}",
                     summary.workers,
                     if summary.workers == 1 { "" } else { "s" }
                 )
@@ -4654,23 +4844,7 @@ fn render_row_with_branches(
             if *sort == AgentSort::Prioritized {
                 text.push_str(&format!(" · {}", agent.target.session_name));
             }
-            let mut status = agent_status(agent);
-            if summary.blocked > 0 {
-                status.push_str(&format!(" !{}", summary.blocked));
-            }
-            if summary.done > 0 {
-                status.push_str(&format!(" ✓{}", summary.done));
-            }
-            status.push_str(&format!(" · {}", agent_kind_name(agent.kind)));
-            aligned_line_with_palette(
-                text,
-                status,
-                width,
-                muted_style_with_palette(palette),
-                Style::default().fg(state_color_with_palette(agent.display_state, palette)),
-                selected,
-                palette,
-            )
+            agent_subtitle(agent, text, selected, width, palette)
         }
         Row::TeamWorker(agent, display) => {
             let dot = glyph(agent.display_state);
@@ -4685,9 +4859,7 @@ fn render_row_with_branches(
                 palette,
             );
             let title_span = &line.spans[0];
-            if display.direction
-                && let Some((prefix, suffix)) = title_span.content.split_once(dot)
-            {
+            if let Some((prefix, suffix)) = title_span.content.split_once(dot) {
                 let style = title_span.style;
                 let dot_style = style.fg(state_color_with_palette(agent.display_state, palette));
                 let title_spans = [
@@ -4699,39 +4871,76 @@ fn render_row_with_branches(
             }
             line
         }
-        Row::TeamWorkerSub(agent, display) => aligned_line_with_palette(
-            format!(
-                "       {}",
-                if display.direction {
-                    agent_kind_name(agent.kind)
-                } else {
-                    &display.name
-                }
-            ),
-            agent_status(agent),
-            width,
-            muted_style_with_palette(palette),
-            Style::default().fg(state_color_with_palette(agent.display_state, palette)),
+        Row::TeamWorkerSub(agent, display) => agent_subtitle(
+            agent,
+            if display.direction {
+                String::new()
+            } else {
+                format!("       {}", display.name)
+            },
             selected,
+            width,
             palette,
         ),
-        Row::Agent(agent) => {
-            let title = if agent.visible && agent.state_source != StateSource::Screen {
-                Style::default()
-                    .fg(palette.foreground)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(palette.foreground)
+        Row::Agent(agent) | Row::Team(agent, _) => {
+            let title = Style::default()
+                .fg(palette.foreground)
+                .add_modifier(Modifier::BOLD);
+            let topic = agent_topic(agent);
+            let status =
+                Style::default().fg(state_color_with_palette(agent.display_state, palette));
+            let dot = glyph(agent.display_state);
+            let arrow = match row {
+                Row::Team(_, summary) if summary.expanded => "▾",
+                Row::Team(..) => "▸",
+                _ => "",
             };
-            icon_title_line_with_palette(
-                glyph(agent.display_state),
-                agent_topic(agent),
-                width,
-                Style::default().fg(state_color_with_palette(agent.display_state, palette)),
+            if width < 12 {
+                return icon_title_line_with_palette(
+                    if arrow.is_empty() { dot } else { arrow },
+                    topic,
+                    width,
+                    status,
+                    title,
+                    selected,
+                    palette,
+                );
+            }
+            let actions = width >= 24;
+            let label = if arrow.is_empty() {
+                topic.to_owned()
+            } else {
+                format!("{arrow} {topic}")
+            };
+            let mut line = icon_title_line_with_palette(
+                "",
+                &label,
+                width - if actions { 6 } else { 3 },
+                muted_style_with_palette(palette),
                 title,
                 selected,
                 palette,
-            )
+            );
+            line.spans.push(Span::styled(
+                format!(" {dot} "),
+                if selected {
+                    status.remove_modifier(Modifier::DIM).bg(palette.selection)
+                } else {
+                    status
+                },
+            ));
+            if actions {
+                let style = muted_style_with_palette(palette);
+                line.spans.push(Span::styled(
+                    " ⋯ ",
+                    if selected {
+                        style.bg(palette.selection)
+                    } else {
+                        style
+                    },
+                ));
+            }
+            line
         }
         Row::AgentSub(agent, sort) => {
             let mut context = agent
@@ -4749,26 +4958,14 @@ fn render_row_with_branches(
                         .unwrap_or(&agent.target.session_name),
                 );
             }
-            aligned_line_with_palette(
-                format!("   {context}"),
-                format!("{} · {}", agent_status(agent), agent_kind_name(agent.kind)),
-                width,
-                if selected {
-                    Style::default().fg(palette.foreground)
-                } else {
-                    muted_style_with_palette(palette)
-                },
-                Style::default().fg(state_color_with_palette(agent.display_state, palette)),
-                selected,
-                palette,
-            )
+            agent_subtitle(agent, format!("  {context}"), selected, width, palette)
         }
         Row::Conversation(_, conversation) => {
-            let status = if conversation.display_state == DisplayState::Blocked {
-                reason_name(conversation.reason_category.as_deref().unwrap_or("blocked"))
-            } else {
-                state_name(conversation.display_state)
-            };
+            let status = state_label(
+                conversation.display_state,
+                conversation.reason_category.as_deref(),
+                true,
+            );
             aligned_line_with_palette(
                 format!(
                     "   {} {}",
@@ -5563,7 +5760,7 @@ fn team_arrow_hit(agent: &AgentSnapshot, team: &TeamSummary, column: u16, width:
             .1
             .is_some_and(|arrow| column == arrow || column + 1 == arrow)
     } else {
-        column <= 2
+        column <= if width >= 12 { 4 } else { 2 }
     }
 }
 
@@ -5664,6 +5861,14 @@ fn show_help(view: SidebarView) -> Result<bool, Box<dyn std::error::Error>> {
             tr("-1–9 · open a pinned item", "-1–9 · 打开置顶项"),
             tr("-0 · browse all pins", "-0 · 浏览全部置顶项"),
             tr("-P · hide or show pins", "-P · 收起或展开置顶区"),
+            tr(
+                "-Folder · click / Enter / Space / ← →",
+                "-文件夹 · 点击 / 回车 / 空格 / ← →",
+            ),
+            tr(
+                "-Folder menu · ⋯ / right click / m",
+                "-文件夹菜单 · ⋯ / 右键 / m",
+            ),
         ],
     };
     let items = [
@@ -5787,7 +5992,54 @@ fn meaningful_topic(topic: &str) -> bool {
         )
 }
 
+fn cli_name(kind: crate::model::AgentKind) -> &'static str {
+    use crate::model::AgentKind::*;
+    match kind {
+        Codex => "Codex",
+        Claude => "Claude",
+        Trae => "TraeX",
+        Opencode => "OpenCode",
+        Pi => "Pi",
+        Antigravity => "Antigravity",
+        Dsh => "DSH",
+    }
+}
+
+fn agent_subtitle(
+    agent: &AgentSnapshot,
+    text: String,
+    selected: bool,
+    width: u16,
+    palette: SidebarPalette,
+) -> Line<'static> {
+    aligned_line_with_palette(
+        text,
+        cli_name(agent.kind).into(),
+        width,
+        muted_style_with_palette(palette),
+        Style::default().fg(palette.foreground),
+        selected,
+        palette,
+    )
+}
+
 pub(crate) fn agent_status(agent: &AgentSnapshot) -> String {
+    status_text(agent, false)
+}
+
+fn state_label(state: DisplayState, reason: Option<&str>, compact: bool) -> &str {
+    if state == DisplayState::Blocked
+        && let Some(reason) = reason.filter(|reason| *reason != "blocked")
+    {
+        reason_name(reason)
+    } else if compact && state != DisplayState::Unknown {
+        ""
+    } else {
+        state_name(state)
+    }
+}
+
+fn status_text(agent: &AgentSnapshot, compact: bool) -> String {
     if agent.kind.observation_only() && agent.display_state == DisplayState::Unknown {
         return crate::ui_language::text("Status unavailable", "无法识别状态").to_owned();
     }
@@ -5803,15 +6055,27 @@ pub(crate) fn agent_status(agent: &AgentSnapshot) -> String {
     let mut status = if agent.display_state == DisplayState::Idle
         && agent.rule_id.as_deref() == Some("codex-queued-question-idle")
     {
-        crate::ui_language::text("idle ?", "空闲 ?")
-    } else if agent.display_state == DisplayState::Blocked {
-        reason_name(agent.reason_category.as_deref().unwrap_or("blocked"))
+        if compact {
+            "?"
+        } else {
+            crate::ui_language::text("idle ?", "空闲 ?")
+        }
     } else {
-        state_name(agent.display_state)
+        state_label(
+            agent.display_state,
+            agent.reason_category.as_deref(),
+            compact,
+        )
     }
     .to_owned();
     if agent.background_tasks > 0 {
-        status.push_str(&format!(" · {}", agent.background_tasks));
+        if !status.is_empty() {
+            status.push_str(" · ");
+        }
+        if compact {
+            status.push('◐');
+        }
+        status.push_str(&agent.background_tasks.to_string());
     }
     match agent.hook_health {
         crate::model::HookHealth::Missing => status.push_str(" ~"),
@@ -5821,9 +6085,12 @@ pub(crate) fn agent_status(agent: &AgentSnapshot) -> String {
         crate::model::HookHealth::Healthy => {}
     }
     if agent.stale {
-        status.push_str(crate::ui_language::text(" · stale", " · 已过期"));
+        if !status.is_empty() {
+            status.push_str(" · ");
+        }
+        status.push_str(tr("stale", "已过期"));
     }
-    status
+    status.trim_start().to_owned()
 }
 
 fn git_branch(path: &std::path::Path) -> Option<String> {
@@ -6144,7 +6411,8 @@ fn selection_key(row: &Row) -> Option<String> {
             "conversation:{}:{}",
             agent.instance_id, conversation.id
         )),
-        Row::Section(_) | Row::AgentGroup(_) | Row::Detail(_, _) | Row::Spacer => None,
+        Row::AgentGroup(folder) => Some(format!("folder:{}", folder.name)),
+        Row::Section(_) | Row::Detail(_, _) | Row::Spacer => None,
     }
 }
 
@@ -6433,6 +6701,13 @@ fn show_pinned_card_menu(
     focused_sessions: &FocusSessions,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match card {
+        PinnedCard::Agent(card) if card.agent.is_some() => show_row_menu(
+            &[Row::Agent(card.agent.clone().unwrap())],
+            0,
+            anchor,
+            focused,
+            focused_sessions,
+        ),
         PinnedCard::Agent(card) => show_focus_menu(card, anchor),
         PinnedCard::Worker(agent, worker) => show_row_menu(
             &[Row::TeamWorker(agent.clone(), worker.clone())],
@@ -6665,6 +6940,22 @@ fn show_kanban(task: Option<u64>) -> Result<bool, Box<dyn std::error::Error>> {
     dispatch_command(std::env::current_exe()?, args, true)
 }
 
+// Read the local Web projection only on demand. Menu actions revalidate the
+// live pane and thread before writing. Offline tmux retains native actions.
+fn agent_menu_flags(id: &str) -> Vec<String> {
+    if !id.starts_with("agent-") || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Vec::new();
+    }
+    Paths::discover()
+        .ok()
+        .and_then(|p| crate::state_db::read(p.state_dir.join("kanban/sidebar-topics.json")).ok())
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+        .and_then(|mut topics| {
+            serde_json::from_value(topics.get_mut(id)?.get_mut("menu")?.take()).ok()
+        })
+        .unwrap_or_default()
+}
+
 fn show_row_menu(
     rows: &[Row],
     selected: usize,
@@ -6767,78 +7058,75 @@ fn show_row_menu(
             if !safe_target(&agent.target.window_id, '@') {
                 return Ok(false);
             }
-            let (focus_label, focus_key, focus_command) = if focused
-                .get(&agent.target.window_id)
-                .is_some_and(|item| item.fixed_rank.is_some())
-            {
-                fixed_pin_menu_item()
-            } else if focused
-                .get(&agent.target.window_id)
-                .is_some_and(|item| item.assistant)
-            {
-                (
-                    crate::ui_language::text(
-                        "-Personal assistant stays pinned",
-                        "-个人助理始终置顶",
-                    ),
-                    "",
-                    String::new(),
-                )
-            } else if focused.contains_key(&agent.target.window_id) {
-                (
-                    crate::ui_language::text("Unpin task", "取消置顶"),
-                    "p",
-                    format!(
-                        "set-option -w -u -t {} @agent_focus",
-                        agent.target.window_id
-                    ),
-                )
-            } else {
-                (
-                    crate::ui_language::text("Pin task", "置顶任务"),
-                    "p",
-                    format!("set-option -w -t {} @agent_focus 1", agent.target.window_id),
+            let pinned = focused.get(&agent.target.window_id);
+            let protected = pinned.is_some_and(|item| item.assistant || item.fixed_rank.is_some());
+            let menu = agent_menu_flags(&agent.instance_id);
+            let mut items = Vec::new();
+            let has = |key: &str| menu.iter().any(|action| action == key);
+            let popup = |action: &str| {
+                format!(
+                    "display-popup -EE -w 76 -h 20 {}",
+                    shell_quote(&format!(
+                        "tmux-agent-workbench agent menu {} {} {} {} {}",
+                        action,
+                        agent.instance_id,
+                        agent.target.pane_id,
+                        agent.target.window_id,
+                        crate::ui_language::name()
+                    ))
                 )
             };
-            show_menu(
-                crate::ui_language::text("agent", "智能体"),
-                anchor,
-                false,
-                &[
+            if has("cli") {
+                items.push((tr("CLI and account", "CLI 与账号"), "c", popup("cli")));
+            }
+            items.push((
+                tr("Agent terminal", "Agent 终端"),
+                "f",
+                format!("run-shell {}", shell_quote(&focus)),
+            ));
+            if !protected && !has("no-pin") {
+                let pin = if pinned.is_some() {
                     (
-                        crate::ui_language::text("Focus", "切换到任务"),
-                        "f",
-                        format!("run-shell {}", shell_quote(&focus)),
-                    ),
-                    (focus_label, focus_key, focus_command),
-                    (
-                        crate::ui_language::text("Rename pane", "重命名窗格"),
-                        "r",
+                        tr("Unpin", "取消置顶"),
+                        "p",
                         format!(
-                            "command-prompt -p '{}' \"select-pane -Z -t {} -T '%%'\"",
-                            crate::ui_language::text("Rename pane:", "重命名窗格："),
-                            agent.target.pane_id
+                            "set-option -w -u -t {} @agent_focus",
+                            agent.target.window_id
                         ),
-                    ),
+                    )
+                } else {
                     (
-                        crate::ui_language::text("Split right", "向右分屏"),
-                        "h",
-                        format!("split-window -h -t {}", agent.target.pane_id),
-                    ),
-                    (
-                        crate::ui_language::text("Split down", "向下分屏"),
-                        "v",
-                        format!("split-window -v -t {}", agent.target.pane_id),
-                    ),
-                    (
-                        crate::ui_language::text("Zoom", "缩放窗格"),
-                        "z",
-                        format!("resize-pane -Z -t {}", agent.target.pane_id),
-                    ),
-                    close_menu_item(agent, false)?,
-                    close_menu_item(agent, true)?,
-                ],
-            )
+                        tr("Pin", "置顶"),
+                        "p",
+                        format!("set-option -w -t {} @agent_focus 1", agent.target.window_id),
+                    )
+                };
+                items.push(pin);
+            }
+            if has("rename") {
+                items.push((tr("Rename Agent", "重命名智能体"), "r", popup("rename")));
+            }
+            if has("organize") {
+                items.push((
+                    tr("Edit title and group", "编辑标题与分类"),
+                    "e",
+                    popup("organize"),
+                ));
+            }
+            if has("progress") {
+                items.push((tr("Handoff progress", "交接进度"), "s", popup("progress")));
+            } else if has("switch") {
+                items.push((
+                    tr("Switch coding agent", "切换编程 Agent"),
+                    "s",
+                    popup("switch"),
+                ));
+            }
+            if has("move") {
+                items.push((tr("Move to direction", "移动到方向"), "m", popup("move")));
+            }
+            items.push(close_menu_item(agent, false)?);
+            show_menu(tr("Agent", "智能体"), anchor, false, &items)
         }
         _ => Ok(false),
     }
@@ -7251,13 +7539,13 @@ mod tests {
     fn subtitle_keeps_task_and_folder_in_both_sort_modes() {
         let (snapshot, _) = team_fixture();
         let mut agent = snapshot.agents[0].clone();
-        agent.sidebar_subtitle = Some("#23 · 📁 工作台 · [Web]".into());
+        agent.sidebar_subtitle = Some("#23 · 📁 工作台 · Web".into());
         for sort in [AgentSort::Prioritized, AgentSort::Grouped] {
             let row = Row::AgentSub(agent.clone(), sort);
             assert!(
                 render_row(&row, false, 64)
                     .to_string()
-                    .contains("#23 · 📁 工作台 · [Web]")
+                    .contains("#23 ·  工作台 · Web")
             );
             assert!(render_row(&row, false, 22).to_string().contains("#23"));
         }
@@ -7288,6 +7576,62 @@ mod tests {
             );
             assert_eq!(hits.last().unwrap().0.right(), width);
         }
+    }
+
+    #[test]
+    fn folder_counts_survive_collapse_and_exclude_hidden_agents() {
+        let (mut snapshot, _) = team_fixture();
+        for (agent, state) in snapshot.agents.iter_mut().zip(FILTERED_AGENT_STATES) {
+            agent.display_state = state;
+            agent.stale = false;
+            agent.exited = false;
+            agent.sidebar_tags = vec!["Release".into(), state_name(state).into()];
+        }
+        let mut facets = AgentFacets::default();
+        let rows = |f: &AgentFacets| {
+            sidebar_rows(
+                f,
+                &snapshot,
+                false,
+                AgentSort::Grouped,
+                &TeamIndex::new(),
+                &HashSet::new(),
+                SidebarView::Agents,
+                AgentStateFilter::default(),
+                &FocusWindows::default(),
+            )
+        };
+        FolderEdit::Set("Release".into(), true).apply(&mut facets.folded);
+        let folded = rows(&facets);
+        let [Row::AgentGroup(folder)] = folded.as_slice() else {
+            panic!("expected only the folder")
+        };
+        assert_eq!(folder.counts, [1; 4]);
+        assert_eq!(folder.total, 4);
+        assert!(folder.folded);
+        for width in 0..60 {
+            assert_eq!(
+                folder.line(width, true, SidebarPalette::default()).width(),
+                width as usize
+            );
+        }
+        let menu = HeaderDropdown::folder(folder, &facets, &snapshot);
+        assert!(menu.choices.contains(&AgentChoice::OnlyFolder));
+        assert!(menu.choices.contains(&AgentChoice::FolderStatus(3, 1)));
+        facets.query = "Release".into();
+        assert_eq!(rows(&facets).len(), 9);
+        FolderEdit::Set("Release".into(), true).apply(&mut facets.search_folded);
+        assert_eq!(rows(&facets).len(), 1);
+        facets.query.clear();
+        FolderEdit::Only("Release".into(), vec!["Release".into(), "Docs".into()])
+            .apply(&mut facets.folded);
+        assert!(facets.folded.contains("Docs"));
+        facets
+            .selected
+            .insert(state_name(DisplayState::Blocked).into());
+        let filtered = rows(&facets);
+        assert!(matches!(&filtered[0],Row::AgentGroup(f) if f.total==1 && f.counts==[1,0,0,0]));
+        assert_eq!(selection_key(&filtered[0]), selection_key(&folded[0]));
     }
 
     #[test]
@@ -7370,7 +7714,7 @@ mod tests {
                         let direction =
                             render_row_with_palette(&direction, selected, width, palette);
                         let ordinary = render_row_with_palette(&ordinary, selected, width, palette);
-                        assert_eq!(direction.spans[0], ordinary.spans[0]);
+                        assert_eq!(direction.spans[0], ordinary.spans[3]);
                         assert_eq!(direction.width(), usize::from(width));
                         assert_eq!(direction.spans[2].content, format!(" {chevron}"));
                         let column =
@@ -8123,7 +8467,7 @@ mod tests {
             let subtitle = rows.iter().find(|r| matches!(r, Row::TeamSub(..))).unwrap();
             let line = render_row(subtitle, false, 24);
             let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            assert!(text.contains("!1") && text.contains("✓1"), "{text}");
+            assert!(!text.contains('!') && !text.contains('✓'), "{text}");
             let expanded = HashSet::from(["@9:test".into()]);
             let rows = build_team_rows(&snapshot, false, sort, &teams, &expanded);
             let lead = rows
@@ -8166,7 +8510,7 @@ mod tests {
     }
 
     #[test]
-    fn team_status_color_follows_lead_with_worker_counts() {
+    fn team_subtitles_keep_neutral_worker_counts() {
         let (mut snapshot, teams) = team_fixture();
         for lead_state in [
             DisplayState::Blocked,
@@ -8190,27 +8534,23 @@ mod tests {
                         .find(|row| matches!(row, Row::TeamSub(..)))
                         .unwrap();
                     let line = render_row(subtitle, false, 80);
-                    assert_eq!(line.spans[2].style.fg, Some(state_color(lead_state)));
+                    assert_eq!(
+                        line.spans[2].style.fg,
+                        Some(SidebarPalette::default().foreground)
+                    );
                     let text: String = line
                         .spans
                         .iter()
                         .map(|span| span.content.as_ref())
                         .collect();
-                    assert_eq!(
-                        text.contains("!1"),
-                        worker_states.contains(&DisplayState::Blocked)
-                    );
-                    assert_eq!(
-                        text.contains("✓1"),
-                        worker_states.contains(&DisplayState::Done)
-                    );
+                    assert!(!text.contains('!') && !text.contains('✓'));
                 }
             }
         }
     }
 
     #[test]
-    fn team_subtitle_shows_the_lead_agent_kind() {
+    fn team_subtitle_shows_cli_and_worker_counts() {
         let (mut snapshot, teams) = team_fixture();
         for kind in [
             crate::model::AgentKind::Codex,
@@ -8231,8 +8571,18 @@ mod tests {
                     .iter()
                     .map(|span| span.content.as_ref())
                     .collect();
-                assert!(text.contains(agent_kind_name(kind)), "{text}");
-                assert!(text.contains("!1") && text.contains("✓1"), "{text}");
+                let title = rows
+                    .iter()
+                    .find(|row| matches!(row, Row::Team(..)))
+                    .unwrap();
+                assert!(
+                    render_row(title, false, 36).spans[0]
+                        .content
+                        .trim()
+                        .is_empty()
+                );
+                assert!(text.ends_with(cli_name(kind)));
+                assert!(!text.contains('!') && !text.contains('✓'), "{text}");
             }
         }
     }
@@ -8457,7 +8807,7 @@ mod tests {
         let groups: Vec<_> = rows
             .iter()
             .filter_map(|row| match row {
-                Row::AgentGroup(name) => Some(name.as_str()),
+                Row::AgentGroup(folder) => Some(folder.name.as_str()),
                 _ => None,
             })
             .collect();
@@ -8483,8 +8833,8 @@ mod tests {
                     selection_key(row),
                     Some(format!("agent:{}", agent.instance_id))
                 );
-            } else if matches!(row, Row::AgentGroup(_)) {
-                assert!(selection_key(row).is_none());
+            } else if let Row::AgentGroup(folder) = row {
+                assert_eq!(selection_key(row), Some(format!("folder:{}", folder.name)));
             }
         }
     }
@@ -8661,8 +9011,8 @@ mod tests {
         assert!(second.contains(&agent.target.session_name));
         assert!(second.contains("2/5"));
         assert!(!first.contains(agent_kind_name(agent.kind)));
-        assert!(second.contains(agent_kind_name(agent.kind)));
-        assert!(second.contains(&agent_status(&agent)));
+        assert!(second.ends_with(cli_name(agent.kind)));
+        assert!(!second.contains(state_name(agent.display_state)));
     }
 
     #[test]
@@ -8714,13 +9064,10 @@ mod tests {
                 for selected in [false, true] {
                     let line = render_row(&row, selected, width);
                     assert_eq!(line.width(), usize::from(width));
-                    let marked = mark_foreground(line, agent.display_state, palette);
+                    let marked = mark_foreground(line, palette);
                     assert_eq!(marked.width(), usize::from(width));
                     assert_eq!(marked.spans[0].content, "▏");
-                    assert_eq!(
-                        marked.spans[0].style.fg,
-                        Some(state_color_with_palette(agent.display_state, palette))
-                    );
+                    assert_eq!(marked.spans[0].style.fg, Some(palette.accent));
                     if selected {
                         assert_eq!(marked.spans[0].style.bg, Some(palette.selection));
                     }
@@ -8732,7 +9079,7 @@ mod tests {
     }
 
     #[test]
-    fn card_titles_are_white_while_status_stays_on_icons_and_agent_status() {
+    fn card_titles_and_subtitles_do_not_repeat_the_status_color() {
         let snapshot: Snapshot =
             serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
         let title_color = SidebarPalette::default().foreground;
@@ -8751,7 +9098,7 @@ mod tests {
         let agent = snapshot.agents[0].clone();
         let title = render_row(&Row::Agent(agent.clone()), false, 40);
         assert_eq!(
-            title.spans[0].style.fg,
+            title.spans[3].style.fg,
             Some(state_color(agent.display_state))
         );
         assert_eq!(title.spans[1].style.fg, Some(title_color));
@@ -8759,7 +9106,7 @@ mod tests {
         let subtitle = render_row(&Row::AgentSub(agent.clone(), AgentSort::Grouped), false, 40);
         assert_eq!(
             subtitle.spans[2].style.fg,
-            Some(state_color(agent.display_state))
+            Some(SidebarPalette::default().foreground)
         );
 
         for row in [Row::Session(session), Row::Agent(agent)] {
@@ -8961,7 +9308,7 @@ mod tests {
     }
 
     #[test]
-    fn hook_conflict_uses_a_compact_warning_marker() {
+    fn hook_conflict_stays_out_of_the_subtitle() {
         let mut snapshot: Snapshot =
             serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
         snapshot.agents[0].hook_health = crate::model::HookHealth::Conflict;
@@ -8975,7 +9322,7 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
-        assert!(rendered.contains(" ! · "));
+        assert_eq!(rendered.trim(), cli_name(snapshot.agents[0].kind));
         assert!(!rendered.contains("conflict"));
     }
 
@@ -8988,6 +9335,61 @@ mod tests {
         agent.display_state = DisplayState::Blocked;
         agent.hook_health = crate::model::HookHealth::Conflict;
         assert_eq!(agent_status(agent), "input !");
+    }
+
+    #[test]
+    fn cli_names_stay_at_the_right_of_subtitles_on_resize() {
+        use crate::model::AgentKind::*;
+        let (snapshot, _) = team_fixture();
+        let mut agent = snapshot.agents[0].clone();
+        let mut seen = std::collections::HashSet::new();
+        for kind in [Codex, Claude, Trae, Opencode, Pi, Antigravity, Dsh] {
+            agent.kind = kind;
+            assert!(seen.insert(cli_name(kind)));
+
+            for width in [54, 24, 18, 24, 54] {
+                let title = render_row(&Row::Agent(agent.clone()), false, width);
+                assert!(title.spans[0].content.trim().is_empty());
+                let sub = render_row(
+                    &Row::AgentSub(agent.clone(), AgentSort::Prioritized),
+                    false,
+                    width,
+                );
+                assert_eq!(sub.width(), usize::from(width));
+                assert!(sub.to_string().ends_with(cli_name(kind)));
+
+                assert!(title.width() <= usize::from(width));
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_uses_colored_glyphs_without_repeating_state_names() {
+        let (snapshot, _) = team_fixture();
+        let mut agent = snapshot.agents[0].clone();
+        agent.stale = false;
+        agent.hook_health = crate::model::HookHealth::Healthy;
+        agent.rule_id = None;
+        agent.background_tasks = 0;
+        agent.reason_category = None;
+        for state in FILTERED_AGENT_STATES {
+            agent.display_state = state;
+            for label in [None, Some("#7 · Build".into())] {
+                agent.sidebar_subtitle = label;
+                let line = render_row(&Row::AgentSub(agent.clone(), AgentSort::Grouped), false, 54);
+                assert_eq!(line.spans[2].content, cli_name(agent.kind));
+                let title = render_row(&Row::Agent(agent.clone()), false, 54);
+                assert!(title.spans[0].content.trim().is_empty());
+                assert_eq!(title.spans[3].content.trim(), glyph(state));
+                assert_eq!(title.spans[3].style.fg, Some(state_color(state)));
+            }
+        }
+        agent.background_tasks = 2;
+        agent.hook_health = crate::model::HookHealth::Conflict;
+        agent.stale = true;
+        let name = cli_name(agent.kind);
+        let sub = render_row(&Row::AgentSub(agent, AgentSort::Grouped), false, 54);
+        assert_eq!(sub.spans[2].content, name);
     }
 
     #[test]
@@ -9052,6 +9454,16 @@ mod tests {
             stale: false,
         }];
         let rows = build_rows(&snapshot, false, AgentSort::Grouped);
+        let side = rows
+            .iter()
+            .find(|row| matches!(row, Row::Conversation(..)))
+            .unwrap();
+        let line = render_row(side, false, 40);
+        assert!(line.spans[2].content.is_empty());
+        assert_eq!(
+            line.spans[0].style.fg,
+            Some(state_color(DisplayState::Working))
+        );
         assert_eq!(
             rows.iter()
                 .filter(|row| matches!(row, Row::Agent(_)))

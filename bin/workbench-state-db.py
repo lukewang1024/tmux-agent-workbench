@@ -14,7 +14,7 @@ PATTERNS = (
     "direction-reports/*.json", "executor-activity/*.closed.json",
     "executor-sessions/*/*.json", "agent-rules/**/*.json", "agent-switch/*/*.json",
     "directions/*/launch-profile.json", "directions/*/native-antigravity-owner.json",
-    "directions/*-executor-close-guard.json", "codex-menu-fast.json", "codex-menu-permission.json", "agent-permission.json",
+    "directions/*-executor-close-guard.json", "codex-menu-fast.json", "codex-menu-permission.json", "agent-permission.json", "agent-cli-permissions.json", "dispatch-models.json",
     "last-agent-launch.json", "last-direction-launch.json", "last-executor-launch.json",
     "direction-history-*.json", "agy-message-queue-*/*.json", "trae-queue-receipts/*.json", "prompt-receipts/*.json",
     "agy-live/question-attempts/*.json",

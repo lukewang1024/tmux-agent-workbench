@@ -13,5 +13,5 @@ export function subtitleParts(info) {
 
 export function terminalSubtitle(info) {
   return subtitleParts(info).map(([type, text]) =>
-    type === 'folder' ? '📁 ' + text : type === 'tag' ? '[' + text + ']' : text).join(' · ');
+    type === 'folder' ? ' ' + text : type === 'tag' ? '' + text : text).join(' · ');
 }

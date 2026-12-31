@@ -27,6 +27,7 @@ pub mod agent_switch;
 pub mod auto_close;
 pub mod cli_defaults;
 mod continuation;
+pub mod dispatch_models;
 pub mod executor_defaults;
 mod reports;
 pub mod rules;
@@ -3480,25 +3481,28 @@ mod live_readback_tests {
     #[test]
     fn unknown_versions_keep_the_existing_launch_path() {
         assert_eq!(
-            supported_staged_version("traex", "traecli 0.221.0\ninstallation: internal\n"),
+            supported_staged_capabilities("traex", "traecli 0.221.0\ninstallation: internal\n"),
             Some(StartupReadback::Terminal)
         );
         assert_eq!(
-            supported_staged_version("traex", "traecli 0.225.0\n"),
+            supported_staged_capabilities("traex", "traecli 0.225.0\n"),
             Some(StartupReadback::TraeHistory)
         );
         assert_eq!(
-            supported_staged_version("traex", "traecli 0.226.0\n"),
+            supported_staged_capabilities("traex", "traecli 0.226.0\n"),
             Some(StartupReadback::TraeHistory)
         );
         assert_eq!(
-            supported_staged_version("antigravity", "1.5.29\n"),
+            supported_staged_capabilities(
+                "antigravity",
+                "--model\n--effort\n--mode\n--settings\n--prompt-interactive\n--dangerously-skip-permissions\nmodels\n"
+            ),
             Some(StartupReadback::Terminal)
         );
-        assert!(supported_staged_version("traex", "other 0.221.0\n").is_none());
-        assert!(supported_staged_version("traex", "traecli 0.220.0\n").is_none());
-        assert!(supported_staged_version("traex", "traecli invalid\n").is_none());
-        assert!(supported_staged_version("antigravity", "1.5.30\n").is_none());
+        assert!(supported_staged_capabilities("traex", "other 0.221.0\n").is_none());
+        assert!(supported_staged_capabilities("traex", "traecli 0.220.0\n").is_none());
+        assert!(supported_staged_capabilities("traex", "traecli invalid\n").is_none());
+        assert!(supported_staged_capabilities("antigravity", "1.5.30\n").is_none());
     }
 
     #[test]
@@ -3842,9 +3846,8 @@ mod live_readback_tests {
     }
 }
 
-// Only versions for which the empty-session/readback protocol has been
-// validated are staged. Older and unknown versions keep their existing launch
-// path and its explicitly unverified receipt.
+// Stage only with a supported reader and compatible launch interface.
+// Startup still needs live authentication, settings and delivery checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupReadback {
     Terminal,
@@ -3858,15 +3861,26 @@ fn supported_staged_cli(cli: &str) -> Option<StartupReadback> {
         _ => return None,
     };
     let mut command = crate::command::new(executable);
-    command.arg("--version");
-    crate::manager_session::command_output(&mut command, Duration::from_secs(3))
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|output| supported_staged_version(cli, &output))
+    command.arg(if cli == "antigravity" {
+        "--help"
+    } else {
+        "--version"
+    });
+    let output =
+        crate::manager_session::command_output_with_stderr(&mut command, Duration::from_secs(3))
+            .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut text = String::from_utf8(output.stdout).ok()?;
+    if cli == "antigravity" {
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    supported_staged_capabilities(cli, &text)
 }
 
-fn supported_staged_version(cli: &str, output: &str) -> Option<StartupReadback> {
+fn supported_staged_capabilities(cli: &str, output: &str) -> Option<StartupReadback> {
     let first = output.lines().next().unwrap_or("").trim();
     match cli {
         "traex" => {
@@ -3880,7 +3894,25 @@ fn supported_staged_version(cli: &str, output: &str) -> Option<StartupReadback> 
                 None
             }
         }
-        "antigravity" if first == "1.5.29" => Some(StartupReadback::Terminal),
+        "antigravity"
+            if [
+                "--model",
+                "--effort",
+                "--mode",
+                "--settings",
+                "--prompt-interactive",
+                "--dangerously-skip-permissions",
+                "models",
+            ]
+            .iter()
+            .all(|flag| {
+                output
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(*flag))
+            }) =>
+        {
+            Some(StartupReadback::Terminal)
+        }
         _ => None,
     }
 }

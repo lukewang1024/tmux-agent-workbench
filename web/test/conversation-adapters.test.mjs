@@ -208,6 +208,42 @@ test('terminal adapters use the active cursor and reject drafts and startup over
   }
 });
 
+test('TraeX accepts a parked footer cursor only on its complete shaded hint', async (t) => {
+  const adapter = conversationAdapter('trae');
+  const hint = traeShaded('\x1b[2mExplain this codebase');
+  const text = hint.text + '\n  ☢ Full Access (shift+tab to cycle) · ? for shortcuts';
+  const parked = { ...hint, text, cursor: 4, x: 78, cols: 80, cursorVisible: false };
+  assert.equal(adapter.read(parked), 'placeholder');
+  for (const change of [{ x: 75 }, { bracketed: false }, { cursorVisible: true },
+    { text: text + '\nChoose an option' }, { text: text.replace('Full Access', 'Select') },
+    { text: text.replace('Explain this codebase', 'Draft') }, { text: text.replace('\x1b[2m', '') }]) {
+    assert.equal(adapter.read({ ...parked, ...change }), null);
+  }
+  const node = new LocalNode({});
+  t.after(() => node.close());
+  const entry = { id: 'fixture', thread: null, pane: { key: '1.2.3.4', pane: '%3', window: '@1', session: '$1' },
+    chat: true, conversation: 'terminal', state: 'idle', kind: 'trae' };
+  node.catalog = async () => ({ agents: [entry] });
+  let current = parked;
+  let after = { ...parked, cursorVisible: true, x: 2, cursor: 1 };
+  node.agentScreen = async () => current;
+  node.tmux = async (args) => {
+    assert.deepEqual(args, ['send-keys', '-t', '%3', 'End']);
+    current = after;
+  };
+  const sent = [];
+  node.paste = async (_pane, bytes, options) => {
+    await options.check();
+    sent.push(bytes.toString());
+  };
+  const send = () => node.sendPrompt(entry.id, entry.thread, 'first\nsecond', entry.pane.key);
+  await send();
+  current = parked;
+  after = { ...after, x: 7, text: text.replace('Explain this codebase', 'draft') };
+  await assert.rejects(send(), { code: 'agent_terminal_draft' });
+  assert.deepEqual(sent, ['first\nsecond']);
+});
+
 test('TraeX recognizes only the live working or thinking composer', () => {
   const adapter = conversationAdapter('trae');
   const prefix = '✦ Working… (5s • esc to interrupt)\n└ Tip: Use /review\n';

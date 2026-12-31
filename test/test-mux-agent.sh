@@ -47,10 +47,8 @@ wb_assert "mux-agent defaults Codex to YOLO" grep -qxF '<--yolo>' "$out.codex.ar
 wb_assert "AGY skips tool approval" grep -qxF '<--dangerously-skip-permissions>' "$out.agy.args"
 MUX_AGENT_TEST_OUTPUT=$out.manual tmux-agent-workbench agent start codex --ask-for-approval on-request
 wb_assert "explicit permission overrides the machine default" test "$(head -1 "$out.manual.args")" = '<--ask-for-approval>'
-wb_assert "mux-agent defaults Claude to automatic permission review" \
-  sh -c "grep -qxF '<--permission-mode>' '$out.claude.args' && grep -qxF '<auto>' '$out.claude.args'"
-wb_assert "mux-agent defaults opencode to automatic approval" \
-  grep -qxF '<--auto>' "$out.opencode.args"
+wb_assert "Claude inherits YOLO from this machine" grep -qxF '<--yolo>' "$out.claude.args"
+wb_assert "OpenCode falls back to CLI defaults for unsupported modes" grep -qxF '<--no-yolo>' "$out.opencode.args"
 
 export MUX_AGENT_TEST_OUTPUT="$out.open"
 tmux new-session -d -s mux-agent-identity -n agent \
@@ -75,4 +73,20 @@ done
 wb_assert "agent open returns the live pane" test "$(tmux display-message -p -t "$opened" '#{pane_id}')" = "$opened"
 wb_assert "agent open inherits YOLO" grep -qxF '<--yolo>' "$out.open.args"
 wb_assert "agent open preserves literal prompt text" grep -qxF '<test $HOME "quote">' "$out.open.args"
+cat > "$WB_TEST_BINDIR/matrix-core" <<'EOF'
+#!/bin/sh
+case "$*" in
+  "dispatch-models --tier sol --cli traex") echo '{"args":["--model","example/model","-c","model_reasoning_effort=high"]}' ;;
+  "agent-permission --plain --cli "* ) echo yolo ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$WB_TEST_BINDIR/matrix-core"
+export TMUX_AGENT_WORKBENCH_BIN="$WB_TEST_BINDIR/matrix-core"
+MUX_AGENT_TEST_OUTPUT=$out.tier tmux-agent-workbench agent start traex --dispatch-tier sol 'literal $HOME'
+wb_assert "tier injects model" grep -qxF '<example/model>' "$out.tier.args"
+wb_assert "tier preserves prompt" grep -qxF '<literal $HOME>' "$out.tier.args"
+wb_assert "tier preserves permission" grep -qxF '<--dangerously-bypass-approvals-and-sandbox>' "$out.tier.args"
+MUX_AGENT_TEST_OUTPUT=$out.tier tmux-agent-workbench agent start traex --dispatch-tier terra --model explicit
+wb_assert "explicit model wins" grep -qxF '<explicit>' "$out.tier.args"
 wb_test_report

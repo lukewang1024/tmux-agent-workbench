@@ -68,7 +68,7 @@ test('launch adapters publish model-specific options without leaking backend met
   assert.deepEqual(model('claude', 'sonnet').efforts, ['low', 'high']);
   assert.deepEqual(model('opencode', 'opencode/model').efforts, []);
   assert.deepEqual(model('antigravity', 'gemini4-low').efforts, []);
-  assert.deepEqual(model('pi', 'provider-a/model-a').efforts, []);
+  assert.deepEqual(model('pi', 'provider-a/model-a').efforts, ['off', 'low', 'high']);
   assert.deepEqual(model('traex', 'trae-model').efforts, ['high']);
   const loads = [{ id: 'trae-model', loadPercent: 156 }, { id: 'trae-zero', loadPercent: 0 },
     { id: 'trae-unavailable', loadPercent: undefined }, { id: 'trae-invalid', loadPercent: undefined }];

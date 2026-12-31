@@ -530,6 +530,13 @@ state for the same window and tmux socket; uncertain members remain separate.
 Retained snapshots of stopped workers stay hidden after the lead exits when
 their team state still identifies them. Expansion is local to the open sidebar.
 
+In the grouped Agents view, click a folder or press Enter or Space to toggle it.
+Left and Right collapse and expand. The folder total counts matching cards.
+Colored counts show blocked, done, working and background activity. Use
+`⋯`, right-click or `m` to expand only that folder, change all folders or
+inspect a status. Search has its own temporary folds. Other windows read
+saved folds when they return to the foreground.
+
 With focus in the sidebar, press `?` for the complete centered shortcut card.
 The everyday keys are plain letters: `i` opens a temporary Git tool, `d` toggles details,
 `n` jumps to attention, and `s`/`a` open pickers. Heavier mutating actions use
@@ -663,11 +670,14 @@ its native CLI for ordinary single sessions. Use `d/h/b` to pick a scene,
 `s/t` for mode and `n/m` for Native/tmux. Choose Fast with `f` or Ultra Fast
 with `u`. Quick Agent remembers model and speed choices.
 
-New Codex, TraeX and Antigravity Agents default to YOLO. This skips tool
+New Codex, TraeX, Claude Code and Antigravity Agents inherit the machine mode, initially YOLO. This skips tool
 approvals and permits unrestricted command execution. Only use it with
 trusted work. Use **Settings → Agent defaults** to select one CLI per
 machine and choose CLI default, Ask when needed, Auto approval or YOLO.
-Ask and Auto use the CLI’s own approval controls. Use `p` in the launch menu
+Each CLI column in the dispatch matrix can override that choice or restore
+inheritance. OpenCode accepts Auto and CLI default. Other machine modes fall
+back to CLI default for OpenCode. Pi and DeepSeek Harness manage their own
+permissions. Ask and Auto use the CLI’s own approval controls. Use `p` in the launch menu
 for a one-time override. Running conversations retain their permissions.
 
 Single and native Team open one new window; pane Team lets `agent-team` create
@@ -1086,7 +1096,21 @@ A complete model-and-effort line without a speed suffix indicates Standard.
 The `fast` and `ultrafast` suffixes identify the corresponding tiers.
 Routing is blocked if the target's live status line cannot verify the profile.
 
-`kanban dispatch-policy` shows the effective defaults. A machine that owns
+In **Settings → Dispatch models**, select the execution machine and a tier
+for a CLI. Review the current and proposed model, effort and speed, then save.
+**Restore inheritance** removes the cell override when saved. CLI selection
+and permissions are separate controls under **Agent defaults** on the same page.
+Task overrides and group or scene rules take precedence. Existing sessions
+are verified without changing their models. The column header reports first-task verification separately. A model can
+be saved for a direct launch when the CLI accepts it. Automatic dispatch
+still requires a supported startup reader and a verified receipt.
+
+Use `tmux-agent-workbench dispatch-models --cli codex --tier terra` to
+inspect the local tier before launching a new task window. Pass
+`--dispatch-tier luna|terra|sol` immediately after the CLI in `agent open`
+or `agent start`. Untiered interactive launches keep their usual defaults.
+
+`kanban dispatch-policy` shows the underlying global defaults. A machine that owns
 the board may override a tier in Workbench's existing `config.toml`.
 
 ```toml
@@ -1421,7 +1445,7 @@ to this public API and are retained for compatibility through 2.1.
 - **`tmux-agent-workbench agent open SESSION CWD TITLE CLI [PROMPT]`** opens
   a detached window and returns its pane ID. Check the pane before assigning
   work. Use `tmux-agent-workbench agent start CLI [PROMPT]` in an existing
-  shell. Both commands use the default shown by `tmux-agent-workbench agent-permission`.
+  shell. Use `tmux-agent-workbench agent-permission --cli codex` to inspect the effective mode.
 - **`tmux-agent-workbench agent start --managed`** — launches the current task's
   agent (`$WORKBENCH_AGENT` selects the CLI). New task
   windows launch this automatically. Agent/profile pane metadata supports handoff.
@@ -1476,6 +1500,26 @@ to this public API and are retained for compatibility through 2.1.
   any tmux session, not only sessions marked as task workbenches. If an agent's
   tool runner strips `TMUX`/`TMUX_PANE`, the command safely recovers its source
   pane from the process ancestry instead of guessing from the active client.
+
+### Switch coding agent
+
+From a live peer conversation or its sidebar menu, choose **Switch coding agent**,
+select a CLI and optionally add context. This sends a request to the current
+Agent to summarize and transfer the work. The source must be able to receive
+and run the request. The destination CLI must be installed on the same machine.
+
+The `traex-machine`, `agy-machine`, `codex-machine` and `claude-machine` profiles
+use `agent start` and default to `--require-accept`. This flow needs jq and
+identifiable Workbench threads. After checking the summary, the successor runs `tmux-agent-workbench agent handoff accept`.
+Only then does the 15-second grace period start. On SQLite nodes with Node
+and flock, Workbench transfers active cards, open local confirmations, sidebar
+identity and pin order together. It retains the original tmux window even
+if a previous daemon split the replacement into another window. Pending
+deliveries or changed identities block closure. File-based installations
+still require the successor to reassign cards first. Each CLI keeps its
+own transcript and unsent drafts. If takeover stalls, use
+`tmux-agent-workbench agent handoff cancel` from either pane to release the
+pair and leave both open.
 
 ### Handoff profiles
 
@@ -1627,7 +1671,12 @@ returning success. An explicit CLI name survives provider metadata refreshes
 and daemon restarts, and is cleared when a new session starts. Manual window
 names remain protected.
 
-Session names describe a broader direction; window names describe individual
+In a Workbench folder, the naming hook only suggests a window title.
+Changing folders through `title set --session` is rejected there. Use the
+sidebar to move a window explicitly. Task labels and subsequent assignments
+do not move the window.
+
+In unmanaged sessions, session names describe a broader direction and window names describe individual
 tasks. `--session <direction>` reuses the exact existing session or creates it,
 then moves the task window there. It never renames the session from which the
 task was launched. Omit the task name to change only its session group. An agent

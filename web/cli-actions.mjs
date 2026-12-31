@@ -89,7 +89,11 @@ export function readPicker(kind, screen) {
   const prompt = lines.slice(first, options[0].index).filter(Boolean).join('\n');
   const descriptions = options.map(({ index }, i) => lines.slice(index + 1, options[i + 1]?.index).filter(Boolean).join(' '));
   const guards = rows.slice(start + first, last + 1).flatMap((text, i) => text ? [{ row: start + first + i, text }] : []);
-  return { screen, guards, prompt, descriptions, cancel: /\besc(?:ape)? (?:to )?(?:cancel|back|dismiss|close)\b/i.test(hint), kind: approval ? 'permission' : isTrust ? 'trust' : update || /update available/i.test(lines[heading]) ? 'update' : 'choice',
+  // Only follow a shortcut advertised by the live question footer.
+  const mainKey = kind === 'codex' && !approval && !isTrust && !update && !menu
+    && (/shift\s*\+\s*(?:→|right) (?:to )?(?:main prompt|return to (?:the )?(?:main )?prompt)/iu.test(hint) ? 'S-Right'
+      : /alt(?:\/⌥)?\s*\+\s*(?:↓|down) (?:to )?main prompt/iu.test(hint) ? 'M-Down' : undefined);
+  return { screen, guards, prompt, descriptions, mainKey, cancel: /\besc(?:ape)? (?:to )?(?:cancel|back|dismiss|close)\b/i.test(hint), kind: approval ? 'permission' : isTrust ? 'trust' : update || /update available/i.test(lines[heading]) ? 'update' : 'choice',
     context: body.join('\n'), options: options.map(({ label }) => label), selected, toggle: /space (?:to )?(?:toggle|select)/i.test(hint) };
 }
 
@@ -100,11 +104,16 @@ export function pickerCard(view, entry, identity, cwd, now = Date.now()) {
   // A trust choice cannot be applied to an inferred repository root.
   if (kind === 'trust' && (!context.split('\n').includes(cwd)
       || /repository root:|subdirectory of a Git project|\.\.\.|…/i.test(context))) return;
+  // While Codex is working the question can move vertically between
+  // frames. Bind to the exact text and selection, then guard the actual
+  // physical rows and cursor of the fresh frame at the moment of input.
+  const floating = kind === 'choice' && entry.kind === 'codex';
+  const frame = floating ? [context, selected, view.guards.at(-1).text]
+    : [view.guards, screen.x, screen.cursor, screen.cols, screen.height];
   const key = digest([entry.id, entry.thread, entry.kind, entry.pane.key, entry.pane.window, entry.pane.session,
-    identity.pid, identity.proc_start_ticks, identity.started_at_ticks, cwd, kind, view.guards, screen.foreground,
-    screen.tty, screen.x, screen.cursor, screen.cols, screen.height]);
+    identity.pid, identity.proc_start_ticks, identity.started_at_ticks, cwd, kind, frame, screen.foreground, screen.tty]);
   const group = digest([entry.id, entry.kind, entry.thread, entry.pane.key, identity.pid, identity.proc_start_ticks,
     identity.started_at_ticks, cwd, kind, view.prompt, options, view.descriptions, screen.tty, screen.foreground]);
   if (kind === 'queued-question') return { kind, count: view.count, options, key, issued: Math.floor(now / 15000) };
-  return { kind, options, context, prompt: view.prompt, descriptions: view.descriptions, group, selected, toggle, ...(view.cancel && { cancel: true }), cwd, key, issued: Math.floor(now / 15000) };
+  return { kind, options, context, ...(view.mainKey && { canCompose: true }), prompt: view.prompt, descriptions: view.descriptions, group, selected, toggle, ...(view.cancel && { cancel: true }), cwd, key, issued: Math.floor(now / 15000) };
 }

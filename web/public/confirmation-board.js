@@ -108,6 +108,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
         skip.disabled = busy;
         actions.append(skip);
       }
+      if (item.taskId) label.append(make('small', 'sheet-note', t('confirmationApprovalHint')));
       form.append(label, actions);
       body.append(form);
     }

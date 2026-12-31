@@ -33,9 +33,20 @@ export function preserveRecordListFocus(root, dismissMenu, fallback) {
   };
 }
 
+export function recordStateCounts(summary, detailed = false) {
+  const list = make('span', 'record-state-counts' + (detailed ? ' detailed' : ''));
+  for (const { state, count, name, color } of summary) {
+    const item = make('span', '', detailed ? name + ' ' + count : String(count));
+    item.dataset.state = state;
+    item.style.setProperty('--state-color', color);
+    list.append(item);
+  }
+  return list;
+}
+
 export function recordListItem({
   className = '', openClass = '', title, subtitle, detail, icon, open, href, current,
-  state, grip, menu, disclosure, expanded, focusId, menuChoice, count, disabled = false,
+  state, grip, menu, disclosure, expanded, focusId, menuChoice, count, summary, disabled = false,
 }) {
   // Keep record selectors scoped to navigable entries, not their section headings.
   const section = count !== undefined;
@@ -82,6 +93,14 @@ export function recordListItem({
     if (section) {
       const badge = make('span', 'record-count', String(count));
       badge.setAttribute('aria-hidden', 'true');
+      if (summary?.length) {
+        const label = summary.map(({ name, count }) => name + ' ' + count).join(' · ');
+        const distribution = recordStateCounts(summary);
+        distribution.setAttribute('aria-hidden', 'true');
+        distribution.dataset.tooltip = badge.dataset.tooltip = label;
+        primary.setAttribute('aria-description', label);
+        actions.append(distribution);
+      }
       actions.append(badge);
       primary.append(make('span', 'sr-only', String(count)));
     }

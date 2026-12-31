@@ -561,44 +561,6 @@ impl Task {
                             .is_some_and(|a| a.node.as_deref() == Some(node))
                 }))
     }
-    fn requires_user(&self) -> bool {
-        let scope = format!("{} {}", self.title, self.description).to_lowercase();
-        [
-            "不可逆",
-            "生产数据",
-            "权限",
-            "凭证",
-            "批量删除",
-            "批量清理",
-            "无法自验",
-            "无法验证",
-            "无法自行验收",
-            "批量移除",
-            "批量清除",
-            "生产删除",
-            "密钥",
-            "授权变更",
-            "cannot self-verify",
-            "cannot test",
-            "unable to verify",
-            "mass delet",
-            "bulk remov",
-            "production deletion",
-            "rotate secret",
-            "access grant",
-            "用户确认",
-            "irreversible",
-            "production data",
-            "permission",
-            "credential",
-            "bulk delet",
-            "bulk clean",
-            "cannot verify",
-        ]
-        .iter()
-        .any(|term| scope.contains(term))
-            || self.history.iter().any(|e| e.kind == "user-required")
-    }
     fn verification(&self) -> Option<&str> {
         if self.state != Status::Done {
             return None;
@@ -822,9 +784,6 @@ impl Task {
             && note.as_deref().is_none_or(|n| n.trim().is_empty())
         {
             return Err("include a note with evidence or a reason".into());
-        }
-        if matches!(next, Status::Done | Status::Cancelled) && self.requires_user() {
-            return Err("user confirmation required; leave this task for the user".into());
         }
         let routine = routine && previous == Status::InProgress && previous == next && !reflect;
         self.change_state(actor, next);
@@ -2490,15 +2449,23 @@ fn run_as(
             {
                 return Err("use --verification only and always for done; escalate sensitive work to the user".into());
             }
-            if matches!(state, Some(Status::Done | Status::Cancelled))
-                && crate::confirmations::has_pending_task(paths, id)?
-            {
-                return Err("pending user confirmation".into());
-            }
             let verification = verification
                 .map(|v| text(&v, 6000, "E2E evidence"))
                 .transpose()?;
+            let decisions = (!requires_user
+                && matches!(state, Some(Status::Done | Status::Cancelled)))
+            .then(|| crate::confirmations::task_items(paths, id))
+            .transpose()?;
             let task = edit(&path, id, revision, None, |task| {
+                if let Some(items) = decisions.as_ref() {
+                    let escalation = task
+                        .history
+                        .iter()
+                        .rev()
+                        .find(|e| e.kind == "user-required")
+                        .map(|e| e.at);
+                    crate::confirmations::check_decisions(items, escalation)?;
+                }
                 if requires_user {
                     task.record(&actor, "user-required", note.clone());
                 }

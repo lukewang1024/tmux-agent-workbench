@@ -94,18 +94,19 @@ def check(height, target, section='agent'):
                     for index in titles
                 )
 
-            def marker_color_matches(color):
+            def dot_color_matches(color):
                 lines = tmux('capture-pane', '-p', '-e', '-t', sidebar).splitlines()
-                markers = [line.partition('▏')[0] for line in lines if '▏' in line]
-                return len(markers) == 2 and all(f'38;5;{color}m' in prefix for prefix in markers)
+                dot = '○' if color == 72 else '●'
+                return any('▏' in line and dot in line and f'38;5;{color}m' in line.partition(dot)[0]
+                           for line in lines)
 
             if support is not None:
                 wait_for(lambda: source_card_marked(True), 'both lines of the single pinned foreground card must be marked')
-                wait_for(lambda: marker_color_matches(72), 'foreground markers did not use the idle color')
+                wait_for(lambda: dot_color_matches(72), 'status dot did not use the idle color')
                 tmux('select-pane', '-t', main, '-T', '⠴ Task z-source')
-                wait_for(lambda: marker_color_matches(166), 'foreground markers did not follow the working state')
+                wait_for(lambda: dot_color_matches(166), 'status dot did not follow the working state')
                 tmux('select-pane', '-t', main, '-T', 'Ready')
-                wait_for(lambda: marker_color_matches(72), 'foreground markers did not return to the idle color')
+                wait_for(lambda: dot_color_matches(72), 'status dot did not return to the idle color')
                 tmux('select-pane', '-t', support)
                 wait_for(lambda: source_card_marked(False), 'foreground marker remained while the shell was active')
                 tmux('select-pane', '-t', main)
@@ -122,7 +123,10 @@ def check(height, target, section='agent'):
             # see the actual agent card, without focusing the sidebar pane.
             def target_row(line):
                 title = f'Task {target}' if section == 'agent' else target
-                content = line.strip().removesuffix('').rstrip() if section == 'session' else line.strip()
+                content = line.strip().removesuffix('').rstrip() if section == 'session' else line.strip().removesuffix('⋯').rstrip()
+                if section == 'agent':
+                    parts = content.split()
+                    return parts and ' '.join(parts[:-1]) == title and parts[-1] in ('○', '●', '·', '◐')
                 return content in (f'○ {title}', f'● {title}', f'! {title}', f'? {title}')
 
             for _ in range(20):
@@ -203,7 +207,7 @@ def check(height, target, section='agent'):
                 drain(1.3)
                 assert source_card_marked(True), screen()
                 assert not any(line.startswith('▏') and target in line for line in screen())
-                print('PASS: foreground markers follow Agent status and pane focus and survive sidebar selection')
+                print('PASS: status dots follow Agent status, foreground markers follow pane focus and survive sidebar selection')
                 # Hover over another Agent and use the real keyboard binding.
                 # Both p and Enter must still target the clicked Agent.
                 other_row = next(i for i, line in enumerate(screen()) if 'Task b-agent' in line)

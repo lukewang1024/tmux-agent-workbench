@@ -398,6 +398,8 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   assert.equal((await http(port, '/api/passkeys', { headers: operate })).status, 403);
   const post = (path, headers, input) => http(port, path, { method: 'POST', headers: { ...headers, ...json }, input });
   for (const [node, headers] of [['local', view], ['paired-1', operate]]) {
+    assert.equal((await http(port, '/api/dispatch-models?node=' + node, { headers })).status, 403);
+    assert.equal((await post('/api/dispatch-models', headers, { node, revision: 0, cli: 'codex', tier: 'terra', profile: null })).status, 403);
     assert.equal((await http(port, '/api/direction-cli-defaults?node=' + node, { headers })).status, 403);
     assert.equal((await post('/api/direction-cli-defaults', headers, { node, role: 'owner', revision: 0, cli: 'codex' })).status, 403);
   }

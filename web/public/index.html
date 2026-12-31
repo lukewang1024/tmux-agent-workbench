@@ -200,12 +200,13 @@
             <div id="detail-terminal-actions" hidden></div>
           </header>
           <div class="panel" id="chat" aria-label="{{conversation}}" hidden>
+            <section id="peer-progress" class="peer-progress" aria-label="{{peerProgress}}" hidden></section>
             <div class="scroll-edges">
               <button class="chat-scroll-button" id="previous-message" type="button" aria-controls="history"
                       aria-label="{{previousUserMessage}}" data-tooltip="{{previousUserMessage}}" hidden>
                 <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
               </button>
-              <div class="history scrollable" id="history" tabindex="-1">
+              <div class="history scrollable" id="history" tabindex="-1" data-sheet-return-focus="detail-name">
                 <div class="history-progress" id="history-progress" role="status" hidden><span>{{loadingEarlierMessages}}</span></div>
                 <div id="messages"></div>
                 <div id="outgoing-messages" hidden></div>
@@ -388,7 +389,7 @@
     <dialog class="overlay" id="changelog-dialog" aria-labelledby="changelog-heading">
       <section class="sheet changelog-sheet" tabindex="-1">
         <header class="sheet-head"><h2 id="changelog-heading">{{changelogTitle}}</h2>
-          <button class="plain icon" id="changelog-close" type="button" aria-label="{{close}}" autofocus>
+          <button class="plain icon" id="changelog-close" type="button" aria-label="{{close}}">
             <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
           </button>
         </header>
@@ -399,7 +400,7 @@
       <section class="sheet settings-sheet" tabindex="-1">
         <header class="sheet-head settings-header">
           <h2 id="settings-heading">{{settings}}</h2>
-          <button class="plain icon" id="settings-close" type="button" aria-label="{{close}}" autofocus>
+          <button class="plain icon" id="settings-close" type="button" aria-label="{{close}}">
             <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
           </button>
         </header>
@@ -443,22 +444,31 @@
               <input id="kanban-empty-lanes" type="checkbox">
             </label>
           </section>
-          <section class="settings-section workspace-form" id="machine-cli-defaults-section" aria-labelledby="machine-cli-defaults-heading" hidden>
-            <h3 id="machine-cli-defaults-heading">{{machineCliDefaults}}</h3>
-            <p class="sheet-note">{{machineCliDefaultsHelp}}</p>
-            <label>{{machine}}<button class="picker-button" type="button" id="machine-cli-defaults-node"></button></label>
-            <p class="sheet-note" role="status" id="machine-cli-defaults-status"></p>
-            <form id="machine-agent-default-form" class="workspace-form" aria-label="{{machineAgentDefault}}" hidden>
-              <label>{{machineAgentDefault}}<button class="picker-button" type="button" id="machine-agent-default-cli"></button></label>
-              <p class="sheet-note" role="status" id="machine-agent-default-status"></p>
-              <div class="sheet-actions"><button class="secondary" type="submit" id="machine-agent-default-save" disabled>{{executorDefaultsSave}}</button></div>
-            </form>
-            <form id="machine-permission-default-form" class="workspace-form" aria-label="{{machinePermission}}" hidden>
-              <label>{{machinePermission}}<button class="picker-button" type="button" id="machine-permission-default-cli"></button></label>
-              <p class="sheet-note">{{machinePermissionHelp}}</p>
-              <p class="sheet-note" role="status" id="machine-permission-default-status"></p>
-              <div class="sheet-actions"><button class="secondary" type="submit" id="machine-permission-default-save" disabled>{{executorDefaultsSave}}</button></div>
-            </form>
+          <section class="settings-section workspace-form" id="dispatch-models-section" aria-labelledby="dispatch-models-heading" hidden>
+            <h3 id="dispatch-models-heading">{{dispatchModels}}</h3>
+            <div class="dispatch-controls">
+              <button class="picker-button" type="button" id="dispatch-node" disabled>{{machine}}</button>
+              <button type="button" class="secondary" id="dispatch-defaults" disabled>{{machineCliDefaults}}</button>
+            </div>
+            <template id="dispatch-defaults-template">
+              <div class="workspace-form" id="machine-cli-defaults-section">
+                <p class="sheet-note">{{machineCliDefaultsHelp}}</p>
+                <form id="machine-agent-default-form" class="workspace-form" aria-label="{{machineAgentDefault}}" hidden>
+                  <label>{{machineAgentDefault}}<button class="picker-button" type="button" id="machine-agent-default-cli"></button></label>
+                  <p class="sheet-note" role="status" id="machine-agent-default-status"></p>
+                  <div class="sheet-actions"><button class="secondary" type="submit" id="machine-agent-default-save" disabled>{{executorDefaultsSave}}</button></div>
+                </form>
+                <form id="machine-permission-default-form" class="workspace-form" aria-label="{{machinePermission}}" hidden>
+                  <label>{{machinePermission}}<button class="picker-button" type="button" id="machine-permission-default-cli"></button></label>
+                  <p class="sheet-note">{{machinePermissionHelp}}</p>
+                  <p class="sheet-note" role="status" id="machine-permission-default-status"></p>
+                  <div class="sheet-actions"><button class="secondary" type="submit" id="machine-permission-default-save" disabled>{{executorDefaultsSave}}</button></div>
+                </form>
+              </div>
+            </template>
+            <div id="dispatch-grid" class="scrollable" tabindex="0" role="region" aria-labelledby="dispatch-models-heading"></div>
+            <div class="sheet-note" role="status" id="dispatch-status"></div>
+            <p class="sheet-note">{{dispatchModelsHelp}}</p>
           </section>
           <section class="settings-section" id="app-branding-section" aria-labelledby="app-branding-heading" hidden>
             <h3 id="app-branding-heading">{{appBranding}}</h3>
@@ -555,7 +565,7 @@
               <svg class="glyph" aria-hidden="true"><use href="#icon-upgrade"></use></svg>
             </button>
           </div>
-          <button class="plain icon" type="button" id="close" aria-label="{{close}}" autofocus><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+          <button class="plain icon" type="button" id="close" aria-label="{{close}}"><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
           <div class="navigation-actions" id="navigation-actions" hidden>
             <button class="plain icon" type="button" id="settings-trigger" aria-label="{{settings}}" data-tooltip="{{settings}}"
                     aria-haspopup="dialog" aria-controls="settings-dialog">
@@ -570,7 +580,7 @@
       <section class="sheet kanban-board-sheet" tabindex="-1">
         <header class="sheet-head">
           <h2 id="kanban-heading">{{kanban}}</h2>
-          <button class="plain icon" id="kanban-close" type="button" aria-label="{{close}}" autofocus>
+          <button class="plain icon" id="kanban-close" type="button" aria-label="{{close}}">
             <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
           </button>
         </header>
@@ -581,7 +591,7 @@
       <section class="sheet kanban-task-sheet" tabindex="-1">
         <header class="sheet-head">
           <h2 id="kanban-task-heading"></h2>
-          <button class="plain icon" type="button" id="kanban-task-close" aria-label="{{close}}" autofocus>
+          <button class="plain icon" type="button" id="kanban-task-close" aria-label="{{close}}">
             <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
           </button>
         </header>

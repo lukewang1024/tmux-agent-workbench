@@ -55,5 +55,7 @@ export const providerSupportsLaunch = (provider, target) => target === 'agent' |
 export const validOwnerDefaultsRevision = (revision) => Number.isInteger(revision) && revision >= 0 && revision <= 0xffffffff;
 export const validMachineDefaultsUpdate = ({ role, revision, cli, mode }) => validOwnerDefaultsRevision(revision)
   && (role === 'permission' ? cli === undefined && ['default', 'ask', 'auto', 'yolo'].includes(mode)
+    : role === 'cli-permission' ? ['codex', 'traex', 'antigravity', 'claude', 'opencode'].includes(cli)
+      && (cli === 'opencode' ? ['auto', 'default', 'inherit'] : ['default', 'ask', 'auto', 'yolo', 'inherit']).includes(mode)
     : ['agent', 'owner', 'executor'].includes(role) && mode === undefined
       && (cli === null || typeof cli === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(cli)));

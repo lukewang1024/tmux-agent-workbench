@@ -335,7 +335,7 @@ if [ -n "$ATTENTION_BIN" ]; then
   tmux set-hook -g 'session-window-changed[920]' \
     "run-shell -b '$CURRENT_DIR/bin/workbench-responsive-maintain \"$ATTENTION_BIN\" \"#{client_name}\"'"
   tmux set-hook -g 'window-resized[920]' \
-    "run-shell -b '\"$ATTENTION_BIN\" sidebar-control maintain \"#{hook_window}\"'"
+    "run-shell -b '$CURRENT_DIR/bin/workbench-responsive-maintain \"$ATTENTION_BIN\" \"#{hook_window}\"'"
   tmux set-hook -g 'after-kill-pane[920]' \
     "run-shell -b 'sleep 0.05; \"$ATTENTION_BIN\" sidebar-control maintain \"#{window_id}\" >/dev/null 2>&1'"
   tmux set-hook -g 'pane-exited[920]' \

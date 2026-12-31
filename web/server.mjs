@@ -52,7 +52,7 @@ const run = promisify(execFile);
 const browserModules = ['antigravity-models.js', 'cli-interactions.js', 'history-replay.js', 'agent-subtitle.js', 'refresh.js', 'changelog.js', 'chat-math.js', 'access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-sections.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-qr.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'code-block.js', 'codex-dialog-match.js', 'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'direction-defaults.js', 'direction-defaults-editor.js', 'direction-modeldial.js', 'dispatch-form.js', 'dom.js', 'executor-views.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'menu-order.js', 'mermaid-preview.js', 'message-filter.js', 'message-fold.js', 'message-tools.js',
-  'machine-cli-defaults.js', 'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'pinned-list.js', 'push-route.js', 'push-settings.js', 'qr-matrix.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
+  'machine-cli-defaults.js', 'dispatch-models.js', 'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'pinned-list.js', 'push-route.js', 'push-settings.js', 'qr-matrix.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-links.js', 'terminal-viewport.js', 'terminal-selection.js', 'terminal-zoom.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
 const mathFonts = (await readdir(new URL('node_modules/katex/dist/fonts/', import.meta.url))).filter((name) => name.endsWith('.woff2')).sort();
 const browserSignIn = '/browser-sign-in';
@@ -69,7 +69,7 @@ const shellStartupPolicy = " '" + integrity(shellStartup) + "'";
 const loopbackHosts = ['localhost', '127.0.0.1'];
 const catalogMutations = new Set([
   'acknowledge-done', 'add-subdirection', 'answer-chat-question', 'close-target', 'create', 'create-session', 'exit-terminal-mode', 'interrupt', 'kanban-call', 'launch', 'order-agent-window', 'move-agent-folder', 'move-agent-with-handoff',
-  'pin', 'acp-decision', 'choose-picker', 'prompt', 'prompt-with-images', 'queue-prompt', 'steer-prompt', 'rename-agent', 'switch-agent-handoff', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
+  'peer-handoff', 'pin', 'acp-decision', 'choose-picker', 'prompt', 'prompt-with-images', 'queue-prompt', 'steer-prompt', 'rename-agent', 'switch-agent-handoff', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
 ]);
 const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
 
@@ -396,7 +396,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     } else {
       const order = new Set(Array.isArray(savedOrder) ? savedOrder : []);
       for (const key of active) order.add(key);
-      store.writePinnedOrder(pinScope, id, placePin([...order], { source, target, before }, (key) => key));
+      const updated = placePin([...order], { source, target, before }, (key) => key);
+      store.writePinnedOrder(pinScope, id, updated);
+      catalogs.reorderPins(id, pinScope, updated);
+      return;
     }
     catalogs.invalidate(id);
   }
@@ -1392,6 +1395,26 @@ export async function startServer({ local, localName, store, listen, origin, cer
         method === 'POST' ? { revision, defaults } : undefined);
       return json(res, overview ? await directionDefaultsOverview(req, session, nodeId, direction, role, tier, settings) : settings);
     }
+    if (path === '/api/dispatch-models' && ['GET', 'POST'].includes(method)) {
+      requireOwner(session);
+      if (method === 'GET') {
+        const nodeId = request.searchParams.get('node');
+        const data = await requestNode(req, session, nodeId, 'launch-options', { target: 'dispatch-models' });
+        if (!data?.matrix || !data.policy) throw new Failure(409, 'Update Workbench Core and Connector on this machine.');
+        return json(res, data);
+      }
+      const { node: nodeId, revision, cli, tier, profile } = await body(req, 2048);
+      if (!Number.isInteger(revision) || revision < 0 || revision > 0xffffffff
+          || !['luna', 'terra', 'sol'].includes(tier)
+          || !['codex', 'traex', 'antigravity', 'claude', 'opencode', 'pi', 'dsh'].includes(cli)
+          || (profile !== null && (!profile || profile.cli !== cli || typeof profile.model !== 'string'
+            || !profile.model || Object.entries(profile).some(([k, v]) =>
+              !['cli', 'model', 'effort', 'speed'].includes(k) || typeof v !== 'string' || v.length > 128)))) {
+        throw new Failure(400, 'Invalid dispatch model change.');
+      }
+      return json(res, await requestNode(req, session, nodeId, 'set-dispatch-model',
+        { revision, cli, tier, profile }, true));
+    }
     if (path === '/api/direction-cli-defaults' && ['GET', 'POST'].includes(method)) {
       requireOwner(session);
       if (method === 'GET') {
@@ -1403,7 +1426,24 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (!options.machineCliDefaults) {
         throw new Failure(409, 'Update the Workbench Connector and Core on this machine.');
       }
-      return json(res, await requestNode(req, session, nodeId, 'set-machine-cli-default', { role, revision, ...(role === 'permission' ? { mode } : { cli }) }, true));
+      return json(res, await requestNode(req, session, nodeId, 'set-machine-cli-default', { role, revision, ...(role === 'permission' ? { mode } : role === 'cli-permission' ? { cli, mode } : { cli }) }, true));
+    }
+    if (path === '/api/peer-handoff' && method === 'POST') {
+      requireOwner(session);
+      const { node, agent, pane, thread, action, requestId, profile, expected } = await body(req, 2048);
+      if (typeof node !== 'string' || typeof agent !== 'string' || !agent || agent.length > 200
+          || typeof thread !== 'string' || !thread || typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)
+          || !['prepare', 'cancel', 'retry'].includes(action) || !hasThread(requestId)
+          || !['codex-machine', 'traex-machine', 'agy-machine', 'claude-machine'].includes(profile)
+          || typeof expected !== 'string' || expected.length > 160 || (action !== 'prepare' && !expected)) {
+        throw new Failure(400, 'Invalid handoff request.');
+      }
+      grantNode(session, node, true);
+      if (action !== 'cancel' && leases.has(node + ':' + pane)) throw inputConflict(leases.get(node + ':' + pane));
+      const result = await requestNode(req, session, node, 'peer-handoff',
+        { agent, pane, thread, action, requestId, profile, expected }, true);
+      catalogs.invalidate(node);
+      return json(res, result);
     }
     if (path === '/api/agent-switch' && ['GET', 'POST'].includes(method)) {
       requireOwner(session);

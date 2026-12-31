@@ -8,6 +8,7 @@ import { pickerCard, readPicker } from './cli-actions.mjs';
 import { PromptJournal, accepted, codexSteeringReady, queueReceipt, steer, steeringSocket } from './protocol/runtime.mjs';
 import { Osc7501Parser } from './protocol/osc7501.mjs';
 import { Queries } from './queries.mjs';
+import { observeCatalogProcesses } from './process-identity.mjs';
 import { ProviderUsage } from './usage-providers.mjs';
 import { DirectionMemberKind, LaunchRole, directionMemberKind, isDirectionOwner } from './public/agent-roles.js';
 import { execFile, spawn } from 'node:child_process';
@@ -72,7 +73,7 @@ const paneFormat = [
   '@workbench_direction_subowner', '@workbench_direction_complete',
   '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for',
   '@workbench_direction_host_owner', 'pane_mode', '@workbench_direction_launch_state',
-  '@workbench_sidebar_shell_for', '@workbench_direction_rename_revision', '@workbench_agent_folder', '@workbench_initial_folder', 'window_name',
+  '@workbench_sidebar_shell_for', '@workbench_direction_rename_revision', '@workbench_agent_folder', '@workbench_initial_folder', '@handoff_web', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Ordinary clients can determine the size of any window in their session.
 // Workbench's control-mode observers opt out with ignore-size.
@@ -273,6 +274,8 @@ function paneFrom(line, includeDead = false) {
     directionHostOwner, paneMode, launchState, sidebarShellFor, renameRevision, folder, initialFolder, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || (!includeDead && dead === '1')) return null;
+  const handoff = windowName[0]?.match(/^([a-f0-9-]{36}):(codex|traex|agy|claude)-machine:(requested|starting|awaiting|countdown|committing|blocked|failed):(\d+):(%\d+)?$/);
+  if (handoff || windowName[0] === '') windowName.shift();
   const sidebar = role === 'sidebar';
   if (![processId, serverId, startTime].every((value) => /^\d+$/.test(value))) {
     // tmux may clear pane_pid on exit. Keep presence evidence without issuing a target key.
@@ -291,6 +294,8 @@ function paneFrom(line, includeDead = false) {
     ...((team || teamRole) && { teamPane: true }),
     ...(linked === '1' && { linked: true }),
     ...(hasThread(renameRevision) && { renameRevision }),
+    ...(handoff && { handoff: { marker: handoff[0], profile: handoff[2] + '-machine',
+      phase: handoff[3], time: Number(handoff[4]), target: handoff[5] } }),
     ...(folder && { folder }), ...(initialFolder && { initialFolder }),
     ...(hasThread(direction) && {
       direction,
@@ -396,7 +401,6 @@ function kanbanCompatibilityFailure(stderr = '') {
 
 export class LocalNode {
   watches = new Map();
-  recentSnapshot = null;
   queries = new Queries();
   operations = new AgentOperations();
   recentThreads = new WeakMap();
@@ -516,10 +520,8 @@ export class LocalNode {
     if (!sidebar) return this.coreCommand(args).then((stdout) => coreSnapshot(stdout));
     const states = sidebarStates.filter((state) => hidden.includes(state));
     const key = states.join(',');
-    if (!fresh && this.recentSnapshot?.key === key && this.recentSnapshot.expires > Date.now()) return this.recentSnapshot.task;
-    const task = this.coreCapabilities.snapshot(args, states);
-    this.recentSnapshot = { key, expires: Date.now() + 850, task };
-    return task;
+    if (fresh) this.queries.invalidate('sidebarSnapshot', key);
+    return this.queries.read('sidebarSnapshot', key, () => this.coreCapabilities.snapshot(args, states));
   }
 
   async completionCandidates({ after }) {
@@ -585,7 +587,8 @@ export class LocalNode {
 
   async workspaceInventory(fresh, hidden) {
     const [snapshot, panes, ...capabilities] = await Promise.allSettled([
-      this.snapshot(fresh, hidden), this.panes(true),
+      this.queries.measure('snapshotCore', () => this.snapshot(fresh, hidden)),
+      this.queries.measure('snapshotPanes', () => this.panes(true)),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
       this.supportsAgentMove(),
@@ -599,10 +602,21 @@ export class LocalNode {
     return { data: snapshot.value, inventory: panes.value ?? [], panesAvailable: panes.status === 'fulfilled', capabilities };
   }
 
-  async catalog(fresh = false, hidden = [], chatId) {
+  async catalog(fresh = false, hidden = [], chatId, { layoutOnly = false, targetAgent } = {}) {
+    const stage = layoutOnly ? 'layout' : targetAgent !== undefined ? 'chatCheck' : chatId !== undefined ? 'chatRead' : 'snapshotTotal';
+    const load = () => this.projectCatalog(fresh, hidden, chatId, layoutOnly, targetAgent);
+    // Only a workspace read shares the mapping between process clocks.
+    // Writes and individual chat checks always start independently.
+    return this.queries.measure(stage, () => stage === 'snapshotTotal' ? observeCatalogProcesses(load, this.queries) : load());
+  }
+
+  async projectCatalog(fresh, hidden, chatId, layoutOnly, targetAgent) {
     const chatOnly = chatId !== undefined;
-    const { data, inventory, panesAvailable, capabilities = [] } = chatOnly
-      ? await this.chatInventory(chatId) : await this.workspaceInventory(fresh, hidden);
+    const { data: snapshot, inventory, panesAvailable, capabilities = [] } = chatOnly
+      ? await this.chatInventory(chatId) : await this.queries.measure('snapshotInventory', () => this.workspaceInventory(fresh, hidden));
+    // A write still gets a fresh full inventory for pane and window checks.
+    // Its adapter projection must never populate the full snapshot's thread map.
+    const data = targetAgent === undefined || !snapshot ? snapshot : { ...snapshot };
     if (chatOnly && !data) return { agents: [] };
     const [palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose,
       executorHandoff, hostedSubdirections, renameAgent] = capabilities;
@@ -648,6 +662,7 @@ export class LocalNode {
     const claudeCandidates = [];
     const sessionCandidates = [];
     for (const agent of data?.agents || []) {
+      if (targetAgent !== undefined && agent.instance_id !== targetAgent) continue;
       if (!agent.target?.pane_id || (!sidebar && (agent.exited || agent.stale))) continue;
       const location = byLocation.get(agent.target.session_id + '/' + agent.target.pane_id);
       const target = location || byPane.get(agent.target.pane_id);
@@ -723,26 +738,26 @@ export class LocalNode {
       if (observedProcess) this.agentProcesses.set(record, agent.process);
       agents.push(record);
     }
-    if (threadCandidates.length || recoveryCandidates.length || traeCandidates.length || claudeCandidates.length || sessionCandidates.length) {
+    if (!layoutOnly && (threadCandidates.length || recoveryCandidates.length || traeCandidates.length || claudeCandidates.length || sessionCandidates.length)) {
       let task = this.recentThreads.get(data);
       if (!task) {
         const profiles = this.readTraeProfiles(traeCandidates);
-        task = Promise.all([
-          this.history.activeThreads(threadCandidates).catch(() => new Map()),
-          profiles.then((profiles) => activeTraeRollouts(traeCandidates, { profiles, env: this.env,
-            writerLockHeld: (path, info) => this.traeWriterLockHeld(path, info) })).catch(() => new Map()),
+        task = this.queries.measure('adapterDiscovery', () => Promise.all([
+          this.queries.measure('codexThreads', () => this.history.activeThreads(threadCandidates)).catch(() => new Map()),
+          this.queries.measure('traeThreads', () => profiles.then((profiles) => activeTraeRollouts(traeCandidates, { profiles, env: this.env,
+            writerLockHeld: (path, info) => this.traeWriterLockHeld(path, info) }))).catch(() => new Map()),
           claudeCandidates.length ? this.history.activeClaudeTranscripts(claudeCandidates, this.env).catch(() => new Map()) : new Map(),
-          Promise.all(sessionCandidates.map(async ([agent, session]) => {
+          this.queries.measure('sessionDiscovery', () => Promise.all(sessionCandidates.map(async ([agent, session]) => {
             const source = await session.discover(agent, this.env, { socket: this.socket }).catch(() => null);
             return [agent.instance_id, source];
-          })).then((sessions) => new Map(sessions)),
+          }))).then((sessions) => new Map(sessions)),
           profiles,
-          Promise.all(recoveryCandidates.map(async (agent) => {
+          this.queries.measure('codexRecovery', () => Promise.all(recoveryCandidates.map(async (agent) => {
             const source = await this.history.recoveredCodexSource(agent.verified_session_id, agent.process, this.env)
               .catch(() => null);
             return [agent.instance_id, source];
-          })).then((sources) => new Map(sources)),
-        ]);
+          }))).then((sources) => new Map(sources)),
+        ]));
         this.recentThreads.set(data, task);
       }
       const [threads, rollouts, claude, sessions, profiles, recovered] = await task;
@@ -758,7 +773,7 @@ export class LocalNode {
         agent.structured = true;
       }
     }
-    await Promise.all(agents.map(async (agent) => {
+    if (!layoutOnly) await this.queries.measure('adapterStatus', () => Promise.all(agents.map(async (agent) => {
       const session = conversationAdapter(agent.kind)?.session;
       const source = this.agentHistories.get(agent);
       if ((source?.socket || source?.nativeManaged) && source.id === agent.thread) {
@@ -797,7 +812,7 @@ export class LocalNode {
         }
       }
       if (session?.required && !source) agent.chat = false;
-    }));
+    })));
     const sources = agents.flatMap((agent) => {
       const source = this.agentHistories.get(agent);
       if (!agent.direction || !source) return [];
@@ -809,7 +824,7 @@ export class LocalNode {
       return hasThread(agent.thread) && archived ? [[agent.thread, { kind: agent.kind, source: archived }]] : [];
     });
     if (sources.length) this.rememberHistorySources(sources);
-    if (chatOnly) return { agents };
+    if (chatOnly || targetAgent !== undefined) return { agents };
     const sessions = (data?.sessions || []).map((session) => {
       const id = session.session_id;
       const pane = byLocation.get(id + '/' + session.last_active_pane_id) || raw.find((pane) => pane.session === id);
@@ -900,7 +915,14 @@ export class LocalNode {
     } catch {
       throw new Failure(404, 'Pane closed or no longer accessible.');
     }
-    if (current?.key !== target.key || current.sidebar) throw new Failure(409, 'Pane identity changed. Reopen it.');
+    // A missing display response isn't proof of replacement. Re-read only
+    // before input, and require the original server, pane, PID and location.
+    if (!current && location === target.pane && !sidePanel && !restoreModes) {
+      current = (await this.panes()).find((p) => p.key === target.key && p.pane === target.pane
+        && p.session === target.session && p.window === target.window);
+    }
+    if (!current) throw new Failure(409, 'Could not verify the terminal. Check the conversation before retrying.', 'pane_unavailable');
+    if (current.key !== target.key || current.sidebar) throw new Failure(409, 'Pane identity changed. Reopen it.', 'pane_changed');
     return current;
   }
 
@@ -933,7 +955,7 @@ export class LocalNode {
       }
       throw new Failure(502, 'Could not close the target.');
     } finally {
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
     return {};
   }
@@ -971,7 +993,7 @@ export class LocalNode {
     } finally {
       if (!inspect) {
         this.terminalControls.delete(request.key);
-        this.recentSnapshot = null;
+        this.queries.invalidate('sidebarSnapshot');
       }
     }
   }
@@ -1015,7 +1037,7 @@ export class LocalNode {
       }
       throw new Failure(502, 'Could not verify the rename. Check the current name before retrying.', 'rename_failed');
     } finally {
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -1033,13 +1055,13 @@ export class LocalNode {
       await this.coreCommand(['attention', 'ack', event]);
     } catch {
       throw new Failure(502, 'Could not acknowledge the Agent completion.');
-    } finally { this.recentSnapshot = null; }
+    } finally { this.queries.invalidate('sidebarSnapshot'); }
     return {};
   }
 
   async pin({ scope, target, pane, pinned }) {
     if (!['agent', 'session'].includes(scope) || typeof pinned !== 'boolean') throw new Failure(400, 'Invalid pin request.');
-    const catalog = await this.catalog(true);
+    const catalog = await this.catalog(true, [], undefined, { layoutOnly: true });
     if (!catalog.sidebar) throw new Failure(503, 'Sidebar state is unavailable on this machine.');
     const session = scope === 'session';
     const entry = (session ? catalog.sessions : [...catalog.agents, ...catalog.pinnedAgents])
@@ -1054,25 +1076,25 @@ export class LocalNode {
     const marker = session ? '@workbench_session_focus' : '@agent_focus';
     await this.tmux(['set-option', ...(session ? [] : ['-w']), ...(pinned ? [] : ['-qu']),
       '-t', target, marker, ...(pinned ? ['1'] : [])]);
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     return {};
   }
 
   async setSort(sort) {
     if (!['grouped', 'prioritized'].includes(sort)) throw new Failure(400, 'Invalid Sidebar sort.');
     await this.coreCommand(['sidebar-sort', '--sort', sort]);
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     return {};
   }
 
   async seedPinnedAgentOrder(order) {
     const stored = await this.coreCommand(['sidebar-pin-order', 'seed', '--order', JSON.stringify(order)]);
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     return JSON.parse(stored);
   }
 
   async orderAgentWindow({ agent, pane, relative, before }) {
-    const catalog = await this.catalog(true);
+    const catalog = await this.catalog(true, [], undefined, { layoutOnly: true });
     const pins = new Set(catalog.pinnedAgents.map((item) => item.pane?.window));
     const invalid = () => new Failure(409, 'The Agent windows changed. Refresh and try again.', 'window_order_changed');
     if (!catalog.snapshotAvailable || catalog.catalogStale || typeof before !== 'boolean') throw invalid();
@@ -1086,24 +1108,39 @@ export class LocalNode {
     const slots = [...windows.values()].sort((a, b) => a.windowIndex - b.windowIndex);
     await orderWindows((args) => this.tmux(args), placePin(slots,
       { source: source.window, target: target.window, before }, (p) => p.window));
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     return {};
   }
 
   async movePinnedAgent({ active, source, target, before }) {
     await this.coreCommand(['sidebar-pin-order', 'move', '--active', JSON.stringify(active),
       '--source', source, '--target', target, '--before', String(before)]);
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     // Pins span sessions. Mirror their relative order within the moved
     // window's session without moving windows into a different session.
-    const { pinnedAgents } = await this.catalog(true);
+    const { pinnedAgents } = await this.catalog(true, [], undefined, { layoutOnly: true });
     const moved = pinnedAgents.find((pin) => pin.pinOrderKey === source)?.pane;
     if (moved && !moved.linked) {
       const peers = pinnedAgents.filter(({ pane }) => pane?.session === moved.session && !pane.linked);
       await orderWindows((args) => this.tmux(args), peers.map(({ pane }) => pane));
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
     return {};
+  }
+
+  async peerHandoff({ agent, pane, thread, action, requestId, profile, expected }) {
+    const entry = await this.chatAgent(agent, thread, pane);
+    if (entry.exited || entry.stale || entry.direction || entry.pane.teamPane
+        || (entry.pane.handoff?.marker || '') !== expected) throw new Failure(409, 'The handoff changed. Refresh and retry.');
+    const socket = await this.socketPath();
+    const cli = fileURLToPath(new URL('../bin/tmux-agent-workbench-cli', import.meta.url));
+    try {
+      await run(cli, ['agent', 'handoff', '_web', entry.pane.pane, pane, action, requestId, profile, expected],
+        { env: { ...this.env, TMUX: socket + ',0,0', TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket }, timeout: 7000 });
+    } catch (error) {
+      throw new Failure(409, error.stderr?.trim() || 'Could not update the handoff. Refresh and retry.');
+    } finally { this.queries.invalidate('sidebarSnapshot'); }
+    return { updated: true };
   }
 
   async switchAgent(input, commit = false, handoff = false) {
@@ -1135,7 +1172,7 @@ export class LocalNode {
       const message = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
       throw new Failure(message ? 409 : 502, message || 'Could not verify the switch. Refresh the Agent list.', 'agent_switch_unverified');
     } finally {
-      if (commit) this.recentSnapshot = null;
+      if (commit) this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -1145,6 +1182,13 @@ export class LocalNode {
 
   async launchOptions({ target }) {
     const options = await this.coreLaunchOptions();
+    if (target === 'dispatch-models') {
+      const data = await this.dispatchModels();
+      const { providers } = await this.launchCatalog(options, 'agent');
+      const catalog = new Map(providers.map((p) => [p.id, p]));
+      return { ...data, machineCliDefaults: options.machineCliDefaults,
+        providers: options.providers.map((p) => catalog.get(p.id) || { ...p, models: [] }) };
+    }
     if (target === 'executor-defaults') return { directionExecutorDefaults: options.directionExecutorDefaults,
       agentTeamDispatch: options.agentTeamDispatch, providers: options.providers };
     const { machineCliDefaults, ...catalog } = options;
@@ -1154,9 +1198,20 @@ export class LocalNode {
       ownerDefault: machineCliDefaults.owner || { error: machineCliDefaults.error } } : result;
   }
 
+  async dispatchModels(update) {
+    try {
+      const args = update ? ['--update', JSON.stringify(update)] : [];
+      return JSON.parse(await this.coreCommand(['dispatch-models', ...args], { useTmux: false, timeout: 15000 }));
+    } catch (error) {
+      if (unknownCoreCommand(error)) throw new Failure(409, 'Update Workbench Core on this machine.');
+      throw new Failure(409, error.stderr?.trim() || 'Could not access dispatch models.');
+    }
+  }
+
   async setMachineCliDefault({ role, revision, cli, mode }) {
     if (!validMachineDefaultsUpdate({ role, revision, cli, mode })) throw new Failure(400, 'Invalid machine CLI default.');
     const args = role === 'permission' ? ['agent-permission', '--mode=' + mode]
+      : role === 'cli-permission' ? ['agent-permission', '--cli=' + cli, mode === 'inherit' ? '--inherit' : '--mode=' + mode]
       : ['direction-cli-defaults', role, ...(cli === null ? ['clear'] : ['set', '--cli=' + cli])];
     try {
       return JSON.parse(await this.coreCommand([...args, '--revision=' + revision]));
@@ -1251,7 +1306,7 @@ export class LocalNode {
       if (reason?.includes("machine's Owner default changed")) throw new Failure(409, reason);
       throw new Failure(502, reason || 'Could not start the Agent. Check the machine before trying again.');
     } finally {
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
     const pane = (await this.panes().catch(() => [])).find((item) => item.pane === result.pane && (!session || item.session === session));
     const receipt = result.launchReceipt == null ? {} : { launchReceipt: result.launchReceipt };
@@ -1353,7 +1408,7 @@ export class LocalNode {
       return { pane: pane || null, paneId: result.pane,
         ...(result.launchReceipt == null ? {} : { launchReceipt: result.launchReceipt }) };
     } finally {
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -1368,7 +1423,7 @@ export class LocalNode {
     } catch (error) {
       throw new Failure(409, error.stderr?.trim() || 'Could not move the Agent. Refresh and try again.');
     } finally {
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -1393,7 +1448,7 @@ export class LocalNode {
       }
       throw new Failure(502, 'Could not move the Agent. Refresh the list before trying again.');
     } finally {
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -1440,7 +1495,7 @@ export class LocalNode {
     } finally {
       // Removing only the launch pane preserves other windows created in the meantime.
       await this.verify(anchor).then(() => this.tmux(['kill-pane', '-t', id])).catch(() => {});
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -1456,7 +1511,7 @@ export class LocalNode {
       }
       throw new Failure(502, 'Could not start the Agent. Check the machine before trying again.');
     } finally {
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
     if (!/^%\d+$/.test(result.pane || '')) return { pane: null };
     const created = (await this.panes().catch(() => [])).find((item) => item.pane === result.pane && item.session === live.session);
@@ -1575,7 +1630,7 @@ export class LocalNode {
   }
 
   async chatAgent(agentId, thread, paneKey, fullCatalog = true) {
-    const catalog = fullCatalog ? await this.catalog(true) : await this.catalog(true, [], agentId);
+    const catalog = fullCatalog ? await this.catalog(true, [], undefined, { targetAgent: agentId }) : await this.catalog(true, [], agentId);
     const entry = catalog.agents.find((item) => item.id === agentId && item.chat);
     if (!entry || !matchesThread(entry, thread) || entry.pane.key !== paneKey) {
       throw new Failure(409, 'The active thread changed. Reopen the agent.');
@@ -1839,7 +1894,7 @@ export class LocalNode {
       });
     } finally {
       this.terminalControls.delete(key);
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -1891,7 +1946,7 @@ export class LocalNode {
       }, view);
     } finally {
       this.terminalControls.delete(key);
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -2336,8 +2391,16 @@ export class LocalNode {
 
   async deliverCodexPrompt(entry, { text, settings, images, target }) {
     const { agent, pane, thread } = target;
-    const canSend = (entry) => !entry.pane.inMode && (entry.thread ? promptStates.includes(entry.state) : entry.state === 'idle');
-    if (!canSend(entry)) throw new Failure(409, 'The Agent cannot accept input right now.');
+    const canSend = async (agent) => {
+      if (agent.pane.inMode) return false;
+      if (!agent.thread) return agent.state === 'idle';
+      if (agent.state !== 'blocked') return promptStates.includes(agent.state);
+      if (settings?.model || settings?.permission) return false;
+      const screen = await this.codexScreen(agent.pane, true);
+      const picker = await this.picker(agent, screen);
+      return picker?.card.kind === 'queued-question' && picker.view;
+    };
+    if (!await canSend(entry)) throw new Failure(409, 'The Agent cannot accept input right now.');
     const settingsApplied = await this.applyPromptSettings(entry, { settings, target }, () => this.requireEmptyCodexComposer(entry.pane));
     let after;
     let submittedAt;
@@ -2348,10 +2411,15 @@ export class LocalNode {
       submit: true,
       check: async () => {
         const latest = await this.chatAgent(agent, thread, pane);
-        if (!canSend(latest)) throw new Failure(409, 'The agent can no longer accept this message.');
         if (latest.thread) after = await this.history.endOffset(latest.thread).catch(() => undefined);
         else submittedAt = Date.now();
-        await this.requireEmptyCodexComposer(latest.pane);
+        const ready = await canSend(latest);
+        if (!ready) throw new Failure(409, 'The agent can no longer accept this message.');
+        if (ready === true) return this.requireEmptyCodexComposer(latest.pane);
+        // A question may pop back up in the gap between capture and paste.
+        // Guard the empty main composer and foreground process in tmux itself.
+        const location = antigravityInputLocation(latest.pane, ready.screen, false);
+        return { codexGuard: antigravityQuestionGuard(ready, location, ready.screen.foreground) };
       },
     });
     const response = submittedAt === undefined ? { after } : { submittedAt };
@@ -2506,7 +2574,10 @@ export class LocalNode {
           await this.tmux(['send-keys', '-t', entry.pane.pane, adapter.cursorProbe]);
           await delay(450);
           const probe = await read();
-          if (probe.screen.x !== before.screen.x || probe.screen.cursor !== before.screen.cursor) throw draft();
+          const start = adapter.composerCursor?.(before.screen) ?? before.screen;
+          const end = adapter.composerCursor?.(probe.screen) ?? probe.screen;
+          if (end.x !== start.x || end.cursor !== start.cursor
+              || (start !== before.screen && (probe.composer !== 'placeholder' || start.cols !== end.cols))) throw draft();
           return { current, screen: probe.screen };
         }
         return { current, screen: before.screen };
@@ -2626,7 +2697,7 @@ export class LocalNode {
       }
       throw error;
     } finally { if (holdsControl) this.terminalControls.delete(entry.pane.key); }
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }), ...(queueObservation && { queueObservation }) };
   }
 
@@ -2656,7 +2727,7 @@ export class LocalNode {
     const target = await this.verify(entry.pane);
     if (target.inMode) throw new Failure(409, 'The Agent is not running a turn.');
     await this.tmux(['send-keys', '-t', target.pane, 'Escape']);
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     return turn?.state === 'running' ? { turn } : {};
   }
 
@@ -2714,7 +2785,7 @@ export class LocalNode {
       return { interruptResult };
     } finally {
       this.terminalControls.delete(pane.key);
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -2759,7 +2830,7 @@ export class LocalNode {
       return { turn };
     } finally {
       this.terminalControls.delete(pane.key);
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -2831,7 +2902,7 @@ export class LocalNode {
       });
     } finally {
       this.terminalControls.delete(pane);
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -2880,7 +2951,7 @@ export class LocalNode {
       });
     } finally {
       this.terminalControls.delete(pane.key);
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -2983,14 +3054,14 @@ export class LocalNode {
       return await sessionControl(source, 'decide', { key, turn, action, answers, index });
     } finally {
       this.terminalControls.delete(pane);
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
   async choosePicker({ agent, pane, thread, key, issued, action, index }) {
     const stale = () => new Failure(409, 'The active choice changed. Review the latest options.', 'picker_changed');
     const keys = new Map([['confirm', 'Enter'], ['toggle', 'Space'], ['cancel', 'Escape']]);
-    if ((!keys.has(action) && action !== 'select' && action !== 'open-question') || !Number.isSafeInteger(issued) || this.terminalControls.has(pane)) throw stale();
+    if ((!keys.has(action) && action !== 'select' && action !== 'open-question' && action !== 'main-prompt') || !Number.isSafeInteger(issued) || this.terminalControls.has(pane)) throw stale();
     this.terminalControls.add(pane);
     try {
       const entry = await this.chatAgent(agent, thread, pane);
@@ -3006,6 +3077,14 @@ export class LocalNode {
           'send-keys -t ' + entry.pane.pane + ' ' + name + ' ; display-message -p picker-sent',
           'display-message -p picker-skipped');
       };
+      if (action === 'main-prompt') {
+        if (!card.canCompose || !view.mainKey || await press(view, view.mainKey) !== 'picker-sent') throw stale();
+        for (let n = 0; n < 20; n++) {
+          await delay(65);
+          if ((await observe())?.card.kind === 'queued-question') return { changed: true };
+        }
+        return { changed: false };
+      }
       if (card.kind === 'queued-question' || action === 'open-question') {
         if (card.kind !== 'queued-question' || action !== 'open-question') throw stale();
         if (await press(view, 'S-Left') !== 'picker-sent') throw stale();
@@ -3053,7 +3132,7 @@ export class LocalNode {
       return { changed: false };
     } finally {
       this.terminalControls.delete(pane);
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
     }
   }
 
@@ -3248,7 +3327,7 @@ export class LocalNode {
     const after = await conversationAdapter(entry.kind).session.endOffset?.(source);
     const submittedAt = Date.now();
     await sessionControl(source, 'send', { text, images: images.map(({ bytes, mime }) => ({ mime, content: bytes.toString('base64') })) });
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }) };
   }
 
@@ -3517,7 +3596,7 @@ export class LocalNode {
     try {
       const result = await action(menu);
       if (trae) await verify();
-      this.recentSnapshot = null;
+      this.queries.invalidate('sidebarSnapshot');
       return result;
     } finally {
       try {
@@ -3614,7 +3693,7 @@ export class LocalNode {
       current = next;
     }
     if (current.id !== permission) throw unavailable();
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     return { permission };
   }
 
@@ -3709,7 +3788,7 @@ export class LocalNode {
       const next = codexSettings(text, cursor, models);
       return next.model === current.model && next.speed === wanted;
     }, 3200);
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     return confirmed ? { model: current.model, speed: wanted } : { unconfirmed: true };
   }
 
@@ -3877,7 +3956,7 @@ export class LocalNode {
     await this.submitCodexCommand(entry, text, { allowWorking: true });
     await delay(450);
     const after = await this.codexScreen(entry.pane).catch(() => null);
-    this.recentSnapshot = null;
+    this.queries.invalidate('sidebarSnapshot');
     let terminalDialog = after ? codexDialog(after) : null;
     // A masked or unfamiliar picker may leave no recognizable text at all.
     // A line diff is safe only if a visible cursor still has a known composer.
@@ -3927,6 +4006,7 @@ export class LocalNode {
         } finally { clearTimeout(timer); }
       }
       const screen = await check?.();
+      if (screen?.codexGuard) guardInput = () => screen.codexGuard;
       if (!guardComposer && !guardInput) await this.verify(pane);
       // Individual bracketed path pastes let Codex attach each image to the same turn.
       const commands = names.map((name) => ['paste-buffer', '-r', '-d', '-b', name, '-t', pane.pane, ...(bracketed ? ['-p'] : [])]);
@@ -3939,6 +4019,12 @@ export class LocalNode {
           const skipped = 'display-message -p workbench-queued-input-skipped';
           const sent = guardInput ? await this.runAntigravityQuestionCommand(pane.pane, guardInput(screen), written, skipped)
             : await this.tmux(['if-shell', '-F', '-t', pane.pane, antigravityInputGuard(pane, screen, unattended, unattended && antigravityIdleLines(screen, attached, guardComposer === 'running')), written, skipped]);
+          if (screen?.codexGuard && sent.trim() !== 'workbench-queued-input') {
+            if (sent.trim() === 'workbench-queued-input-skipped') {
+              throw new Failure(409, 'The Codex question changed before sending.', 'picker_changed');
+            }
+            throw new Failure(502, 'Check the conversation before retrying.', 'codex_send_unconfirmed');
+          }
           if (sent.trim() === 'workbench-queued-input-skipped') {
             if (guardInput) throw changedAntigravityQuestion();
             throw new Failure(409, 'The Antigravity composer changed before input.', unattended
@@ -3992,7 +4078,7 @@ export class LocalNode {
       result = JSON.parse(stdout);
     } catch {
       throw new Failure(503, 'The side terminal is unavailable. Check this machine and try again.');
-    } finally { this.recentSnapshot = null; }
+    } finally { this.queries.invalidate('sidebarSnapshot'); }
     if (result.error === 'busy') throw new Failure(409, 'Another side terminal request is in progress. Try again.');
     if (result.error === 'legacy_lock') throw new Failure(409, 'A previous side terminal request may still be active. Ask an administrator to check its lock.');
     if (result.error === 'duplicates') throw new Failure(409, 'More than one side terminal exists. Close the extra terminal and retry.');
@@ -4050,7 +4136,7 @@ export class LocalNode {
       // This ID was returned by the just-completed create operation.
       await this.tmux(['kill-pane', '-t', id]).catch(() => {});
       throw error;
-    } finally { this.recentSnapshot = null; }
+    } finally { this.queries.invalidate('sidebarSnapshot'); }
   }
 
   append(watch, chunk) {
@@ -4663,6 +4749,7 @@ export class LocalNode {
       case 'rename-agent': return this.renameAgent(args);
       case 'sidebar-sort': return this.setSort(args.sort);
       case 'launch-options': return this.launchOptions(args);
+      case 'set-dispatch-model': return this.dispatchModels(args);
       case 'set-machine-cli-default': return this.setMachineCliDefault(args);
       case 'direction-executor-defaults': return this.directionExecutorDefaults(args);
       case 'executor-selection': return this.executorSelection(args);
@@ -4670,6 +4757,7 @@ export class LocalNode {
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
       case 'move-agent': return this.moveAgent(args);
+      case 'peer-handoff': return this.peerHandoff(args);
       case 'agent-switch-options': return this.switchAgent(args);
       case 'switch-agent-handoff': return this.switchAgent(args, true, true);
       case 'switch-agent': return this.switchAgent(args, true);

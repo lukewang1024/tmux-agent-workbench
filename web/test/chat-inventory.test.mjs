@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, open, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { observeCatalogProcesses, processStartReader, sameProcess } from '../process-identity.mjs';
 import { History, batchProcessStarts } from '../history.mjs';
 import { LocalNode } from '../tmux.mjs';
 
@@ -140,4 +141,86 @@ test('a remembered Codex descriptor must still match the live process, thread an
   await first.close();
   assert.equal(await identify(), undefined);
   assert.equal(await identify({ ...current, hook_session_id: sibling }), sibling);
+});
+
+test('quick PID selection falls back only for unsupported ps and never caches the result', async () => {
+  const options = [];
+  const read = processStartReader(async (_bin, args) => {
+    options.push(args[2]);
+    if (args[2] === '-q') throw Object.assign(new Error(), { stderr: 'unknown option' });
+    return { stdout: '  42 Sat Jan  1 00:00:00 2000\n' };
+  }, 'linux');
+  assert.equal((await read([42])).get(42), 946684800);
+  await read([42]);
+  assert.deepEqual(options, ['-q', '-p', '-p']);
+  const missing = processStartReader(async (_bin, args) => {
+    options.push(args[2]);
+    throw Object.assign(new Error(), { stderr: '' });
+  }, 'linux');
+  assert.equal((await missing([42])).size, 0);
+  await missing([42]);
+  await processStartReader(async (_bin, args) => {
+    options.push(args[2]);
+    return { stdout: '' };
+  }, 'darwin')([42]);
+  assert.deepEqual(options.slice(3), ['-q', '-q', '-p']);
+});
+
+test('a process exit inside one discovery invalidates the earlier observation', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const { spawn } = await import('node:child_process');
+  const { once } = await import('node:events');
+  const child = spawn(process.execPath, ['-e', 'process.stdin.resume()']);
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const starts = await processStartReader()([child.pid]);
+  const record = { pid: child.pid, started_at_ticks: starts.get(child.pid) };
+  await observeCatalogProcesses(async () => {
+    assert.ok(await sameProcess(record));
+    assert.ok(await sameProcess({ ...record }));
+    assert.ok(!await sameProcess({ ...record, started_at_ticks: record.started_at_ticks + 1 }));
+    const exited = once(child, 'exit');
+    child.stdin.end();
+    await exited;
+    assert.ok(!await sameProcess(record));
+  });
+});
+
+test('pin layout, targeted checks and full discovery use distinct projections', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const node = new LocalNode({ socket: 'unused' });
+  t.after(() => node.close());
+  const current = await identity();
+  const data = { agents: [agent('1', thread, current), agent('2', sibling, current)], sessions: [], sidebar: {} };
+  node.workspaceInventory = async () => ({ data, inventory: [pane('1'), pane('2')], panesAvailable: true,
+    capabilities: Array(9).fill({ status: 'rejected' }) });
+  const calls = [];
+  node.history.activeThreads = async (items) => {
+    calls.push(items.map((item) => item.instance_id));
+    return new Map();
+  };
+  await node.catalog(true, [], undefined, { layoutOnly: true });
+  assert.deepEqual(calls, []);
+  assert.equal((await node.chatAgent('1', thread, pane('1').key)).id, '1');
+  assert.deepEqual(calls, [['1']]);
+  await node.catalog();
+  assert.deepEqual(calls, [['1'], ['1', '2']]);
+  assert.equal(node.queries.metrics().snapshotTotal.count, 1);
+});
+
+test('sidebar snapshot filters share only matching reads and discard failures', async (t) => {
+  const node = new LocalNode({ socket: 'unused' });
+  t.after(() => node.close());
+  let reads = 0;
+  node.coreCommand = async () => {
+    if (++reads === 4) throw Error('transient');
+    return JSON.stringify({ schema_version: 1, agents: [], sessions: [], generation: reads });
+  };
+  const first = await node.snapshot();
+  await node.snapshot(false, ['idle']);
+  assert.equal(await node.snapshot(), first);
+  assert.equal((await node.snapshot(true)).generation, 3);
+  await assert.rejects(node.snapshot(true), /transient/);
+  assert.equal((await node.snapshot()).generation, 5);
 });

@@ -11,7 +11,7 @@ function section(agent) {
   return agent.terminatedAt || info?.history ? history : info?.group || other;
 }
 
-export function agentSections({ t, root, paint, canWrite, mountSectionMenu, onFilter }) {
+export function agentSections({ t, root, paint, canWrite, mountSectionMenu, sectionStates, onFilter }) {
   let view, folded = new Set([history]), foldedSearch = new Set();
   const selected = new Set();
   let visible = [], options = [];
@@ -139,7 +139,8 @@ export function agentSections({ t, root, paint, canWrite, mountSectionMenu, onFi
     if (!unsent && visible.length) toggleLabel = t(visible.some((key) => !(selected.size || closedFilter ? foldedSearch : folded).has(key)) ? 'collapseAgentGroups' : 'expandAgentGroups');
     return filtered;
   }
-  function sectionHead(key, name, count, unsent, ended = []) {
+  function sectionHead(key, name, items, unsent, ended = []) {
+    const summary = sectionStates(items);
     const set = selected.size || closedFilter ? foldedSearch : folded;
     const pinned = key === pins;
     const arrow = make('span', 'agent-chevron', '›');
@@ -171,11 +172,11 @@ export function agentSections({ t, root, paint, canWrite, mountSectionMenu, onFi
     }
     const row = recordListItem({
       className: 'agent-section-head', openClass: 'agent-section-heading' + (pinned ? ' pin-section-heading' : ''),
-      title: name, count, icon: arrow, expanded: unsent || !set.has(key), disabled: unsent,
+      title: name, count: items.length, summary, icon: arrow, expanded: unsent || !set.has(key), disabled: unsent,
       open: (event) => toggleSection(event.currentTarget),
       menu: (!unsent || ended.length) ? (row, actions, header) => {
         const isolate = !unsent && visible.length > 1 ? () => toggleSection(header, true) : null;
-        mountSectionMenu(row, actions, header, name, isolate, ended);
+        mountSectionMenu(row, actions, header, name, isolate, ended, summary);
       } : null,
     });
     row.dataset.sectionKey = 'section/' + key;
@@ -196,16 +197,16 @@ export function agentSections({ t, root, paint, canWrite, mountSectionMenu, onFi
       const group = make('section', 'agent-section');
       if (!unsent && key !== history && key !== other) group.dataset.agentFolder = key;
       const ended = key === history && canWrite?.() ? items.filter(({ agent, dismissed }) => agent.terminatedAt && !dismissed) : [];
-      group.append(sectionHead(key, name, items.length, unsent, ended));
+      group.append(sectionHead(key, name, items, unsent, ended));
       if (open) for (const entry of items) append(group, entry, 0);
       tree.append(group);
     }
   }
-  function pinHeader(rack, count, unsent) {
+  function pinHeader(rack, items, unsent) {
     const heading = rack.querySelector('.subheading');
     const set = selected.size || closedFilter ? foldedSearch : folded;
     const open = unsent || !set.has(pins);
-    heading.replaceChildren(sectionHead(pins, heading.textContent, count, unsent));
+    heading.replaceChildren(sectionHead(pins, heading.textContent, items, unsent));
     return open;
   }
   return {

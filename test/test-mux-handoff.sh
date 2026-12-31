@@ -8,6 +8,7 @@ handoff="$dir/../bin/mux-handoff"
 wb_test_setup "wb-test-mux-handoff-$$"
 trap wb_test_teardown EXIT
 
+export XDG_STATE_HOME="$WB_TEST_TMPDIR/state"
 export XDG_CONFIG_HOME="$WB_TEST_TMPDIR/config"
 profile_dir="$XDG_CONFIG_HOME/tmux-agent-workbench/profiles"
 mkdir -p "$profile_dir"
@@ -102,7 +103,7 @@ printf '<%s>\n' "$@" > "$out"
 exec sleep 30
 EOF
 chmod +x "$WB_TEST_BINDIR/fake-builtin-agent"
-for executable in codex claude traex opencode; do
+for executable in codex claude traex opencode agy; do
   ln -s "$WB_TEST_BINDIR/fake-builtin-agent" "$WB_TEST_BINDIR/$executable"
 done
 
@@ -227,4 +228,90 @@ wb_assert "ancestry recovery command completes successfully" test "$(cat "$ances
 wb_assert "handoff recovers pane when tmux variables are stripped" grep -q 'delivered to test-ancestry' "$ancestry_result"
 wb_assert "ancestry-recovered source is reported in prompt" grep -q "source_pane: $ancestry_source" "$ancestry_prompt"
 
+# Use fixture snapshots and the isolated socket for guarded close requests.
+export TMUX_AGENT_WORKBENCH_BIN="$WB_TEST_BINDIR/handoff-core"
+cat > "$TMUX_AGENT_WORKBENCH_BIN" <<'CORE'
+#!/bin/sh
+case $1 in
+  snapshot) tmux list-panes -a -F '#{pane_id}' | jq -Rn --arg socket "$(tmux display-message -p '#{socket_path}')" '{server:$socket,agents: [inputs | {target:{pane_id:.},thread:.,kind:"trae",base_state:"idle",display_state:"idle",instance_id:("agent"+.)}]}' ;;
+  agent-permission) echo ask ;;
+  web-direction-assignments) cat "$ADAPTER_LOG_DIR/tasks" ;;
+  close-target) [ ! -f "$ADAPTER_LOG_DIR/hold" ] || exit 1; test "$2" = --pane && test "$4" = --key && test -n "$5" && tmux kill-pane -t "$3" ;;
+  *) exit 1 ;;
+esac
+CORE
+chmod +x "$TMUX_AGENT_WORKBENCH_BIN"
+export ADAPTER_LOG_DIR="$adapter_log_dir"
+tmux set-environment -g ADAPTER_LOG_DIR "$adapter_log_dir"
+tmux set-environment -g TMUX_AGENT_WORKBENCH_BIN "$TMUX_AGENT_WORKBENCH_BIN"
+for cli in traex agy; do
+  original=$(new_source "handoff-$cli-guarded")
+  printf 'Continue with the test.\n' | run_handoff "$original" --require-accept --timeout 1 --target "$cli-machine"
+  next=$(tmux show-option -pqv -t "$original" @handoff_target_pane)
+  wb_assert "paired $cli successor" test -n "$next"
+  [ -n "$next" ] || continue
+  wb_assert "accept instructions reach $cli" grep -q 'agent handoff accept' "$adapter_log_dir/$cli"
+  if [ "$cli" = agy ]; then
+    wb_assert "interactive AGY" grep -q -- '--prompt-interactive' "$adapter_log_dir/$cli"
+  fi
+  printf '[{"executorThread":"%s","active":true}]\n' "$original" > "$adapter_log_dir/tasks"
+  if run_handoff "$next" accept; then blocked=no; else blocked=yes; fi
+  wb_assert "active cards prevent acceptance" test "$blocked" = yes
+  echo '[]' > "$adapter_log_dir/tasks"
+  sleep 2
+  wb_assert "no automatic close before acceptance" tmux display-message -pt "$original" '#{pane_id}'
+  wb_assert "accept from $cli" run_handoff "$next" accept
+  if [ "$cli" = agy ]; then tmux kill-pane -t "$next"; fi
+  sleep 3
+  if [ "$cli" = agy ]; then
+    wb_assert "missing successor protects original" tmux display-message -pt "$original" '#{pane_id}'
+  else
+    wb_assert "accepted handoff closes original" pane_is_absent "$original"
+  fi
+done
+
+# An older daemon may break the provisional pane into its own window.
+original=$(new_source handoff-replacement)
+window=$(tmux display-message -pt "$original" '#{window_id}')
+tmux set-option -wt "$original" @agent_focus 1
+root="$XDG_STATE_HOME/tmux-agent-workbench"
+mkdir -p "$root/kanban"
+printf '{"agent%s":{"title":"Keep this title","tags":["Build"],"group":"Tools"}}' "$original" > "$root/kanban/sidebar-topics.json"
+printf '{"schema":"peer-v2","reviews":[],"tasks":{}}' > "$root/kanban/tasks.json"
+python3 "$dir/../bin/workbench-state-db.py" "$root" || exit 1
+key=$(tmux display-message -pt "$original" '#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}')
+nonce=12345678-1234-4123-8123-123456789abc
+web_control() { run_handoff "$original" _web "$original" "$key" "$1" "$nonce" traex-machine "$2"; }
+marker() { tmux show-option -pqv -t "$original" @handoff_web; }
+wb_assert "prepare Web request" web_control prepare ''
+wb_assert "cancel pending request" web_control cancel "$(marker)"
+if echo late | run_handoff "$original" --require-accept --target traex-machine --request-id "$nonce"; then exit 1; fi
+nonce=12345678-1234-4123-8123-123456789abd
+wb_assert "new Web request" web_control prepare ''
+pending=$(marker)
+printf 'Switch this task.\n' | run_handoff "$original" --require-accept --timeout 1 --target traex-machine --request-id "$nonce"
+next=$(tmux show-option -pqv -t "$original" @handoff_target_pane)
+[ -n "$next" ] || exit 1
+tmux break-pane -d -s "$next"
+if web_control cancel "$pending"; then exit 1; fi
+touch "$ADAPTER_LOG_DIR/hold"
+wb_assert "detached successor can accept" run_handoff "$next" accept
+sleep 4
+wb_assert "failed close is recoverable" test "$(marker)" = "$nonce:traex-machine:blocked:0:$next"
+rm "$ADAPTER_LOG_DIR/hold"
+wb_assert "retry existing pair" web_control retry "$(marker)"
+sleep 4
+wb_assert "replacement closes only the source" pane_is_absent "$original"
+wb_assert "successor occupies original pinned window" test "$(tmux display-message -pt "$next" '#{window_id}:#{@agent_focus}')" = "$window:1"
+original=$(new_source handoff-web-cancel)
+key=$(tmux display-message -pt "$original" '#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}')
+wb_assert "prepare cancellable handoff" web_control prepare ''
+printf 'Preserve both panes.\n' | run_handoff "$original" --require-accept --timeout 2 --target traex-machine --request-id "$nonce"
+next=$(tmux show-option -pqv -t "$original" @handoff_target_pane)
+wb_assert "successor starts grace period" run_handoff "$next" accept
+wb_assert "cancel during grace period" web_control cancel "$(marker)"
+sleep 3
+wb_assert "cancel clears Web progress" test -z "$(marker)"
+wb_assert "cancel keeps source" test "$(tmux display-message -pt "$original" '#{pane_id}')" = "$original"
+wb_assert "cancel keeps successor" test "$(tmux display-message -pt "$next" '#{pane_id}')" = "$next"
 wb_test_report

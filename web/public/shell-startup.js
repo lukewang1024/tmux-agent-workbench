@@ -31,6 +31,7 @@ function startWorkbenchShell(legacy) {
     if (dialog.open) return;
     dialog.querySelector('button').addEventListener('click', () => location.reload(), { once: true });
     dialog.addEventListener('cancel', (event) => event.preventDefault());
+    dialog.autofocus = true;
     dialog.showModal();
   }
 

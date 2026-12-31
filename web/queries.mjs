@@ -5,6 +5,7 @@ export const policies = Object.freeze({
   board: { versioned: true, limit: 24 },
   topics: { versioned: true, limit: 1 },
   inventory: { ttl: 0, limit: 1 },
+  sidebarSnapshot: { ttl: 850, limit: 4, fromStart: true },
   modelRoute: { ttl: 2000, limit: 64 },
   queue: { ttl: 0, limit: 64 },
   confirmations: { ttl: 850, limit: 1 },
@@ -21,8 +22,34 @@ export const policies = Object.freeze({
 export class Queries {
   #groups = new Map();
   #stats = new Map();
+  #timings = new Map();
   constructor(now = Date.now) { this.now = now; }
-  metrics() { return Object.fromEntries([...this.#stats].map(([name, data]) => [name, { ...data }])); }
+  // Only fixed stage names and durations, never node, thread or query keys.
+  record(stage, elapsed, failed = false) {
+    let timing = this.#timings.get(stage);
+    if (!timing) {
+      timing = { samples: [], count: 0, failures: 0 };
+      this.#timings.set(stage, timing);
+    }
+    if (failed) timing.failures++;
+    timing.samples[timing.count++ % 256] = elapsed;
+  }
+  async measure(stage, load) {
+    const start = performance.now();
+    let failed = false;
+    try { return await load(); }
+    catch (error) { failed = true; throw error; }
+    finally { this.record(stage, performance.now() - start, failed); }
+  }
+  metrics() {
+    const result = Object.fromEntries([...this.#stats].map(([name, data]) => [name, { ...data }]));
+    for (const [stage, { samples, count, failures }] of this.#timings) {
+      const sorted = [...samples].sort((a, b) => a - b);
+      const percentile = (p) => Math.round(sorted[Math.ceil(p * sorted.length) - 1] ?? 0);
+      result[stage] = { count, failures, samples: sorted.length, p50Ms: percentile(.5), p95Ms: percentile(.95), maxMs: percentile(1) };
+    }
+    return result;
+  }
   counter(name) {
     if (!Object.hasOwn(policies, name)) throw Error('Unknown query policy');
     if (!this.#stats.has(name)) this.#stats.set(name, { hits: 0, joined: 0, loads: 0, failures: 0, elapsedMs: 0 });
@@ -67,7 +94,8 @@ export class Queries {
     group.set(key, entry);
     entry.task = new Promise((resolve) => resolve(load(old?.value))).then((value) => {
       entry.value = value;
-      entry.expires = policy.versioned ? Infinity : this.now() + (value == null && policy.retry || policy.ttl);
+      const observed = policy.fromStart ? start : this.now();
+      entry.expires = policy.versioned ? Infinity : observed + (value == null && policy.retry || policy.ttl);
       if (!policy.versioned && (!policy.ttl || (value == null && !policy.retry))) discard();
       return value;
     }, (error) => {
@@ -105,6 +133,7 @@ export class LiveQueries {
       entry.next = 0;
       entry.refresh = null;
       entry.latest = undefined;
+      entry.reason = 'invalidated';
     }
   }
 
@@ -131,6 +160,7 @@ export class LiveQueries {
     stats.loads++;
     const started = this.now();
     const refresh = {};
+    const began = performance.now();
     entry.refresh = refresh;
     const current = () => entry.refresh === refresh && this.lookup(id) === machine;
     const task = Promise.resolve().then(async () => {
@@ -138,19 +168,28 @@ export class LiveQueries {
       const payload = await load(current);
       if (!current()) return;
       entry.latest = payload;
+      entry.reason = payload.snapshotAvailable === false ? 'unavailable' : undefined;
       if (payload.snapshotAvailable !== false) entry.lastGood = { payload, at: this.now() };
     }).catch(() => {
       stats.failures++;
-      if (current()) entry.latest = undefined;
+      refresh.failed = true;
+      if (current()) {
+        entry.latest = undefined;
+        entry.reason = 'failed';
+      }
     }).finally(() => {
       stats.elapsedMs += this.now() - started;
+      this.queries.record(id === 'local' ? 'gatewayLocal' : 'gatewayPeer', performance.now() - began, refresh.failed);
       if (!current()) return;
       entry.next = (entry.latest ? started : this.now()) + policies.live.cooldown;
       entry.refresh = null;
     });
     // All callers share both the query and its initial waiting period.
     refresh.visible = new Promise((resolve) => {
-      const timer = setTimeout(resolve, this.wait);
+      const timer = setTimeout(() => {
+        if (current() && id === 'local') stats.localWaitExpired = (stats.localWaitExpired || 0) + 1;
+        resolve();
+      }, this.wait);
       void task.then(() => { clearTimeout(timer); resolve(); });
     });
     return refresh.visible;

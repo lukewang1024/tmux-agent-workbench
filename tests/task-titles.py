@@ -199,6 +199,23 @@ with tempfile.TemporaryDirectory(prefix='workbench-titles-') as root:
             assert runtime_line is not None, (runtime_report.returncode, runtime_report.stdout,
                                               runtime_report.stderr)
             runtime_directory = Path(runtime_line.split(' ', 3)[3])
+            # A generic waiting prompt must not let the naming hook re-route a
+            # window already placed by either the dispatcher or the sidebar.
+            managed_folder = spawn()
+            pane = managed_folder['pane']
+            tmux('set-option', '-t', pane, '@workbench_agent_folder', 'titles')
+            context = wait_hook_context(managed_folder, 'UserPromptSubmit')['hookSpecificOutput']['additionalContext']
+            assert '--session ' not in context and 'current session' in context, context
+            identity = ['--pane', pane, '--session-id', managed_folder['session_id']]
+            refused = core('title', 'set', 'Awaiting assignment', '--session', 'Workbench', *identity,
+                           run_env=detached_env, check=False)
+            assert refused.returncode and 'already has a folder' in refused.stderr, refused
+            core('title', 'set', 'Verify deployment', *identity, run_env=detached_env)
+            assert tmux('display-message', '-pt', pane, '#{session_name}/#{window_name}') == 'titles/Verify deployment'
+            assert not hook(managed_folder, 'UserPromptSubmit').get('hookSpecificOutput')
+            tmux('set-option', '-u', '-t', pane, '@workbench_agent_folder')
+            tmux('kill-pane', '-t', pane)
+            print('PASS folder sessions allow naming without automatic regrouping')
             repair = spawn()
             startup = wait_hook_context(repair, 'SessionStart')
             assert startup.get('hookSpecificOutput', {}).get('hookEventName') == 'SessionStart', (

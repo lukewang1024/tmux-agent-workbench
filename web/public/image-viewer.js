@@ -146,6 +146,7 @@ export function openImageViewer(image, { width = image.naturalWidth, height = im
   viewport.append(plane);
   dialog.append(header, viewport);
   document.body.append(dialog);
+  dialog.autofocus = true;
   dialog.showModal();
   const shortcuts = new AbortController();
   document.addEventListener('keydown', (event) => {

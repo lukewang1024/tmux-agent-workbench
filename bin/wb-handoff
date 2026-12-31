@@ -23,13 +23,15 @@ usage()
 {
   cat <<'EOF'
 usage: tmux-agent-workbench agent handoff --target <profile> [--timeout <seconds>] [--startup-timeout <seconds>]
-                   [--keep-failed-pane] [--no-close] < summary
+                   [--keep-failed-pane] [--no-close | --require-accept] < summary
+       tmux-agent-workbench agent handoff accept
        tmux-agent-workbench agent profiles [--json]
        tmux-agent-workbench agent handoff cancel [--pane <pane-id>]
 
 The main command must run inside tmux and reads the agent-authored handoff
 summary from stdin. On success it starts the target profile to the right, then
 closes the source pane after a cancellable grace period (15 seconds by default).
+With --require-accept the timer starts only when the successor runs accept.
 EOF
 }
 
@@ -164,11 +166,17 @@ clear_pair()
   source=$1
   target=${2:-}
   if pane_exists "$source"; then
-    tmux set-option -pu -t "$source" @handoff_in_progress 2>/dev/null || true
     tmux set-option -pu -t "$source" @handoff_target_pane 2>/dev/null || true
+    for field in @handoff_source_window @handoff_identity @handoff_key @handoff_timeout @handoff_accepted; do
+      tmux set-option -pu -t "$source" "$field" 2>/dev/null || true
+    done
     tmux set-option -pu -t "$source" @handoff_state 2>/dev/null || true
+    tmux set-option -pu -t "$source" @handoff_finalizing 2>/dev/null || true
+    tmux set-option -pu -t "$source" @handoff_in_progress 2>/dev/null || true
   fi
   if [ -n "$target" ] && pane_exists "$target"; then
+    tmux set-option -pu -t "$target" @handoff_recipient 2>/dev/null || true
+    tmux set-option -pu -t "$target" @handoff_target_key 2>/dev/null || true
     tmux set-option -pu -t "$target" @handoff_id 2>/dev/null || true
     tmux set-option -pu -t "$target" @handoff_source_pane 2>/dev/null || true
   fi
@@ -200,6 +208,8 @@ cancel_handoff()
   [ -n "$id" ] && [ -n "$source" ] || die "pane is not part of an active handoff"
   current=$(tmux show-option -pqv -t "$source" @handoff_in_progress 2>/dev/null || true)
   [ "$current" = "$id" ] || die "handoff is no longer active"
+  claim_finish || die "handoff is already finishing; refresh"
+  tmux set-option -pu -t "$source" @handoff_web
   clear_pair "$source" "$target"
   echo "tmux-agent-workbench agent handoff: cancelled automatic close of source pane $source; target pane $target remains"
 }
@@ -249,9 +259,21 @@ launch_target()
     exec "$command" "$prompt_file"
   fi
 
+  if [ "$(profile_value "$file" launch 2>/dev/null || true)" = workbench ]; then
+    prompt=$(cat "$prompt_file")
+    case $adapter in
+      agy) set -- --prompt-interactive "$prompt" ;;
+      traex|codex|claude) set -- "$prompt" ;;
+      *) die "unknown Workbench launcher: $adapter" ;;
+    esac
+    tmux set-option -pt "$pane" @handoff_launching "$id"
+    exec "$self" agent start "$adapter" "$@"
+  fi
   case "$adapter:$permissions" in
-    codex:|trae:|traex:)
-      mode=$("$self" agent-permission --plain)
+    codex:|trae:|traex:|claude:|opencode:)
+      cli=$adapter
+      [ "$cli" != trae ] || cli=traex
+      mode=$("$self" agent-permission --plain --cli "$cli")
       case $mode in yolo) permissions=bypass ;; ask|auto) permissions=$mode ;; esac
       ;;
   esac
@@ -271,6 +293,7 @@ launch_target()
     claude)
       command -v claude >/dev/null 2>&1 || { echo "tmux-agent-workbench agent handoff: claude not found" >&2; exit 127; }
       set -- claude
+      [ "$permissions" = ask ] && set -- "$@" --permission-mode manual
       [ "$permissions" = bypass ] && set -- "$@" --dangerously-skip-permissions
       [ "$permissions" = auto ] && set -- "$@" --permission-mode auto
       [ -n "$model" ] && set -- "$@" --model "$model"
@@ -304,6 +327,147 @@ launch_target()
   exec "$@"
 }
 
+pane_key()
+{
+  tmux display-message -pt "$1" '#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}'
+}
+
+peer_database()
+{
+  [ -f "${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-workbench/sqlite-v1/state.sqlite" ]
+}
+
+same_placement()
+{
+  [ "$(tmux display-message -pt "$source" '#{window_id}')" = "$(tmux display-message -pt "$target" '#{window_id}')" ] ||
+    { peer_database && [ "$(tmux show-option -pqv -t "$source" @handoff_state)" = awaiting ] &&
+      [ "$(tmux display-message -pt "$source" '#{session_id}')" = "$(tmux display-message -pt "$target" '#{session_id}')" ]; }
+}
+
+pair_live()
+{
+  [ -n "$id" ] && same_placement &&
+    [ "$(tmux display-message -pt "$source" '#{@handoff_in_progress}:#{@handoff_target_pane}:#{pane_dead}')" = "$id:$target:0" ] &&
+    [ "$(tmux display-message -pt "$target" '#{@handoff_id}:#{@handoff_source_pane}:#{pane_dead}')" = "$id:$source:0" ] &&
+    [ "$(pane_key "$source")" = "$(tmux show-option -pqv -t "$source" @handoff_key)" ]
+}
+
+agent_identity()
+{
+  "$self" agent list | jq -er --arg pane "$1" '
+    [.agents[] | select(.target.pane_id == $pane and (.exited or .stale | not))]
+    | select(length == 1) | .[0] | select(.thread and .thread != "" and .instance_id)
+    | .instance_id + ":" + .thread'
+}
+
+ready()
+{
+  original=$(tmux show-option -pqv -t "$source" @handoff_identity) || return 1
+  successor=$(agent_identity "$target") || return 1
+  [ -n "$original" ] && [ "$(agent_identity "$source")" = "$original" ] &&
+    [ "${successor#*:}" != "${original#*:}" ] || return 1
+  peer_database || released
+}
+
+released()
+{
+  "$self" web-direction-assignments | jq -e --arg thread "${original#*:}" '
+      type == "array" and all(.[]; .executorThread != $thread or .active == false)' >/dev/null
+}
+
+# Only public lifecycle metadata lives in the pane inventory. Summaries and
+# prompts stay in the conversation. Reject delayed requests after cancellation.
+web_phase()
+{
+  marker=$(tmux show-option -pqv -t "$source" @handoff_web 2>/dev/null || true)
+  [ -n "$marker" ] || return 0
+  token=${marker%%:*}
+  tail=${marker#*:}
+  name=${tail%%:*}
+  tmux set-option -pt "$source" @handoff_web "$token:$name:$1:${2:-0}:${target:-}"
+}
+
+web_action()
+{
+  [ "$#" = 6 ] || exit 2
+  source=$1
+  [ "$(pane_key "$source")" = "$2" ] || die "source pane changed"
+  action=$3 token=$4 name=$5 expected=$6
+  case "$name" in agy-machine|traex-machine|codex-machine|claude-machine) ;; *) exit 2 ;; esac
+  case "$token" in ''|*[!a-f0-9-]*) exit 2 ;; esac
+  marker=$(tmux show-option -pqv -t "$source" @handoff_web)
+  [ "$marker" = "$expected" ] || die "handoff changed; refresh"
+  id=$(tmux show-option -pqv -t "$source" @handoff_in_progress)
+  target=$(tmux show-option -pqv -t "$source" @handoff_target_pane)
+  case "$action:$marker" in
+    prepare:|prepare:*:requested:*|prepare:*:failed:*)
+      [ -z "$id" ] || die "an Agent is already taking over"
+      if [ -z "$marker" ]; then
+        tmux set-option -po -t "$source" @handoff_web "$token:$name:requested:$(date +%s):"
+      else
+        tmux set-option -pt "$source" @handoff_web "$token:$name:requested:$(date +%s):"
+      fi ;;
+    cancel:*:requested:*|cancel:*:failed:*)
+      [ -z "$id" ] || die "handoff is starting; refresh"
+      tmux set-option -pu -t "$source" @handoff_web ;;
+    cancel:*:awaiting:*|cancel:*:countdown:*|cancel:*:blocked:*)
+      [ -n "$id" ] || die "handoff already ended"
+      cancel_handoff --pane "$source" ;;
+    retry:*:blocked:*)
+      pair_live && ready && [ "$(tmux show-option -pqv -t "$source" @handoff_accepted)" = "$successor" ] ||
+        die "the accepted pair changed"
+      close_timeout=$(tmux show-option -pqv -t "$source" @handoff_timeout)
+      schedule_close ;;
+    *) die "handoff changed; refresh" ;;
+  esac
+}
+
+schedule_close()
+{
+  watch_cmd="$(shell_quote "$self") agent handoff _watchdog $(shell_quote "$source") $(shell_quote "$target") $(shell_quote "$id") $(shell_quote "$close_timeout")"
+  web_phase countdown "$(( $(date +%s) + close_timeout ))"
+  # tmux displays a failed background job in view mode, blocking safe retry.
+  tmux run-shell -b "$watch_cmd >/dev/null 2>&1 || :"
+}
+
+accept_handoff()
+{
+  target=${TMUX_PANE:-}
+  [ -n "$target" ] || target=$(detect_source_pane) || die "cannot identify successor pane"
+  id=$(tmux show-option -pqv -t "$target" @handoff_id)
+  source=$(tmux show-option -pqv -t "$target" @handoff_source_pane)
+  pair_live && [ "$(tmux show-option -pqv -t "$source" @handoff_state)" = awaiting ] ||
+    die "no pending handoff for this successor"
+  ready || die "verify both live threads and transfer all active tasks before accepting"
+  close_timeout=$(tmux show-option -pqv -t "$source" @handoff_timeout)
+  tmux set-option -pt "$target" @handoff_recipient "$successor"
+  tmux set-option -pt "$target" @handoff_target_key "$(pane_key "$target")"
+  pair_live && tmux set-option -po -t "$source" @handoff_accepted "$successor" ||
+    die "handoff changed or already accepted"
+  schedule_close
+  echo "Accepted. Guarded close in ${close_timeout}s. Cancel with: tmux-agent-workbench agent handoff cancel --pane $source"
+}
+
+finish_peer()
+{
+  ready && [ "$successor" = "$(tmux show-option -pqv -t "$source" @handoff_accepted)" ] && pair_live || return 1
+  if peer_database; then
+    node "$plugin_dir/web/peer-replacement.mjs" "$self" "$source" "$target" "$id" || return 1
+  fi
+  released && pair_live && [ "$(agent_identity "$source")" = "$original" ] &&
+    [ "$(agent_identity "$target")" = "$successor" ] &&
+    "$self" close-target --pane "$source" --key "$key"
+}
+
+# Serialize cancellation and the final close even across Web/CLI processes.
+claim_finish()
+{
+  tmux set-option -po -t "$source" @handoff_finalizing "$id" 2>/dev/null || return 1
+  [ "$(tmux show-option -pqv -t "$source" @handoff_in_progress)" = "$id" ] && return 0
+  tmux set-option -pu -t "$source" @handoff_finalizing 2>/dev/null || true
+  return 1
+}
+
 watchdog()
 {
   [ $# -eq 4 ] || exit 2
@@ -317,7 +481,28 @@ watchdog()
     exit 0
   fi
 
-  if pane_exists "$source"; then
+  claim_finish || exit 0
+  if ! pair_live; then
+    web_phase failed || true
+    clear_pair "$source" "$target"
+    exit 0
+  fi
+  if [ "$(tmux show-option -pqv -t "$source" @handoff_state)" = awaiting ]; then
+    key=$(pane_key "$source")
+    web_phase committing
+    if ! finish_peer; then
+      tmux display-message -t "$target" "Handoff: source could not be safely closed. Check both panes." || true
+      if [ "$(tmux show-option -pqv -t "$source" @handoff_in_progress)" = "$id" ]; then
+        tmux set-option -pu -t "$source" @handoff_finalizing
+        if [ -n "$(tmux show-option -pqv -t "$source" @handoff_web)" ]; then
+          web_phase blocked
+        else
+          tmux set-option -pu -t "$source" @handoff_accepted
+        fi
+      fi
+      exit 1
+    fi
+  elif [ "$(tmux show-option -pqv -t "$source" @handoff_state)" = delivered ] && pair_live; then
     pid=$(tmux display-message -p -t "$source" '#{pane_pid}' 2>/dev/null || true)
     [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
     attempts=0
@@ -327,10 +512,13 @@ watchdog()
     done
     pane_exists "$source" && tmux kill-pane -t "$source" 2>/dev/null || true
   fi
-  clear_pair "$source" "$target"
+  if [ "$(tmux show-option -pqv -t "$source" @handoff_in_progress 2>/dev/null || true)" = "$id" ] || ! pane_exists "$source"; then
+    clear_pair "$source" "$target"
+  fi
 }
 
 case ${1:-} in
+  _web) shift; web_action "$@"; exit ;;
   _launch) shift; launch_target "$@"; exit ;;
   _watchdog) shift; watchdog "$@"; exit ;;
   profiles)
@@ -341,21 +529,26 @@ case ${1:-} in
       *) usage >&2; exit 2 ;;
     esac
     exit ;;
+  accept) [ "$#" -eq 1 ] || exit 2; accept_handoff; exit ;;
   cancel) shift; cancel_handoff "$@"; exit ;;
   -h|--help) usage; exit 0 ;;
 esac
 
+request_id=
 profile=
 close_timeout=15
 startup_timeout=5
 keep_failed=0
+require_accept=0
 no_close=0
 while [ $# -gt 0 ]; do
   case $1 in
+    --request-id) [ "$#" -ge 2 ] || exit 2; request_id=$2; shift 2 ;;
     --target) [ $# -ge 2 ] || { usage >&2; exit 2; }; profile=$2; shift 2 ;;
     --timeout) [ $# -ge 2 ] || { usage >&2; exit 2; }; close_timeout=$2; shift 2 ;;
     --startup-timeout) [ $# -ge 2 ] || { usage >&2; exit 2; }; startup_timeout=$2; shift 2 ;;
     --keep-failed-pane) keep_failed=1; shift ;;
+    --require-accept) require_accept=1; shift ;;
     --no-close) no_close=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "tmux-agent-workbench agent handoff: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -365,6 +558,11 @@ done
 [ -n "$profile" ] || { usage >&2; exit 2; }
 valid_name "$profile" || die "invalid profile name: $profile"
 profile_file "$profile" >/dev/null || die "unknown profile '$profile' (run: tmux-agent-workbench agent profiles)"
+# The machine profiles are also callable directly from older handoff skills.
+case $profile in
+  traex-machine|agy-machine|codex-machine|claude-machine)
+    if [ "$no_close" = 0 ] || [ -n "$request_id" ]; then require_accept=1; fi ;;
+esac
 case $close_timeout in ''|*[!0-9]*) die "--timeout must be a non-negative integer" ;; esac
 case $startup_timeout in ''|*[!0-9]*|0) die "--startup-timeout must be a positive integer" ;; esac
 [ ! -t 0 ] || die "handoff summary is required on stdin"
@@ -373,10 +571,21 @@ source=${TMUX_PANE:-}
 [ -n "$source" ] || source=$(detect_source_pane 2>/dev/null || true)
 [ -n "$source" ] || die "not inside a tmux pane and no source pane matched the process ancestry"
 pane_exists "$source" || die "source pane no longer exists: $source"
+if [ "$require_accept" = 1 ]; then
+  [ "$no_close" = 0 ] || die "cannot accept with --no-close"
+  identity=$(agent_identity "$source") || die "need jq and one identifiable source Agent"
+fi
 id="$(date +%s)-$$"
 if ! tmux set-option -po -t "$source" @handoff_in_progress "$id" 2>/dev/null; then
   current=$(tmux show-option -pqv -t "$source" @handoff_in_progress 2>/dev/null || true)
   die "source pane already has a handoff in progress${current:+ ($current)}"
+fi
+marker=$(tmux show-option -pqv -t "$source" @handoff_web)
+if [ -n "$request_id$marker" ]; then
+  case "$marker" in
+    "$request_id:$profile:requested:"*) require_accept=1 ;;
+    *) tmux set-option -pu -t "$source" @handoff_in_progress; die "Web handoff expired or cancelled" ;;
+  esac
 fi
 tmux set-option -p -t "$source" @handoff_state preparing
 
@@ -386,13 +595,22 @@ cleanup_on_exit=1
 cleanup()
 {
   rc=$?
+  set +e
   [ -n "$tmpdir" ] && [ -d "$tmpdir" ] && rm -rf "$tmpdir"
   if [ "$cleanup_on_exit" = 1 ]; then
+    web_phase failed || true
     clear_pair "$source" "$target"
   fi
   exit "$rc"
 }
 trap cleanup EXIT HUP INT TERM
+web_phase starting
+tmux set-option -pt "$source" @handoff_source_window "$(tmux display-message -pt "$source" '#{window_id}')"
+tmux set-option -pt "$source" @handoff_key "$(pane_key "$source")"
+if [ "$require_accept" = 1 ]; then
+  tmux set-option -pt "$source" @handoff_identity "$identity"
+  tmux set-option -pt "$source" @handoff_timeout "$close_timeout"
+fi
 
 runtime_dir=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
 [ -d "$runtime_dir" ] || runtime_dir=/tmp
@@ -422,8 +640,7 @@ You are taking over an in-progress coding task from another coding agent.
 Continue the task autonomously from the existing working directory. Inspect the
 current worktree before editing. Use the summary as the current state and consult
 the source agent's transcript only if the summary points to it or more detail is
-needed. Do not merely acknowledge this handoff or wait for confirmation: begin
-working toward the stated objective immediately.
+needed. Follow the takeover instructions below before continuing work.
 
 [workbench context]
 source_session: $session
@@ -438,6 +655,16 @@ branch: $branch
 HEAD: ${head:-unknown}
 timestamp: $timestamp
 EOF
+if [ "$require_accept" = 1 ]; then
+  cat >> "$context_file" <<EOF
+
+Before continuing, verify the summary and worktree for thread ${identity#*:}.
+$(if peer_database; then echo 'Workbench will transfer active tasks and unresolved confirmations automatically. Do not reassign, resolve or skip them yourself.'; else echo 'Transfer active tasks to your own pane with tmux-agent-workbench kanban reassign and verify the assignments.'; fi)
+Run tmux-agent-workbench agent handoff accept from your pane to acknowledge
+receipt and schedule closure of the original. If anything is unclear or fails,
+leave both panes open and report the blocker. After accepting, continue the work.
+EOF
+fi
 if ! "$self" format-agent-handoff --title="$window" --context="$context_file" \
     < "$summary_file" > "$prompt_file" 2> "$tmpdir/format-error"; then
   # The shell launcher can be updated before the installed Core.
@@ -506,8 +733,14 @@ if [ "$no_close" = 1 ]; then
   exit 0
 fi
 
-watch_cmd="$(shell_quote "$self") agent handoff _watchdog $(shell_quote "$source") $(shell_quote "$target") $(shell_quote "$id") $(shell_quote "$close_timeout")"
-tmux run-shell -b "$watch_cmd"
+if [ "$require_accept" = 1 ]; then
+  tmux set-option -pt "$source" @handoff_state awaiting
+  web_phase awaiting
+  cleanup_on_exit=0
+  echo "Waiting for $target to accept. Stop work now. To cancel: tmux-agent-workbench agent handoff cancel --pane $source"
+  exit 0
+fi
+schedule_close
 cleanup_on_exit=0
 echo "tmux-agent-workbench agent handoff: delivered to $profile in pane $target"
 echo "tmux-agent-workbench agent handoff: source pane $source closes in ${close_timeout}s; cancel with: tmux-agent-workbench agent handoff cancel --pane $source"

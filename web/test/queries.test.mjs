@@ -84,3 +84,14 @@ test('browser data consumers use shared timers and bounded query caches', async 
     assert.doesNotMatch(text, /\b\w*cache\s*=\s*new (?:Weak)?Map\(/i, file);
   }
 });
+
+test('stage timings keep a bounded rolling window and return only aggregates', async () => {
+  const queries = new Queries();
+  queries.record('snapshotCore', 5000, true);
+  for (let i = 1; i <= 256; i++) queries.record('snapshotCore', i);
+  assert.deepEqual(queries.metrics().snapshotCore,
+    { samples: 256, count: 257, failures: 1, p50Ms: 128, p95Ms: 244, maxMs: 256 });
+  await assert.rejects(queries.measure('adapterDiscovery', async () => { throw Error('private message'); }));
+  assert.equal(queries.metrics().adapterDiscovery.failures, 1);
+  assert.ok(!JSON.stringify(queries.metrics()).includes('private message'));
+});

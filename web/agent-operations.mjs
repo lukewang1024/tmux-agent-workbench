@@ -3,7 +3,7 @@ import { Failure } from './state.mjs';
 // One instance per LocalNode, shared by its requests and background delivery worker.
 // Existing journals still serialize/deduplicate sends. A transition must never
 // wait and replay a send against a replacement pane.
-const transitions = new Set(['close-target', 'switch-agent', 'switch-agent-handoff',
+const transitions = new Set(['peer-handoff', 'close-target', 'switch-agent', 'switch-agent-handoff',
   'move-agent', 'order-agent-window', 'move-agent-folder', 'move-agent-with-handoff', 'auto-close']);
 const inputs = new Set(['prompt', 'prompt-with-images', 'queue-prompt', 'steer-prompt',
   'remove-queued-prompt', 'hold-queued-prompt', 'resume-queued-prompt', 'deliver-queued',
