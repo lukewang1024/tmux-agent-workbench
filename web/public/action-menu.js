@@ -73,6 +73,13 @@ export function mountSheet(dialog, { root } = {}) {
     panel.style.setProperty('--menu-max-height', maxHeight + 'px');
   }
 
+  // Native dialogs remember focus at showModal(). A large scroll region
+  // can designate its heading as a neutral return point.
+  function returnTarget(source) {
+    const id = (source || document.activeElement)?.dataset?.sheetReturnFocus;
+    return (id && document.getElementById(id)) || source;
+  }
+
   function reset() {
     const source = invoker;
     source?.setAttribute('aria-expanded', 'false');
@@ -83,7 +90,7 @@ export function mountSheet(dialog, { root } = {}) {
     invoker = undefined;
     if (source) setTimeout(() => {
       // A removed or disabled control can leave native dismissal without a focus target.
-      if (!isOpen() && document.activeElement === document.body) source.focus({ preventScroll: true });
+      if (!isOpen() && document.activeElement === document.body) returnTarget(source).focus({ preventScroll: true });
     }, 0);
   }
 
@@ -187,13 +194,16 @@ export function mountSheet(dialog, { root } = {}) {
       if (target || position) dialog.dataset.position = target ? 'anchored' : position;
       else delete dialog.dataset.position;
       if (!isOpen()) {
-        source?.focus({ preventScroll: true });
+        returnTarget(source)?.focus({ preventScroll: true });
         if (target) {
           dialog.popover = 'auto';
           dialog.showPopover({ source });
         } else {
           dialog.removeAttribute('popover');
-          dialog.showModal();
+          // Give native dialog focusing a neutral target before it can
+          // focus the first button (and trigger its keyboard tooltip).
+          panel.autofocus = !panel.querySelector('[autofocus]');
+          try { dialog.showModal(); } finally { panel.autofocus = false; }
         }
       }
       place();
@@ -203,7 +213,7 @@ export function mountSheet(dialog, { root } = {}) {
         return;
       }
       const initial = menu ? choices().find((row) => row.getAttribute('aria-current') === 'true') || choices()[0]
-        : panel.querySelector('[autofocus]') || panel.querySelector('.sheet-head button:not(:disabled, [hidden])');
+        : panel.querySelector('[autofocus]');
       (initial || panel).focus({ preventScroll: true });
     },
   };

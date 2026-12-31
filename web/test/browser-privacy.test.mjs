@@ -536,7 +536,7 @@ for (const scenario of [
   const open = async () => {
     await page.locator('#modules').click();
     await page.locator('#settings-trigger').click();
-    assert.equal(await close.evaluate((button) => document.activeElement === button), true);
+    assert.equal(await dialog.locator('.settings-sheet').evaluate((panel) => document.activeElement === panel), true);
   };
   const frames = async (count) => {
     await page.waitForFunction((count) => window.settingsFrames.length >= count, count);

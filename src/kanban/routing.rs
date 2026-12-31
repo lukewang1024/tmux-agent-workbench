@@ -54,6 +54,8 @@ impl Profile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
+    #[serde(skip)]
+    pub(crate) matrix: direction::dispatch_models::Matrix,
     pub luna: Profile,
     pub terra: Profile,
     pub sol: Profile,
@@ -62,6 +64,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            matrix: Default::default(),
             luna: Profile::codex("gpt-6-luna", "medium"),
             terra: Profile::codex("gpt-6.1-terra", "high"),
             sol: Profile::codex("gpt-6.2-sol", "high"),
@@ -71,9 +74,11 @@ impl Default for Policy {
 
 impl Policy {
     pub(crate) fn load(paths: &Paths) -> Result<Self, String> {
-        crate::config::Config::load(&paths.config_file())
-            .map(|config| config.dispatch)
-            .map_err(|error| error.to_string())
+        let mut policy = crate::config::Config::load(&paths.config_file())
+            .map_err(|error| error.to_string())?
+            .dispatch;
+        policy.matrix = direction::dispatch_models::Matrix::load(paths)?;
+        Ok(policy)
     }
 
     pub(crate) fn profile(&self, tier: Tier) -> &Profile {
@@ -476,7 +481,10 @@ pub(crate) fn antigravity_model_label(id: &str) -> Option<String> {
         .map(|model| model.label)
 }
 
-fn live_provider_models(command_arg: &str, provider: &str) -> Result<Vec<Model>, String> {
+pub(crate) fn live_provider_models(
+    command_arg: &str,
+    provider: &str,
+) -> Result<Vec<Model>, String> {
     let helper = direction::live_readback_helper()
         .ok_or("The target node is missing the Executor settings reader.")?;
     let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());

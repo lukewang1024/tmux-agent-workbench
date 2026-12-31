@@ -49,7 +49,7 @@ test('Codex queued questions require a live empty composer and the adjacent shor
   assert.equal(readPicker('trae', screen), undefined);
 });
 
-test('isolated tmux picker verifies physical rows before navigation and explicit confirmation', {
+for (const provider of ['codex', 'traex']) test('isolated tmux picker verifies physical rows and explicit confirmation for ' + provider, {
   skip: process.platform !== 'linux', timeout: 12000,
 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'wb-picker-'));
@@ -67,20 +67,26 @@ test('isolated tmux picker verifies physical rows before navigation and explicit
   node.journal = new PromptJournal(root);
   const script = join(dir, 'fixture.cjs');
   await writeFile(script, `
-    process.title = 'codex';
+    process.title = '${provider}';
     process.stdin.setRawMode(true);
     const draw = (line) => process.stdout.write('\\x1b[?25l\\x1b[2J\\x1b[H' + line);
-    process.stdout.write('\\x1b[?2004h• Queued follow-up inputs\\r\\n  ? 1 question\\r\\n    shift+← to answer\\r\\n\\r\\n\\x1b[1m› \\x1b[0;2mAsk Codex to do anything\\x1b[0m\\x1b[5;3H');
+    if (process.title === 'traex') {
+      draw('  Working... (3m  bound)\\r\\n\\r\\n  只读权限，是否允许加入原群？\\r\\n\\r\\n❯ 1. 按工单权限和原群审批规则处理\\r\\n  2. 仅在已获授权时邀请\\r\\n  3. Other\\r\\n\\r\\n  enter submit  |  ctrl+j skip  |  alt/⌥+↓ main prompt');
+    } else process.stdout.write('\\x1b[?2004h• Queued follow-up inputs\\r\\n  ? 1 question\\r\\n    shift+← to answer\\r\\n\\r\\n\\x1b[1m› \\x1b[0;2mAsk Codex to do anything\\x1b[0m\\x1b[5;3H');
+    let expectingSubmit = false;
     process.stdin.on('data', (data) => {
-      if (data.toString() === '\\x1b[1;2D') return draw('Question 1/1 (1 unanswered)\\r\\nWhich file?\\r\\n> 1. One\\r\\n  2. Two\\r\\nenter submit answer · esc back');
+      if (data.toString().includes('continue')) expectingSubmit = !data.toString().endsWith('\\r');
+      else if (expectingSubmit && data.toString() === '\\r') { expectingSubmit = false; return; }
+      if (data.toString() === '\\x1b[1;2C') return process.stdout.write('\\x1b[?25h\\x1b[2J\\x1b[H• Queued follow-up inputs\\r\\n  ? 1 question\\r\\n    shift+← to answer\\r\\n\\r\\n\\x1b[1m› \\x1b[0;2mAsk Codex to do anything\\x1b[0m\\x1b[5;3H');
+      if (data.toString() === '\\x1b[1;2D' || data.toString().includes('continue') || data.toString() === '\\x1b[A') return draw('Question 1/1 (1 unanswered)\\r\\n把状态点放在哪一侧？\\r\\n> 1. 左侧 CLI 标识，右侧状态点和 ⋯\\r\\n  2. 保留左侧状态点\\r\\nenter submit answer · shift+→ main prompt · esc back');
       if (data.toString() === '\\r') draw('Done');
-      else draw('Question 1/1 (1 unanswered)\\r\\nWhich file?\\r\\n  1. One\\r\\n> 2. Two\\r\\nenter submit answer · esc back');
+      else draw('Question 1/1 (1 unanswered)\\r\\n把状态点放在哪一侧？\\r\\n  1. 左侧 CLI 标识，右侧状态点和 ⋯\\r\\n> 2. 保留左侧状态点\\r\\nenter submit answer · shift+→ main prompt · esc back');
     });`);
   await node.tmux(['-f', '/dev/null', 'new-session', '-d', '-c', dir, process.execPath, script]);
   const [pane, session, window, server, start, pid] = (await node.tmux(['display-message', '-p',
     '#{pane_id} #{session_id} #{window_id} #{pid} #{start_time} #{pane_pid}'])).trim().split(' ');
   const key = [server, start, pane.slice(1), pid].join('.');
-  const entry = { id: 'fixture', kind: 'codex', pane: { pane, session, window, key }, thread: null };
+  const entry = { id: 'fixture', kind: provider === 'traex' ? 'trae' : provider, pane: { pane, session, window, key }, thread: null };
   node.chatAgent = async () => entry;
   node.agentProcesses.set(entry, { pid: Number(pid),
     proc_start_ticks: Number((await readFile('/proc/' + pid + '/stat', 'utf8')).split(') ')[1].split(' ')[19]) });
@@ -89,6 +95,12 @@ test('isolated tmux picker verifies physical rows before navigation and explicit
   for (let i = 0; i < 20 && !card; ++i) { await delay(70); card = await current(); }
   assert.ok(card);
   const send = (card, action) => node.request('choose-picker', { agent: entry.id, pane: key, key: card.key, issued: card.issued, action, index: 1 });
+  if (provider === 'traex') {
+    assert.equal(card.kind, 'choice');
+    assert.equal((await send(card, 'confirm')).changed, true);
+    assert.equal((await node.tmux(['capture-pane', '-p'])).trim(), 'Done');
+    return;
+  }
   assert.equal(card.kind, 'queued-question');
   node.models = async () => [];
   const summary = await node.readCodexSettings(entry, { summary: true });
@@ -102,6 +114,23 @@ test('isolated tmux picker verifies physical rows before navigation and explicit
   assert.equal(card.kind, 'choice');
   await assert.rejects(send(card, 'open-question'), { status: 409 });
   await assert.rejects(send(card, 'arbitrary'), { status: 409 });
+  assert.equal(card.canCompose, true);
+  await node.tmux(['resize-window', '-x', '100', '-y', '32']);
+  assert.equal((await current()).key, card.key);
+  await assert.rejects(send({ ...card, issued: card.issued - 3 }, 'confirm'), { code: 'picker_changed' });
+  assert.equal((await send(card, 'main-prompt')).changed, true);
+  card = await current();
+  assert.equal(card.kind, 'queued-question');
+  entry.state = 'blocked';
+  entry.thread = 'test-thread';
+  node.history.endOffset = async () => 123;
+  const prompt = { text: 'continue', images: [], target: { pane: key, thread: entry.thread, agent: entry.id } };
+  assert.deepEqual(await node.deliverCodexPrompt(entry, prompt), { after: 123 });
+  for (let i = 0; i < 20 && (await current())?.kind !== 'choice'; i++) await delay(40);
+  await assert.rejects(node.deliverCodexPrompt(entry, prompt), { status: 409 });
+  entry.thread = null;
+  card = await current();
+  assert.equal(card.selected, 0);
   assert.equal((await send(card, 'select')).changed, true);
   await assert.rejects(send(card, 'confirm'), { status: 409 });
   const second = await current();
@@ -152,4 +181,18 @@ test('unnumbered selection requires a recognized menu heading and navigation foo
   assert.deepEqual(read(text).options, ['Small', 'Medium', 'Large']);
   assert.equal(read(text).selected, 1);
   assert.equal(read(text.replace('Choose model', 'Log in')), undefined);
+});
+
+test('a missing tmux display reply is rechecked without following a replacement process', async (t) => {
+  const node = new LocalNode({ socket: '/no-server' });
+  t.after(() => node.close());
+  const target = { pane: '%3', window: '@4', session: '$1', key: '1000.2000.3.30' };
+  node.tmux = async () => '';
+  node.panes = async () => [{ ...target, inMode: true }];
+  assert.equal((await node.verify(target)).inMode, true);
+  node.panes = async () => [{ ...target, key: '1000.2000.3.31' }];
+  await assert.rejects(node.verify(target), { code: 'pane_unavailable' });
+  node.tmux = async () => '%3|$1|@4|31|1000|2000|80|24|0|0|0||0||1|0';
+  node.panes = async () => [target];
+  await assert.rejects(node.verify(target), { code: 'pane_changed' });
 });

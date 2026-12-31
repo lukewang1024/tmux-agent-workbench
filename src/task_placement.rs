@@ -98,6 +98,21 @@ fn follow(server: &ServerIdentity, clients: &[(String, String)]) {
     }
 }
 
+fn handoff_pair(source: &str, left: &str, target: &str, right: &str) -> bool {
+    let Some((id, rest)) = left.split_once('|') else {
+        return false;
+    };
+    !id.is_empty() && rest == format!("{target}||") && right == format!("||{id}|{source}")
+}
+
+#[test]
+fn only_reciprocal_handoff_panes_stay_together() {
+    assert!(handoff_pair("%1", "a|%2||", "%2", "||a|%1"));
+    assert!(!handoff_pair("%1", "a|%2||", "%2", "||b|%1"));
+    assert!(!handoff_pair("%1", "a|%2||", "%3", "||a|%1"));
+    assert!(!handoff_pair("%1", "|%2||", "%2", "|||%1"));
+}
+
 pub(crate) fn isolate(
     server: &ServerIdentity,
     panes: &[Pane],
@@ -116,6 +131,34 @@ pub(crate) fn isolate(
     }
     let mut changed = false;
     for (window, mut members) in windows.into_iter().filter(|(_, members)| members.len() > 1) {
+        // A temporary handoff pair is one task. Split unrelated agents as
+        // usual, and never rely on a single stale pane marker.
+        if members.len() == 2 {
+            let pair = |pane: &Pane| {
+                tmux(
+                    server,
+                    &[
+                        "display-message", "-p", "-t", &pane.target.pane_id,
+                        "#{@handoff_in_progress}|#{@handoff_target_pane}|#{@handoff_id}|#{@handoff_source_pane}",
+                    ],
+                ).unwrap_or_default()
+            };
+            let a = pair(members[0]);
+            let b = pair(members[1]);
+            if handoff_pair(
+                &members[0].target.pane_id,
+                &a,
+                &members[1].target.pane_id,
+                &b,
+            ) || handoff_pair(
+                &members[1].target.pane_id,
+                &b,
+                &members[0].target.pane_id,
+                &a,
+            ) {
+                continue;
+            }
+        }
         // Explicit agent-team layouts own their panes and are not independent tasks.
         if members.iter().any(|pane| {
             tmux(
@@ -190,6 +233,22 @@ pub(crate) fn grouping_source(
     destination: &str,
 ) -> Result<TmuxTarget, String> {
     let source = target(server, pane)?;
+    // Title hooks can outlive an upgrade. Never let their --session hint
+    // undo explicit folder placement. User moves use move_checked instead.
+    if source.session_name != destination
+        && tmux(
+            server,
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{?@workbench_agent_folder,1,0}",
+            ],
+        )? != "0"
+    {
+        return Err("This Agent already has a folder. Set the title without --session or move it from the sidebar.".into());
+    }
     if source.session_name != destination && crate::direction::keeps_direction(server, pane)? {
         return Err("registered Workbench direction members keep their direction".into());
     }

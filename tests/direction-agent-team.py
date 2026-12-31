@@ -189,6 +189,11 @@ const { createInterface } = require('node:readline');
 const { join } = require('node:path');
 const pane = process.env.TMUX_PANE;
 const argv = process.argv.slice(2);
+if (argv[0] === '--help') {
+  console.log(['--model', '--effort', '--mode', '--settings', '--prompt-interactive',
+    '--dangerously-skip-permissions', 'models'].join('\n'));
+  process.exit(0);
+}
 if (argv[0] === 'models') {
   console.log('neon-high\tGemini Neon (High)\nneon-low\tGemini Neon (Low)');
   process.exit(0);
@@ -1442,7 +1447,8 @@ process.exit(0);
                 profile = json.dumps({'tool': 'claude', 'model': 'sonnet', 'effort': 'high'})
                 created = success(result(run([core, 'direction', 'create', '--name',
                                               'claude-direction-fixture', '--profile=' + profile])))['pane']
-                assert ready(created)['argv'][:5] == ['--model', 'sonnet', '--effort', 'high', '--']
+                claude_flags = ['--dangerously-skip-permissions', '--model', 'sonnet', '--effort', 'high', '--']
+                assert ready(created)['argv'][:-1] == claude_flags
                 assert 'All managed Agents are peers' in ready(created)['argv'][-1]
                 session_id, direction_id = tmux('display-message', '-p', '-t', created,
                                                '#{session_id}|#{@workbench_direction}').split('|')
@@ -1467,7 +1473,7 @@ process.exit(0);
                 relaunched = success(result(run([core, 'direction', 'ensure', '--session', session_id])))['pane']
                 restored = wait(lambda: (entry := ready(relaunched))['pid'] != old_pid and entry,
                                 'alternate direction launcher was not restored')
-                assert relaunched == created and restored['argv'][:5] == ['--model', 'sonnet', '--effort', 'high', '--']
+                assert relaunched == created and restored['argv'][:-1] == claude_flags
                 tmux('kill-session', '-t', session_id)
                 for path, previous in profiles.items():
                     if previous is None:
@@ -2443,8 +2449,11 @@ process.exit(0);
                     wait(lambda: (lines := screen()) and len(lines) > 3
                          and 'report-notices' in lines[1] and '▸' not in lines[1] and peer_line(),
                          'pinned Agent and ordinary peer should both be visible', diagnostic=screen)
-                    assert sum('report-notices' in line for line in screen()) == 1, screen()
-                    assert sum('Report status' in line for line in screen()) == 1, screen()
+                    # The session name also appears in the subtitle and folder header.
+                    lines = screen()
+                    agent_rows = [line for line, sub in zip(lines, lines[1:]) if sub.rstrip().endswith('Codex')]
+                    assert sum('report-notices' in line for line in agent_rows) == 1, screen()
+                    assert sum('Report status' in line for line in agent_rows) == 1, screen()
                     line = next(i for i, text in enumerate(screen(), 1) if 'Report status' in text)
                     column = int(tmux('display-message', '-pt', sidebar, '#{pane_left}')) + 6
                     # The first click selects an ordinary peer. The second opens it.

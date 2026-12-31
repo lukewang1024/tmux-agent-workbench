@@ -32,7 +32,7 @@ class TaskWindows(unittest.TestCase):
         real_tmux = shutil.which('tmux')
         self.write_script('tmux', f'exec {shlex.quote(real_tmux)} -S {shlex.quote(self.socket)} -f /dev/null "$@"\n')
         self.write_script('agent-team', 'printf "%s\\n" "$PWD" >> "$WORKBENCH_TEST_AGENT_LOG"\nexec sleep 300\n')
-        self.write_script('core', 'exit 0\n')
+        self.write_script('core', 'if [ "$1" = agent-permission ]; then echo default; fi\nexit 0\n')
         (self.bin / 'tmux-agent-workbench').symlink_to(CLI)
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(('WORKBENCH_', 'TMUX', 'XDG_'))}

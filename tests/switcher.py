@@ -614,16 +614,19 @@ with tempfile.TemporaryDirectory(prefix='wb-switcher-') as directory, ExitStack(
                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         popups.append(sidebar)
         text('󰚩')
+        def first_folder_visible():
+            return visible_rows()[2].split() == ['▾', 'other', '1', '⋯']
+
         wait(lambda: '󰚩' in visible_rows()[0] and '' in visible_rows()[0]
-             and '' in visible_rows()[0] and visible_rows()[2].strip() == 'Other Agents',
+             and '' in visible_rows()[0] and first_folder_visible(),
              'Sidebar hid its status bar or first Agent folder')
         for _ in range(2):
             wheel(True, 12)
-            wait(lambda: visible_rows()[2].strip() != 'Other Agents', 'first Agent folder did not scroll away')
+            wait(lambda: not first_folder_visible(), 'first Agent folder did not scroll away')
             wheel(False, 50)
-            wait(lambda: visible_rows()[2].strip() == 'Other Agents', 'wheel could not restore the first Agent folder heading')
+            wait(first_folder_visible, 'wheel could not restore the first Agent folder heading')
             drain(1.4)
-            assert visible_rows()[2].strip() == 'Other Agents', 'snapshot refresh hid the restored first group'
+            assert first_folder_visible(), 'snapshot refresh hid the restored first group'
         assert '󰚩' in visible_rows()[0] and '' in visible_rows()[0], visible_rows()
         assert visible_rows()[1].strip('─ ') == '' and '─' in visible_rows()[1], visible_rows()
         assert visible_rows()[-2].strip('─ ') == '' and '─' in visible_rows()[-2], visible_rows()
@@ -638,7 +641,7 @@ with tempfile.TemporaryDirectory(prefix='wb-switcher-') as directory, ExitStack(
         y, row = next((i, row) for i, row in enumerate(visible_rows(), 1) if 'By Tag' in row)
         tap(row.index('By Tag') + 1, y)
         text('')
-        wait(lambda: visible_rows()[2].strip() == 'Other Agents', 'grouped sort did not restore the first group')
+        wait(first_folder_visible, 'grouped sort did not restore the first group')
         os.write(master, b'\x1b')
         finish_popup(sidebar)
         drain(.7)

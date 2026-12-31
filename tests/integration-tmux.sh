@@ -131,6 +131,7 @@ fi
 "$python_runner" "$repo/tests/sidebar-mouse.py" "$binary"
 "$python_runner" "$repo/tests/sidebar-status.py" "$binary"
 "$python_runner" "$repo/tests/sidebar-focus.py" "$binary" en
+"$python_runner" "$repo/tests/sidebar-focus.py" "$binary" en --menus
 "$python_runner" "$repo/tests/sidebar-focus.py" "$binary" zh
 "$python_runner" "$repo/tests/sidebar-views.py" "$binary" en
 "$python_runner" "$repo/tests/sidebar-views.py" "$binary" zh

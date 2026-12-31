@@ -138,14 +138,107 @@ fn permission(paths: &Paths) -> Result<Permission, String> {
     crate::state_file::read(&paths.state_dir.join("agent-permission.json"))
 }
 
-pub(crate) fn default_permission() -> LaunchMode {
-    Paths::discover_read_only()
-        .ok()
-        .and_then(|p| permission(&p).ok())
-        .map(|p| p.mode)
-        .unwrap_or(LaunchMode::Ask)
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Overrides {
+    revision: u32,
+    modes: std::collections::BTreeMap<String, LaunchMode>,
+}
+fn overrides(paths: &Paths) -> Result<Overrides, String> {
+    crate::state_file::read(&paths.state_dir.join("agent-cli-permissions.json"))
+}
+pub(crate) fn modes(cli: &str) -> &'static [LaunchMode] {
+    use LaunchMode::*;
+    match cli {
+        "codex" | "traex" | "antigravity" | "claude" => &[Yolo, Auto, Ask, Default],
+        "opencode" => &[Auto, Default],
+        _ => &[],
+    }
+}
+impl Overrides {
+    fn effective(&self, cli: &str, machine: LaunchMode) -> LaunchMode {
+        let mode = self.modes.get(cli).copied().unwrap_or(machine);
+        if modes(cli).contains(&mode) {
+            mode
+        } else {
+            LaunchMode::Default
+        }
+    }
+    fn apply(
+        &mut self,
+        cli: &str,
+        mode: Option<LaunchMode>,
+        revision: u32,
+    ) -> Result<Value, String> {
+        if revision != self.revision {
+            return Err("Agent permissions changed. Reload and try again.".into());
+        }
+        if modes(cli).is_empty() || mode.is_some_and(|v| !modes(cli).contains(&v)) {
+            return Err("Unsupported CLI permission".into());
+        }
+        if self.modes.get(cli).copied() != mode {
+            self.revision = revision
+                .checked_add(1)
+                .ok_or("Permission revision exhausted")?;
+            if let Some(v) = mode {
+                self.modes.insert(cli.to_owned(), v);
+            } else {
+                self.modes.remove(cli);
+            }
+        }
+        Ok(json!(self))
+    }
+}
+pub(crate) fn permission_resolver(paths: Option<&Paths>) -> impl Fn(Tool) -> LaunchMode + use<> {
+    let settings = paths.and_then(|p| Some((overrides(p).ok()?, permission(p).ok()?.mode)));
+    move |tool| match &settings {
+        Some((choices, mode)) => choices.effective(tool.name(), *mode),
+        None if modes(tool.name()).contains(&LaunchMode::Ask) => LaunchMode::Ask,
+        None => LaunchMode::Default,
+    }
+}
+pub(crate) fn default_permission(tool: Tool) -> LaunchMode {
+    permission_resolver(Paths::discover_read_only().ok().as_ref())(tool)
 }
 
+pub fn cli_permission(
+    paths: &Paths,
+    cli: &str,
+    mode: Option<LaunchMode>,
+    revision: Option<u32>,
+) -> Result<Value, String> {
+    if modes(cli).is_empty() {
+        return Err("Unsupported CLI permission".into());
+    }
+    if let Some(rev) = revision {
+        if direction_caller(paths, ServerIdentity::discover().ok().as_ref())?.is_some() {
+            return Err(
+                "Manage Agent permissions in Workbench Settings or from an outside shell.".into(),
+            );
+        }
+        return crate::state_file::update(
+            &paths.state_dir.join("agent-cli-permissions.json"),
+            |current: &mut Overrides| current.apply(cli, mode, rev),
+        );
+    }
+    let current = overrides(paths)?;
+    Ok(
+        json!({"mode":current.effective(cli,permission(paths)?.mode),"override":current.modes.get(cli),"revision":current.revision}),
+    )
+}
+#[test]
+fn per_cli_mode_is_revision_checked_and_can_inherit() {
+    use LaunchMode::*;
+    let mut o = Overrides::default();
+    o.apply("codex", Some(Ask), 0).unwrap();
+    assert_eq!(o.effective("codex", Yolo), Ask);
+    assert_eq!(o.effective("traex", Yolo), Yolo);
+    assert_eq!(o.effective("opencode", Yolo), Default);
+    assert!(o.apply("codex", None, 0).is_err());
+    assert!(o.apply("opencode", Some(Yolo), 1).is_err());
+    o.apply("codex", None, 1).unwrap();
+    assert_eq!(o.effective("codex", Yolo), Yolo);
+}
 impl Settings {
     // Older machines stored two independent values. Prefer the session CLI
     // when both are set and mirror the unified choice for older readers on save.
@@ -193,7 +286,7 @@ pub fn agent_permission(paths: &Paths, change: Option<(LaunchMode, u32)>) -> Res
 pub(crate) fn catalog(paths: &Paths) -> Value {
     match load(paths) {
         Ok(settings) => json!({
-            "permission": permission(paths).ok(),
+            "permission": permission(paths).ok(),"permissionOverrides":overrides(paths).ok(),
             "agent": settings.agent().preview(Role::Agent, paths),
             "owner": settings.agent().preview(Role::Owner, paths),
             "executor": settings.agent().preview(Role::Executor, paths),

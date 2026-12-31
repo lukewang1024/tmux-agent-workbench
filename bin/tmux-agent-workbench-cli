@@ -22,9 +22,11 @@ usage: tmux-agent-workbench <command> [args]
 tmux workspace workflow (distinct from the distributed `workbench` CLI)
 
 workflow: new [--prompt] task new|list|done add done promote inspect run prune projects rebuild
-agents:   agent open SESSION CWD TITLE codex|traex|agy [args...]
-          agent-permission [--mode yolo|auto|ask|default --revision N]
-          agent start|list|goto|next|profiles|handoff
+agents:   agent open SESSION CWD TITLE codex|traex|agy|claude|opencode|pi [--dispatch-tier luna|terra|sol] [args...]
+          dispatch-models [--cli CLI --tier luna|terra|sol]
+          agent-permission [--cli CLI] [--mode yolo|auto|ask|default --revision N]
+          agent-permission --cli CLI --inherit --revision N
+          agent start|list|goto|next|profiles|handoff|menu
           direction create|ensure|status|spawn|assign|report
           direction-cli-defaults agent show|set|clear
 tasks:    kanban intake|search|continue|list|show|directions|create|assign|delegate|update|notify|dispatch|retrospective
@@ -45,6 +47,33 @@ need_core()
     echo "tmux-agent-workbench: core unavailable; run $plugin_dir/install" >&2
     exit 127
   }
+}
+
+# Resolve before creating a window. Re-enter the regular launcher with a
+# literal argument vector so permission and proxy handling stay centralized.
+tier_launch()
+{
+  need_core
+  exec python3 -c '
+import json, os, subprocess, sys
+core, shim, operation, *args = sys.argv[1:]
+i = 3 if operation == "open" else 0
+cli = {"agy":"antigravity", "trae":"traex"}.get(args[i], args[i])
+if len(args) < i + 3:
+    sys.exit("Expected a dispatch tier")
+tier = args[i + 2]
+rest = args[i + 3:]
+if tier not in ("luna", "terra", "sol"):
+    sys.exit("Unknown dispatch tier")
+flags = []
+if not any(arg.split("=")[0] in ("--model", "-m", "--scene", "--team", "--effort", "--thinking", "--recommendation", "-c", "--config") for arg in rest):
+    reply = subprocess.run([core, "dispatch-models", "--tier", tier, "--cli", cli], stdout=subprocess.PIPE)
+    if reply.returncode:
+        sys.exit(1)
+    flags = json.loads(reply.stdout)["args"]
+managed = ["--managed"] if operation == "start" and os.environ.get("WORKBENCH_MANAGED") == "1" else []
+os.execv(shim, [shim, "agent", operation, *managed, *args[:i+1], *flags, *rest])
+' "$core" "$plugin_dir/bin/tmux-agent-workbench-cli" "$@"
 }
 
 run_and_reconcile()
@@ -96,9 +125,10 @@ case $command_name in
     case $agent_command in
       open)
         [ "$#" -ge 4 ] || { usage >&2; exit 2; }
+        if [ "${5:-}" = --dispatch-tier ]; then tier_launch open "$@"; fi
         session=$1 directory=$2 title=$3
         shift 3
-        case $1 in codex|traex|trae|agy|antigravity|opencode|claude) ;; *) usage >&2; exit 2 ;; esac
+        case $1 in codex|traex|trae|agy|antigravity|opencode|claude|pi) ;; *) usage >&2; exit 2 ;; esac
         [ -d "$directory" ] && [ -n "$session" ] && [ -n "$title" ] || exit 2
         # Pass the prompt as an argument, never as a shell command. Resolve
         # permissions inside the new pane using the same entry as agent start.
@@ -115,11 +145,16 @@ case $command_name in
       start)
         managed=0
         if [ "${1:-}" = "--managed" ]; then managed=1; shift; fi
+        if [ "${2:-}" = --dispatch-tier ]; then
+          export WORKBENCH_MANAGED=$managed
+          tier_launch start "$@"
+        fi
         WORKBENCH_MANAGED=$managed exec "$plugin_dir/bin/wb-agent" "$@"
         ;;
       list) need_core; exec "$core" snapshot --json ;;
       goto) need_core; exec "$core" pick agent ;;
       next) need_core; exec "$core" attention next ;;
+      menu) exec "${TMUX_AGENT_WORKBENCH_NODE:-node}" "$plugin_dir/web/sidebar-agent-menu.mjs" "$@" ;;
       profiles) exec "$plugin_dir/bin/wb-handoff" profiles "$@" ;;
       handoff) exec "$plugin_dir/bin/wb-handoff" "$@" ;;
       *) echo "tmux-agent-workbench agent: unknown command: $agent_command" >&2; exit 2 ;;

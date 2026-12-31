@@ -262,7 +262,11 @@ export class TerminalView {
 
   takeInput(takeover) {
     const current = this.#current;
-    if (!current || current.writable || current.taking || current.release) return;
+    if (!current || current.taking || current.release) return;
+    if (current.writable) {
+      this.#focusInput(current);
+      return;
+    }
     if (current.canControl === false) {
       current.takeOnReady = false;
       return;
@@ -725,7 +729,7 @@ export class TerminalView {
         this.#paint(canInput ? 'inputEnabled' : 'watching');
         current.requestedSize = undefined;
         this.#scheduleFit(current);
-        if (canInput && !this.#options.mobile.matches && !this.#touchCapable()) current.xterm.focus();
+        if (canInput) this.#focusInput(current);
       } else if (current.ready && Object.hasOwn(packet, 'control')) {
         this.#paint(current.writable ? 'inputEnabled' : 'watching');
         if (current.sharedTakeWaiting && current.takeOnReady && current.control !== 'busy') {
@@ -805,6 +809,12 @@ export class TerminalView {
     this.#control.style.setProperty('--state-color', color);
   }
 
+  #focusInput(current) {
+    // Xterm's textarea is hidden until the first fit completes.
+    if (!current.initial && current.writable && !current.release && !this.#options.mobile.matches
+        && (!this.#touchCapable() || this.#options.sidePanel)) current.xterm.focus();
+  }
+
   #finishInitial(current) {
     if (this.#current !== current || !current.initial) return;
     clearTimeout(current.initial.timer);
@@ -814,6 +824,7 @@ export class TerminalView {
     current.initial = undefined;
     this.#screen.removeAttribute('data-initializing');
     this.#screen.removeAttribute('aria-busy');
+    this.#focusInput(current);
   }
 
   #retryInitialMeasurement(current) {

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shlex
 import socket as socket_module
@@ -25,7 +26,7 @@ fixture = str(Path(__file__).resolve().parents[1] / 'target/debug/examples/codex
 language = sys.argv[2] if len(sys.argv) > 2 else 'zh'
 agent_label, pinned_menu, unpin_label = (
     ('智能体', '置顶的智能体', '取消置顶') if language == 'zh' else
-    ('Agents', 'Pinned agents', 'Unpin task'))
+    ('Agents', 'Pinned agents', 'Unpin'))
 sort_icon = ''
 
 with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack() as processes:
@@ -45,6 +46,10 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         fake.chmod(0o755)
     env['WORKBENCH_TEST_AUTOMATION_MARKER'] = str(automation_marker)
     env['PATH'] = str(automation_bin) + os.pathsep + env.get('PATH', '')
+    if '--menus' in sys.argv:
+        command = automation_bin / 'tmux-agent-workbench'
+        command.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$WORKBENCH_TEST_AUTOMATION_MARKER"\n')
+        command.chmod(0o755)
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 160, 0, 0))
     client = None
@@ -95,7 +100,8 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
                 name = agent['target']['session_name']
                 group = 'Group ' + name[0]
                 projection[agent['instance_id']] = dict(title=agent['target']['window_name'],
-                                                        group=group, tags=[group, 'Shared'], history=False)
+                                                        group=group, tags=[group, 'Shared'], history=False,
+                                                        menu=['cli', 'organize', 'switch'])
             (board / 'sidebar-topics.json').write_text(json.dumps(projection))
             return True
         except (OSError, ValueError, KeyError):
@@ -161,6 +167,37 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
              and sort_icon in screen()[0] and '' in screen()[0]
              and all(icon in screen()[0] for icon in ('', '', '', '', '+'))
              and 'Priority task' in screen()[1] and 'plain-shell' in screen()[3], 'powerline header')
+        if '--menus' in sys.argv:
+            # The same ellipsis opens the two menus, regardless of pin state.
+            drain(.3)
+            for title, pin in [('Priority task', 'Unpin'), ('Task b-agent', 'Pin')]:
+                if pin == 'Pin':
+                    tmux('send-keys', '-t', sidebar, 'Home')
+                    wait(lambda: any(title in line for line in screen()), 'ordinary Agent is visible')
+                drain(.5)
+                row = next(i for i, line in enumerate(screen(), 1) if title in line)
+                os.write(master, f'\x1b[<0;53;{row}M\x1b[<0;53;{row}m'.encode())
+                output = b''
+                deadline = time.monotonic() + 5
+                while b'Close' not in output and time.monotonic() < deadline:
+                    output += drain()
+                labels = ['CLI and account', 'Agent terminal', pin, 'Edit title and group',
+                          'Switch coding agent', 'Close']
+                visible = re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b' ', output)
+                visible = b' '.join(visible.split())
+                offsets = [visible.find(label.encode()) for label in labels]
+                assert min(offsets) >= 0 and offsets == sorted(offsets), (title, row, offsets, visible[-600:])
+                assert b'Split right' not in output and b'Rename pane' not in output
+                os.write(master, b'e')
+                wait(lambda: automation_marker.exists(), 'open the title and group editor')
+                args = automation_marker.read_text().splitlines()
+                assert args[:3] == ['agent', 'menu', 'organize'] and args[3] in json.loads(
+                    (Path(env['XDG_STATE_HOME']) / 'tmux-agent-workbench/kanban/sidebar-topics.json').read_text()), args
+                assert args[4].startswith('%') and args[5].startswith('@'), args
+                automation_marker.unlink()
+                drain(.5)
+            print('PASS pinned and ordinary Agent menus', flush=True)
+            sys.exit(0)
         assert 'Group a' in screen()[2] and 'm-shell' in screen()[4], screen()
         assert ('Agents' not in screen()[0] if language == 'zh' else '智能体' not in screen()[0]), screen()
         assert not any('项已隐藏' in line or ' hidden' in line for line in screen()), screen()
@@ -222,7 +259,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         # card into ordinary rows without activating anything on release.
         os.write(master, b'\x1b[<0;5;2M\x1b[<32;5;1M\x1b[<0;5;1m')
         drain(.2)
-        tmux('send-keys', '-t', sidebar, 'Down', 'Down', 'Enter')
+        tmux('send-keys', '-t', sidebar, 'Down', 'Down', 'Down', 'Down', 'Enter')
         c_pane = tmux('display-message', '-p', '-t', 'c-agent', '#{pane_id}')
         wait(lambda: tmux('list-clients', '-F', '#{session_name}:#{pane_id}') == f'c-agent:{c_pane}',
              'touch drag did not cross from pinned cards into ordinary rows')
@@ -231,10 +268,10 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
 
         # Normal scrolling never dislodges the focus cards.
         tmux('send-keys', '-t', sidebar, '-N', '12', 'Down')
-        wait(lambda: screen()[6].strip() != 'Group b', 'ordinary list did not scroll')
+        wait(lambda: 'Group b' not in screen()[6], 'ordinary list did not scroll')
         assert 'Priority task' in screen()[1] and 'plain-shell' in screen()[3], screen()
         tmux('send-keys', '-t', sidebar, 'Home')
-        wait(lambda: screen()[6].strip() == 'Group b', 'Home did not restore the first unpinned group')
+        wait(lambda: 'Group b' in screen()[6], 'Home did not restore the first unpinned group')
 
         # The selected ordinary agent can be toggled without visiting its pane.
         tmux('select-pane', '-t', sidebar)
@@ -244,7 +281,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         os.write(master, b'\x1b[<35;5;4M')
         drain(.2)
         tmux('send-keys', '-t', sidebar, 'Home')
-        tmux('send-keys', '-t', sidebar, '-N', '2', 'Down')
+        tmux('send-keys', '-t', sidebar, '-N', '3', 'Down')
         drain(.3)
         b_window = tmux('display-message', '-p', '-t', 'b-agent', '#{window_id}')
         os.write(master, b'p')
@@ -254,12 +291,14 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', b_window, '@agent_focus') == '', 'unfocus b')
         tmux('send-keys', '-t', sidebar, 'Home')
-        wait(lambda: screen()[6].strip() == 'Group b', 'ordinary list did not return to top')
+        wait(lambda: 'Group b' in screen()[6], 'ordinary list did not return to top')
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', target_window, '@agent_focus') == '', 'remove with p')
+        wait(lambda: 'plain-shell' in screen()[1], 'shell is the remaining pin')
+        tmux('send-keys', '-t', sidebar, 'Home', 'Down')
         wait(lambda: 'plain-shell' in screen()[1] and any('Priority task' in line for line in screen()[4:]),
              'unpinned task returns to the ordinary list')
-        tmux('send-keys', '-t', sidebar, 'Home', 'Down')
+        tmux('send-keys', '-t', sidebar, 'Home', 'Down', 'Down')
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', target_window, '@agent_focus') == '1', 'add with p')
         wait(lambda: 'Priority task' in screen()[1], 'focus card returns')

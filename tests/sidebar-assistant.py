@@ -103,9 +103,10 @@ with tempfile.TemporaryDirectory(prefix='wb-assistant-pin-') as root:
             os.write(master, b'\x1b[<2;5;2M\x1b[<2;5;2m')
             output = b''
             deadline = time.monotonic() + 8
-            while b'Always pinned' not in output and time.monotonic() < deadline:
+            while b'Agent terminal' not in output and time.monotonic() < deadline:
                 output += drain()
-            assert b'Always pinned' in output, output[-1200:]
+            assert b'Agent terminal' in output, output[-1200:]
+            assert b'Unpin' not in output and b'Pin task' not in output
             os.write(master, b'\x1b')
             drain(.3)
             original_window = tmux('display-message', '-p', '-t', original, '#{window_id}')

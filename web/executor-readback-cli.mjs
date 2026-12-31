@@ -52,6 +52,11 @@ try {
     process.stdout.write(JSON.stringify(await readClaudeConversationModels(process.env)));
     process.exit(0);
   }
+  if (['--opencode-models', '--pi-models'].includes(process.argv[2])) {
+    const { readDispatchModels } = await import('./launch-adapters.mjs');
+    process.stdout.write(JSON.stringify(await readDispatchModels(process.argv[2].split('-')[2], process.env)));
+    process.exit(0);
+  }
   if (process.argv[2] === '--agy-models') {
     const { readAntigravityConversationModels } = await import('./launch-adapters.mjs');
     const models = await readAntigravityConversationModels(process.env);

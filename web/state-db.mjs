@@ -7,7 +7,7 @@ import { dirname, join, relative, resolve, basename } from 'node:path';
 const connections = new Map();
 const require = createRequire(import.meta.url);
 const webFile = /^(?:agent-(?:goals|organization|topics|handoffs)|app-branding|direction-(?:dismissals|hosts|roster)|executor-auto-close|favorites|pinned-(?:agent|session)-orders)\.json$/;
-const coreFile = /^(?:kanban\/(?:shared-route|sidebar-topics|topics|tasks)|direction-history-[\da-f]+|agy-message-queue-[\da-f]+\/[^/]+|(?:prompt-receipts|trae-queue-receipts)\/[^/]+|agy-live\/question-attempts\/[^/]+)\.json$/;
+const coreFile = /^(?:kanban\/(?:agent-continuity|shared-route|sidebar-topics|topics|tasks)|direction-history-[\da-f]+|agy-message-queue-[\da-f]+\/[^/]+|(?:prompt-receipts|trae-queue-receipts)\/[^/]+|agy-live\/question-attempts\/[^/]+)\.json$/;
 
 function database(root, security = false) {
   const dir = join(root, security ? 'security-v1' : 'sqlite-v1');
@@ -63,6 +63,9 @@ function database(root, security = false) {
       invites: db.prepare("SELECT body FROM documents WHERE path GLOB 'invites/*.json'"),
     } : {
       revisions: db.prepare("SELECT path,revision FROM documents WHERE path IN (SELECT value FROM json_each(?)) ORDER BY path"),
+      card: db.prepare('SELECT body FROM cards WHERE id=?'),
+      replaceCard: db.prepare('UPDATE cards SET body=? WHERE id=?'),
+      bumpBoard: db.prepare("UPDATE documents SET revision=revision+1 WHERE path='kanban/tasks.json'"),
       cards: db.prepare("SELECT id, json_extract(body,'$.title') title, json_extract(body,'$.state') state, json_extract(body,'$.assignee') assignee FROM cards"),
     }),
   };
@@ -119,7 +122,7 @@ export function document(path) {
 // Keep all revision lookups on one SQLite snapshot. Security records are
 // never present in this registry or in the general-purpose read cache.
 export const dependencies = Object.freeze({
-  tasks: 'kanban/tasks.json', topics: 'kanban/topics.json', pins: 'kanban/pins.json',
+  continuity: 'kanban/agent-continuity.json', tasks: 'kanban/tasks.json', topics: 'kanban/topics.json', pins: 'kanban/pins.json',
   sort: 'kanban/sort.json', transfers: 'kanban/executor-transfers.json', relations: 'kanban/relations.json',
 });
 export function boardVersion(board, names = Object.keys(dependencies)) {
@@ -130,6 +133,12 @@ export function boardVersion(board, names = Object.keys(dependencies)) {
     return dependencies[name];
   });
   if (doc) return JSON.stringify(doc.db.revisions.all(JSON.stringify(paths)));
+}
+
+// This projection is an output, not a dependency of the board or model catalog.
+export function sidebarVersion(board) {
+  const doc = document(join(board, 'sidebar-topics.json'));
+  return doc?.db.revisions.get(JSON.stringify([doc.key]))?.revision;
 }
 
 export function activityVersion(board, socket) {
@@ -149,4 +158,69 @@ export function boardCards(board) {
 export function queueFiles(directory) {
   const doc = document(join(directory, 'probe.json'));
   return doc?.db.list.all(dirname(doc.key) + '/*.json').map(({ path }) => basename(path));
+}
+
+// A switch keeps one logical Agent, even when the provider changes both the
+// native conversation ID and the workflow UUID. Call under the Core file locks.
+export function transferPeer(root, server, from, to, tasks, verify) {
+  const db = database(resolve(root));
+  if (!db) throw Error('Peer replacement requires the Workbench state database');
+  const read = (path, fallback) => JSON.parse(db.get.get(path)?.body ?? JSON.stringify(fallback));
+  const save = (path, value) => db.put.run(path, JSON.stringify(value));
+  return db.transaction(() => {
+    const active = db.cards.all().filter((row) => {
+      const owner = JSON.parse(row.assignee);
+      return owner?.thread === from.thread && !owner.node && !['done', 'archived', 'cancelled'].includes(row.state);
+    });
+    if (tasks.length !== active.length || active.some(({ id }) => !tasks.includes(id))) {
+      throw Error('Assignments changed during handoff');
+    }
+    const aliases = read('kanban/agent-continuity.json', {});
+    const display = read('kanban/sidebar-topics.json', {})[from.instance_id];
+    if (aliases[to.thread]?.request === to.request) return;
+    if (to.thread === from.thread || aliases[to.thread] || !display?.title) throw Error('Missing or conflicting Agent identity');
+    const changes = [];
+    for (const { id } of active) {
+      const card = JSON.parse(db.card.get(id).body);
+      if ([card.delivery, ...card.pendingDeliveries || []].some((entry) => entry && entry.queuedAt == null)
+          || card.history.findLast((e) => e.kind.startsWith('retire'))?.kind === 'retirement-requested') {
+        throw Error('Finish pending task delivery before switching');
+      }
+      card.history.push({ at: Date.now(), actor: 'Workbench', kind: 'agent-switched', state: card.state,
+        previousAssignee: card.assignee, note: 'Accepted handoff to ' + to.kind + ' (' + to.request + ')' });
+      card.assignee = { ...card.assignee, thread: to.thread, title: display.title };
+      card.revision++;
+      changes.push(card);
+    }
+    const board = 'confirmations/' + server + '/board.json';
+    const decisions = read(board, {});
+    for (const item of Object.values(decisions)) {
+      if (item.skippedAt || (item.resolution && !item.resolution.awaitingDelivery?.length)) continue;
+      for (const recipient of [...item.participants, ...item.resolution?.awaitingDelivery || []]) {
+        if (recipient.thread !== from.thread) continue;
+        if (item.sharedTask || item.resolution) throw Error('Finish pending confirmation delivery before switching');
+        recipient.thread = to.thread;
+        recipient.title = display.title;
+      }
+    }
+    const orderPath = 'sidebar-pin-orders/' + server + '.json';
+    const order = read(orderPath, null);
+    // Match SidebarPinOrder::key. Only Codex pins use native thread
+    // IDs. A stale pane entry may coexist with the preferred thread key.
+    const threadKey = (agent) => agent.kind === 'codex' && /^[0-9a-f-]{36}$/i.test(agent.hook_session_id)
+      ? 'thread/' + agent.hook_session_id : null;
+    const previous = order?.includes(threadKey(from)) ? threadKey(from) : 'pane/' + from.key;
+    const next = threadKey(to) || 'pane/' + to.key;
+    if (order?.includes(previous)) {
+      save(orderPath, order.filter((key) => key !== next).map((key) => key === previous ? next : key));
+    }
+    save(board, decisions);
+    aliases[to.thread] = { original: aliases[from.thread]?.original || from.thread, request: to.request,
+      replaces: [from.instance_id, from.key].join('/'),
+      title: display.title, tags: display.tags, group: display.group, cards: tasks };
+    save('kanban/agent-continuity.json', aliases);
+    for (const card of changes) db.replaceCard.run(JSON.stringify(card), card.id);
+    if (changes.length) db.bumpBoard.run();
+    verify();
+  });
 }

@@ -952,3 +952,73 @@ test('progressive polls serve a recent local catalog while refreshing and respec
   slow.resolve(catalog('obsolete'));
   assert.equal((await read()).nodes[0].agents[0].title, 'after mutation');
 });
+
+test('local delay metrics distinguish invalidation, failures, missing snapshots and expiry', async () => {
+  let now = 1;
+  const held = Promise.withResolvers();
+  let result = () => catalog('fresh');
+  const machine = { request: (_method, args) => result(args) };
+  const service = new WorkspaceCatalog({
+    inventory: () => [{ id: 'local', state: 'online' }], lookup: () => machine, pinnedOrders: () => ({}),
+    now: () => now, wait: 10,
+  });
+  const read = async () => (await service.read([], withScope('local'))).nodes[0];
+  await read();
+  now += 1000;
+  result = () => { throw Error('fixture'); };
+  assert.ok((await read()).catalogStale);
+  now += 1000;
+  result = () => ({ snapshotAvailable: false });
+  assert.ok((await read()).catalogStale);
+  now += 1000;
+  result = () => catalog('new');
+  await read();
+  now += 6000;
+  result = () => held.promise;
+  assert.ok((await read()).catalogStale);
+  service.invalidate('local');
+  let fresh;
+  result = (args) => { fresh = args.fresh; return held.promise; };
+  assert.ok((await read()).catalogStale);
+  assert.equal(fresh, true);
+  held.resolve(catalog('latest'));
+  const { live, gatewayLocal } = service.live.queries.metrics();
+  assert.equal(live.localWaitExpired, 2);
+  assert.deepEqual(live.localDelayed, { failed: 1, unavailable: 1, expired: 1, invalidated: 1 });
+  assert.equal(gatewayLocal.failures, 1);
+});
+
+test('reordering cached pins keeps the original observation and a pending membership refresh', async () => {
+  const pins = ['a', 'b'].map((id) => ({ id, pane: { key: id } }));
+  const held = Promise.withResolvers();
+  let reads = 0;
+  let order = [];
+  const machine = { request: () => ++reads === 1 ? { snapshotAvailable: true, pinnedAgents: pins } : held.promise };
+  const service = new WorkspaceCatalog({
+    inventory: () => [{ id: 'local', state: 'online' }], lookup: () => machine,
+    pinnedOrders: () => ({ local: order }), wait: 10, now: () => 1,
+  });
+  const read = () => service.read([], withScope('local'), { progressive: true, background: true, observe: true });
+  await read();
+  order = ['pane/b', 'pane/a'];
+  service.reorderPins('local', 'agent', order);
+  const warm = await read();
+  assert.equal(warm.pending, true);
+  assert.equal(warm.nodes[0].catalogObservedAt, 1);
+  assert.deepEqual(warm.nodes[0].pinnedAgents.map((pin) => pin.id), ['b', 'a']);
+  assert.equal(warm.nodes[0].catalogStale, undefined);
+  held.resolve({ snapshotAvailable: true, pinnedAgents: [...pins, { id: 'c', pane: { key: 'c' } }] });
+  await delay(0);
+  assert.deepEqual((await read()).nodes[0].pinnedAgents.map((pin) => pin.id), ['b', 'a', 'c']);
+  assert.equal(reads, 2);
+});
+
+test('only administrators can inspect aggregate snapshot timings', async (t) => {
+  const { call, workspace } = await fixture(t, () => catalog('private title'));
+  await workspace('owner');
+  const result = await (await call('/api/query-metrics')).json();
+  assert.equal(result.gatewayLocal.count, 1);
+  assert.ok(result.gatewayLocal.p95Ms >= 0);
+  assert.ok(!JSON.stringify(result).includes('private title'));
+  assert.equal((await call('/api/query-metrics', 'viewer')).status, 403);
+});

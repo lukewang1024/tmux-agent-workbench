@@ -3645,3 +3645,26 @@ test('coding Agent switching binds the owner confirmation to the selected machin
   finish({ paneId: '%12', paneKey: '1.2.12.7' });
   assert.equal((await first).status, 200);
 });
+
+test('peer handoff Web controls read back the isolated tmux marker and reject stale actions', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'wb-peer-control-'));
+  const socket = join(dir, 'tmux.sock');
+  const node = new LocalNode({ socket });
+  t.after(async () => {
+    await node.tmux(['kill-server']).catch(() => {});
+    await rm(dir, { force: true, recursive: true });
+  });
+  await node.tmux(['-f', '/dev/null', 'new-session', '-d', '-n', 'Window|name', 'sleep 30']);
+  const [pane] = await node.panes();
+  const input = { agent: 'agent-1', thread: 'thread-1', pane: pane.key, profile: 'traex-machine',
+    requestId: '12345678-1234-4123-8123-123456789abc', expected: '', action: 'prepare' };
+  node.chatAgent = async () => ({ pane: (await node.panes())[0] });
+  await node.request('peer-handoff', input);
+  const [prepared] = await node.panes();
+  assert.equal(prepared.windowName, 'Window|name');
+  assert.equal(prepared.handoff.phase, 'requested');
+  assert.equal(prepared.handoff.profile, input.profile);
+  await assert.rejects(node.request('peer-handoff', input), { status: 409 });
+  await node.request('peer-handoff', { ...input, action: 'cancel', expected: prepared.handoff.marker });
+  assert.equal((await node.panes())[0].handoff, undefined);
+});

@@ -10,6 +10,14 @@
 #        WORKBENCH_AGENT=codex tmux-agent-workbench agent start --managed      # override per session/pane
 set -eu
 
+read_permission()
+{
+  cli_dir=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
+  cli=$launcher
+  [ "$cli" != agy ] || cli=antigravity
+  "$cli_dir/tmux-agent-workbench-cli" agent-permission --plain --cli "$cli"
+}
+
 exec_workbench_cli()
 {
   use_team=0
@@ -32,8 +40,7 @@ exec_workbench_cli()
     esac
     exec "$launcher" "$@"
   fi
-  cli_dir=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
-  permission=$("$cli_dir/tmux-agent-workbench-cli" agent-permission --plain)
+  permission=$(read_permission)
   case $permission in
     yolo)
       if [ "$use_team" = 1 ]; then exec agent-team start "$launcher" --yolo "$@"; fi
@@ -65,12 +72,20 @@ exec_claude()
   for arg do
     case $arg in
       --) break ;;
-      --team|--permission-mode|--permission-mode=*|--dangerously-skip-permissions)
+      --yolo|--no-yolo|--permission-mode|--permission-mode=*|--dangerously-skip-permissions)
         exec agent-team start claude "$@"
         ;;
     esac
   done
-  exec agent-team start claude --permission-mode auto "$@"
+  permission=$(read_permission)
+  case $permission in
+    yolo) exec agent-team start claude --yolo "$@" ;;
+    ask) set -- --permission-mode manual "$@" ;;
+    auto) set -- --permission-mode auto "$@" ;;
+    default) ;;
+    *) exit 1 ;;
+  esac
+  exec agent-team start claude --no-yolo "$@"
 }
 
 exec_opencode()
@@ -85,24 +100,20 @@ exec_opencode()
   for arg do
     case $arg in
       --team|--server|--server=*|--standalone) opencode_standalone=0 ;;
-      --auto) opencode_auto=1 ;;
-    esac
-  done
-  if [ "$opencode_standalone" = 1 ]; then
-    if [ "$opencode_auto" = 1 ]; then
-      exec agent-team start opencode --standalone "$@"
-    fi
-    exec agent-team start opencode --standalone --auto "$@"
-  fi
-  for arg do
-    case $arg in
       --) break ;;
-      --team|--auto)
-        exec agent-team start opencode "$@"
-        ;;
+      --auto|--no-yolo) opencode_auto=1 ;;
     esac
   done
-  exec agent-team start opencode --auto "$@"
+  if [ "$opencode_auto" = 0 ]; then
+    permission=$(read_permission)
+    case $permission in
+      auto) set -- --no-yolo --auto "$@" ;;
+      default) set -- --no-yolo "$@" ;;
+      *) exit 1 ;;
+    esac
+  fi
+  if [ "$opencode_standalone" = 1 ]; then set -- --standalone "$@"; fi
+  exec agent-team start opencode "$@"
 }
 
 # Inspection must not change the identity of the calling pane.
@@ -121,7 +132,7 @@ if [ "$stamp_pane" = 1 ] && [ "${WORKBENCH_MANAGED:-1}" = 1 ] && [ -n "${TMUX:-}
 fi
 
 case ${1:-} in
-  codex|claude|traex|trae|opencode|agy|antigravity)
+  codex|claude|traex|trae|opencode|agy|antigravity|pi)
     WORKBENCH_AGENT=$1
     shift
     ;;
@@ -143,11 +154,12 @@ if [ "$stamp_pane" = 1 ] && [ -n "${TMUX_PANE:-}" ]; then
   tmux set-option -p -t "$TMUX_PANE" @workbench_profile "$WORKBENCH_PROFILE" 2>/dev/null || true
 fi
 case $agent in
+  pi) exec pi "$@" ;;
   claude)   exec_claude "$@" ;;
   codex|trae|agy) exec_workbench_cli "$@" ;;
   opencode) exec_opencode "$@" ;;
   *)
-    echo "tmux-agent-workbench agent start --managed: unknown WORKBENCH_AGENT='$agent' (want claude|codex|trae|agy|opencode)" >&2
+    echo "tmux-agent-workbench agent start --managed: unknown WORKBENCH_AGENT='$agent' (want claude|codex|trae|agy|opencode|pi)" >&2
     exit 2
     ;;
 esac

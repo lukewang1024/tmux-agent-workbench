@@ -9,18 +9,9 @@ export function permissionOptions(t, extended = true) {
   ];
 }
 
-export function mountMachineCliDefaults(section, { t, api, setPicker, machines, canEdit }) {
-  const node = section.querySelector('#machine-cli-defaults-node');
-  const status = section.querySelector('#machine-cli-defaults-status');
+export function mountMachineCliDefaults(section, { t, api, setPicker, machine, settings, providers, canEdit, changed }) {
   const endpoint = '/api/direction-cli-defaults';
-  const roles = ['agent', 'permission'];
-  let generation = 0;
-  let providers = [];
-  let settings;
-  let loadedMachine;
-  let loadedState;
-
-  const editors = Object.fromEntries(roles.map((role) => {
+  for (const role of ['agent', 'permission']) {
     const form = section.querySelector('#machine-' + role + '-default-form');
     const cli = form.querySelector('.picker-button');
     const note = form.querySelector('[role=status]');
@@ -48,81 +39,24 @@ export function mountMachineCliDefaults(section, { t, api, setPicker, machines, 
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (!canEdit() || !settings?.[role] || save.disabled) return;
-      const expected = generation;
-      const machine = node.value;
       const revision = settings[role].revision;
       const chosen = cli.value || null;
       cli.disabled = save.disabled = true;
       try {
         const stored = await api(endpoint, 'POST', { node: machine, role, ...(permission ? { mode: chosen } : { cli: chosen }), revision });
-        if (generation !== expected) return;
         settings[role] = stored;
+        changed();
         render(t(permission ? 'machinePermissionSaved' : 'machineCliDefaultSaved'));
         if (section.closest('dialog')?.open) cli.focus({ preventScroll: true });
       } catch (error) {
-        if (generation !== expected) return;
-        const latest = await read(machine).catch(() => null);
-        if (generation !== expected) return;
-        settings[role] = latest?.machineCliDefaults?.[role];
+        const latest = await api(endpoint + '?' + new URLSearchParams({ node: machine })).catch(() => null);
+        if (latest?.machineCliDefaults?.[role]) {
+          settings[role] = latest.machineCliDefaults[role];
+          changed();
+        }
         render(error.message);
       }
     });
-    return [role, { render }];
-  }));
-
-  const read = (machine) => api(endpoint + '?' + new URLSearchParams({ node: machine }));
-
-  async function load() {
-    const selected = node.value;
-    const machine = machines().find(({ id }) => id === selected);
-    loadedMachine = selected;
-    loadedState = machine?.state;
-    const expected = ++generation;
-    settings = undefined;
-    providers = [];
-    for (const role of roles) editors[role].render();
-    if (loadedState !== 'online') {
-      status.textContent = t(machine ? 'machineOwnerDefaultOffline' : 'loadingAgentLaunchOptions');
-      return;
-    }
-    status.textContent = t('loadingAgentLaunchOptions');
-    try {
-      const result = await read(selected);
-      if (generation !== expected) return;
-      if (!result.machineCliDefaults) {
-        status.textContent = t('machineOwnerDefaultUpdate');
-        return;
-      }
-      if (result.machineCliDefaults.error) {
-        status.textContent = result.machineCliDefaults.error;
-        return;
-      }
-      settings = result.machineCliDefaults;
-      providers = result.providers || [];
-      status.textContent = settings.agent ? '' : t('machineOwnerDefaultUpdate');
-      for (const role of roles) editors[role].render();
-    } catch (error) {
-      if (generation === expected) status.textContent = error.message;
-    }
+    render();
   }
-
-  function syncCatalog(reload = false) {
-    if (section.hidden || !section.closest('dialog')?.open) return;
-    const choices = machines().map(({ id, name, state }) => ({
-      value: id, label: name, ...(state !== 'online' && { detail: t('machineOwnerDefaultOffline') }),
-    }));
-    setPicker(node, t('machine'), choices, node.value || 'local', load, { wrap: true });
-    const state = machines().find(({ id }) => id === node.value)?.state;
-    if (reload || node.value !== loadedMachine || state !== loadedState) load();
-  }
-
-  function refresh() {
-    section.hidden = !canEdit();
-    if (section.hidden) {
-      generation++;
-      settings = undefined;
-    } else syncCatalog(true);
-  }
-
-  return { refresh, syncCatalog };
 }

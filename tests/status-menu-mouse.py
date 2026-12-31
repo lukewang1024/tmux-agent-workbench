@@ -1707,8 +1707,8 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
                     after = tmux('list-windows', '-F', '#{window_id}').splitlines()
                     if len(after) > len(before) and trace.exists(): break
                 assert len(after) == len(before) + 1, (tool, preset, before, after)
-                permissions = ['--permission-mode', 'auto'] if tool == 'claude' else ['--auto']
-                assert trace.read_text().splitlines()[1:] == ['start', tool] + (['--team'] if preset == 'team' else []) + ['--no-yolo'] + permissions
+                permissions = ['--yolo'] if tool == 'claude' else ['--no-yolo']
+                assert trace.read_text().splitlines()[1:] == ['start', tool] + (['--team'] if preset == 'team' else []) + permissions, trace.read_text().splitlines()
                 tmux('switch-client', '-c', client, '-t', original_window)
                 tmux('kill-window', '-t', next(w for w in after if w not in before))
                 trace.unlink()

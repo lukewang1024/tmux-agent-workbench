@@ -1,5 +1,6 @@
 // Shared by Web Chat and the standalone tmux snapshot hook. Keep this
 // module independent of gateway packages and preview renderers.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
@@ -44,17 +45,42 @@ export function batchProcessStarts(read) {
   };
 }
 
-const psStartTimes = batchProcessStarts(async (pids) => {
-  const { stdout } = await run('/bin/ps', ['-o', 'pid=,lstart=', '-p', pids.join(',')], {
-    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 1500,
-  }).catch(() => ({ stdout: '' }));
-  const times = new Map();
-  for (const line of stdout.split('\n')) {
-    const match = line.trim().match(/^(\d+)\s+(.+)$/);
-    if (match) times.set(Number(match[1]), Date.parse(match[2] + ' UTC') / 1000);
-  }
-  return times;
+// procps quick selection reads just the requested PIDs. Older implementations
+// reject the option. Remember only that capability, never the process list.
+export function processStartReader(execute = run, platform = process.platform) {
+  let quick = platform === 'linux';
+  return async (pids) => {
+    const read = (option) => execute('/bin/ps', ['-o', 'pid=,lstart=', option, pids.join(',')], {
+      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 1500,
+    });
+    const result = await (quick ? read('-q').catch((error) => {
+      if (error.killed || !/unknown|unrecognized|invalid|illegal|unsupported|bad option|usage:/i.test(error.stderr || '')) throw error;
+      quick = false;
+      return read('-p');
+    }) : read('-p')).catch(() => null);
+    const times = new Map();
+    for (const line of result?.stdout.split('\n') || []) {
+      const match = line.trim().match(/^(\d+)\s+(.+)$/);
+      if (match) times.set(Number(match[1]), Date.parse(match[2] + ' UTC') / 1000);
+    }
+    return times;
+  };
+}
+
+const observations = new AsyncLocalStorage();
+const readStarts = processStartReader();
+const psStartTimes = batchProcessStarts((pids) => {
+  const metrics = observations.getStore()?.metrics;
+  return metrics ? metrics.measure('snapshotPs', () => readStarts(pids)) : readStarts(pids);
 });
+
+// A catalog may inspect the same process before and after opening a transcript,
+// then again for status. Bind its wall-clock identity to Linux start ticks once.
+// Every subsequent check still reads the kernel, including after a PID reuse.
+export function observeCatalogProcesses(load, metrics) {
+  const bound = process.platform === 'linux' ? new Map() : undefined;
+  return observations.run({ bound, metrics }, load);
+}
 
 const usesProcClock = (identity) => process.platform === 'android' || Object.hasOwn(identity, 'proc_start_ticks');
 const identityStart = (identity) => Object.hasOwn(identity, 'proc_start_ticks') ? identity.proc_start_ticks : identity.started_at_ticks;
@@ -66,13 +92,27 @@ export function sameProcessFingerprint(first, second) {
 }
 
 export async function matchingProcesses(identities) {
-  const proc = new Set();
-  const ps = new Set();
+  const bound = observations.getStore()?.bound;
   const valid = identities.filter((identity) => Number.isSafeInteger(identity?.pid) && identity.pid > 0
     && validStart(identityStart(identity)));
-  for (const identity of valid) (usesProcClock(identity) ? proc : ps).add(identity.pid);
-  const [procTimes, psTimes] = await Promise.all([procStartTimes([...proc]), psStartTimes([...ps])]);
-  return new Set(valid.filter((identity) => (usesProcClock(identity) ? procTimes : psTimes).get(identity.pid) === identityStart(identity)));
+  const native = valid.filter(usesProcClock);
+  const wall = valid.filter((identity) => !usesProcClock(identity));
+  const key = (identity) => identity.pid + '/' + identity.started_at_ticks;
+  const pending = wall.filter((identity) => !bound?.has(key(identity)));
+  const pids = (items) => [...new Set(items.map((identity) => identity.pid))];
+  // Read the ticks before checking lstart so a replacement cannot inherit
+  // the earlier ps observation. Never fall back on a tick mismatch.
+  const ticks = await procStartTimes(pids(bound ? valid : native));
+  const starts = await psStartTimes(pids(pending));
+  const live = new Set(native.filter((identity) => ticks.get(identity.pid) === identityStart(identity)));
+  for (const identity of wall) {
+    const observed = ticks.get(identity.pid);
+    const expected = bound?.get(key(identity));
+    if (expected !== undefined ? expected !== observed : starts.get(identity.pid) !== identity.started_at_ticks) continue;
+    if (bound && observed !== undefined) bound.set(key(identity), observed);
+    live.add(identity);
+  }
+  return live;
 }
 
 export async function sameProcess(identity) {

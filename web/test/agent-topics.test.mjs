@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AgentTopics, topicKey } from '../agent-topics.mjs';
+import { AgentTopics, folderForGoal, organize, topicKey } from '../agent-topics.mjs';
 
 test('goals belong to a node and thread, survive process titles, and follow a new assignment', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-topics-'));
@@ -21,6 +21,7 @@ test('goals belong to a node and thread, survive process titles, and follow a ne
   assert.equal(local.pinnedAgents[0].title, local.agents[0].title);
   assert.notEqual(other.agents[0].title, local.agents[0].title);
   const sidebar = async () => JSON.parse(await readFile(join(dir, 'sidebar-topics.json'), 'utf8'));
+  assert.deepEqual((await sidebar()).a.menu, ["organize"]);
   assert.deepEqual((await sidebar()).a.tags, local.agents[0].organization.tags);
   assert.equal((await sidebar()).a.title, local.agents[0].title);
   assert.equal(a.title, '运行单测');
@@ -45,8 +46,8 @@ test('goals belong to a node and thread, survive process titles, and follow a ne
 test('tmux subtitles and web metadata share a single ordered projection', async () => {
   const { terminalSubtitle } = await import('../public/agent-subtitle.js');
   assert.equal(terminalSubtitle({ primary: 8, tasks: [8, 11], group: '工作台', tags: ['工作台', 'Web', 'Web'] }),
-    '#8 +1 · 📁 工作台 · [Web]');
-  assert.equal(terminalSubtitle({ group: '工作台', tags: [] }), '📁 工作台');
+    '#8 +1 ·  工作台 · Web');
+  assert.equal(terminalSubtitle({ group: '工作台', tags: [] }), ' 工作台');
 });
 
 test('folder changes use the live node and pane, tags never move windows and reset restores placement', async (t) => {
@@ -108,4 +109,18 @@ test('pin drop preserves metadata and a later assignment cannot replace a manual
   await assert.rejects(organizer.save({ ...reset, confirmAutomatic: JSON.stringify(['Design', '工作台']) }, move));
   await organizer.save({ ...reset, confirmAutomatic: JSON.stringify(['Design', 'AutoFix']) }, move);
   assert.equal((await view()).group, 'AutoFix');
+});
+
+test('launch and sidebar use the business goal without treating the CLI or waiting prompt as a folder', () => {
+  for (const [title, expected] of [
+    ['等待 Workbench 正式派卡，检查 VNC 连接', '桌面控制'],
+    ['用 AGY 检查资源机状态', '资源运维'],
+    ['修复工作台侧栏的 AGY 状态', '工作台'],
+    ['等待工作台派单', '其他任务'],
+  ]) {
+    assert.equal(folderForGoal(title), expected);
+    const info = organize({}, [{ id: 1, title, state: 'todo' }], {});
+    assert.equal(info.group, expected);
+    if (title.includes('AGY')) assert.ok(info.tags.includes('AGY'));
+  }
 });

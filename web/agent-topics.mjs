@@ -1,13 +1,14 @@
+import { sidebarMenu } from './public/menu-order.js';
 import { terminalSubtitle } from './public/agent-subtitle.js';
 import { Queries } from './queries.mjs';
-import { boardVersion, boardCards } from './state-db.mjs';
+import { boardVersion, boardCards, sidebarVersion } from './state-db.mjs';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Failure, hash, readJson, writeJson } from './state.mjs';
 
 // Use the same subject order for initial placement and display.
 const subjects = [
-  ['工作台', /workbench|工作台|侧栏|sidebar|tmux|切换会话|AGY|多 CLI/i],
+  ['工作台', /workbench|工作台|侧栏|sidebar|tmux|切换会话|多 CLI/i],
   ['AutoRun', /autorun|自动运行/i], ['AutoFix', /autofix|自动修复/i],
   ['桌面控制', /computer use|桌面控制|X11|VNC/i],
   ['工作流与知识', /workflow|工作流|知识库|任务群|code review/i],
@@ -18,8 +19,14 @@ const subjects = [
 const facets = [['性能', /性能|延迟|卡顿|快照/], ['复核', /复核|复评|评审|review/i], ['验收', /验收|E2E/i],
   ['移动端', /移动端|手机|Android|iOS/i], ['派单', /派单|调度/], ['会话', /会话|session/i], ['终端', /终端|terminal/i],
   ...['Codex', 'AGY', 'CLI', 'CloudIDE', 'Windows', 'Mac', 'Worker'].map((tag) => [tag, new RegExp(tag, 'i')])];
+// A launcher or a delivery instruction is not a task subject. Keep CLI
+// names as facets, and use the same matching rules before and after launch.
+function matchingSubjects(text) {
+  const objective = text.replace(/等待\s*(?:Workbench|工作台)\s*(?:正式)?(?:派卡|派单|分配任务)/gi, '');
+  return subjects.filter(([, re]) => re.test(objective)).map(([name]) => name);
+}
 export function folderForGoal(goal) {
-  return subjects.find(([, re]) => re.test(goal))?.[0] || '其他任务';
+  return matchingSubjects(goal)[0] || '其他任务';
 }
 const generic = /^(?:[[]Workbench|[<{]|Report assignment|Acknowledge|Prepare direction report|Handle (?:Workbench|lifecycle|coding CLI)|Accept coding CLI|Await guidance|Direction Expert|Owner$|Executor$|Codex$|Antigravity$|Previous Agent|__workbench_switch_|[a-f0-9-]{20,}$|(?:等待|准备)(?:接收)?任务|处理 Workbench|确认工作台会话就绪|(?:运行|执行|重跑|跑完|补充)(?:单测|测试|构建|回归)|(?:检查|查看|读取)(?:日志|进度|状态|代码)|更新进度|提交代码|汇报进度)/i;
 function useful(text) {
@@ -40,7 +47,7 @@ export function organize(agent, cards, topics, seed, anchor) {
   const title = agent.manualTitle || goal || useful(agent.session) || agent.kind || 'Agent';
   const text = [title, ...selected.map((t) => t.title)].join(' ');
   const labels = selected.flatMap(({ id }) => topics[id] || []);
-  const matching = subjects.filter(([, re]) => re.test(text)).map(([name]) => name);
+  const matching = matchingSubjects(text);
   const group = subjects.find(([name]) => labels.includes(name))?.[0] || (curated && seed.group)
     || matching[0] || folderForGoal(agent.pane?.folder ? '' : agent.session || '');
   const tags = [...new Set([group, ...labels, ...(curated ? seed.tags : []), ...matching,
@@ -54,6 +61,7 @@ export function organize(agent, cards, topics, seed, anchor) {
 export class AgentTopics {
   queries = new Queries();
   #sidebar;
+  #sidebarRevision;
   constructor(directory, board) {
     this.board = board;
     this.path = join(directory, 'agent-goals.json');
@@ -133,7 +141,7 @@ export class AgentTopics {
   }
   async #refresh() {
     const [tasks, topics] = ['tasks.json', 'topics.json'].map((name) => join(this.board, name));
-    const revision = boardVersion(this.board, ['tasks', 'topics']);
+    const revision = boardVersion(this.board, ['tasks', 'topics', 'continuity']);
     const stats = revision ? null : await Promise.all([tasks, topics].map((path) => stat(path).catch((e) => {
       if (e.code !== 'ENOENT') throw e;
     })));
@@ -150,11 +158,12 @@ export class AgentTopics {
         index.get(key).push({ id, title, state });
       }
       for (const cards of index.values()) cards.sort((a, b) => priority.indexOf(a.state) - priority.indexOf(b.state) || b.id - a.id);
-      return { index, labels };
+      const continuity = revision ? readJson(join(this.board, 'agent-continuity.json'), {}) : {};
+      return { index, labels, continuity };
     }, version);
   }
   async apply(nodes) {
-    const { index, labels } = await this.#refresh();
+    const { index, labels, continuity } = await this.#refresh();
     let changed = false;
     const visible = new Set();
     const placements = new Map();
@@ -166,7 +175,8 @@ export class AgentTopics {
       const decorate = (agent, live) => {
         if (assistants.has(agent.id) || agent.kind === 'shell') return agent;
         const key = topicKey(node.id, agent);
-        const seed = this.seeds[key];
+        const prior = node.id === 'local' && continuity[agent.taskThread || agent.thread];
+        const seed = prior || this.seeds[key];
         const cards = index.get(key) || [];
         const goal = useful(agent.title);
         if (!seed && !cards.length && !this.goals[key] && !agent.manualTitle && !agent.terminatedAt
@@ -180,7 +190,8 @@ export class AgentTopics {
           organization.group = agent.pane.folder;
           organization.tags = [...new Set([organization.group, ...organization.tags])];
         }
-        organization.key = hash(key);
+        if (prior?.replaces) organization.replaces = prior.replaces;
+        organization.key = hash(prior ? topicKey(node.id, { thread: prior.original }) : key);
         if (live || !automaticGroups.has(organization.key)) automaticGroups.set(organization.key, automatic);
         if (agent.pane?.key && !agent.exited && !agent.terminatedAt && !agent.stale
             && live && !organization.history) {
@@ -209,19 +220,25 @@ export class AgentTopics {
     // Publish only the local display projection. Never let a remote node or
     // a terminated instance overwrite a live tmux Agent with the same ID.
     const local = result.find((node) => node.id === 'local');
-    if (local && local.state !== 'offline') {
+    if (local && local.state !== 'offline' && local.snapshotAvailable !== false && !local.catalogStale) {
       const index = new Map();
       for (const agent of [...local.agents || [], ...local.pinnedAgents || []]) {
         if (!agent.organization || agent.exited || agent.terminatedAt) continue;
         const { title, group, tags, history } = agent.organization;
-        index.set(agent.id, { title, group, tags, history, subtitle: terminalSubtitle(agent.organization) });
+        if (index.has(agent.id)) continue;
+        index.set(agent.id, { title, group, tags, history, menu: sidebarMenu(agent, local), subtitle: terminalSubtitle(agent.organization) });
       }
       const projection = Object.fromEntries([...index].sort(([a], [b]) => a.localeCompare(b)));
       const signature = JSON.stringify(projection);
-      if (signature !== this.#sidebar) {
+      // Partial catalogs can be empty during a refresh. A stale entry is
+      // harmless: the terminal only consults IDs in its live inventory.
+      if (index.size) {
         try {
-          writeJson(join(this.board, 'sidebar-topics.json'), projection);
-          this.#sidebar = signature;
+          if (signature !== this.#sidebar || sidebarVersion(this.board) !== this.#sidebarRevision) {
+            writeJson(join(this.board, 'sidebar-topics.json'), projection);
+            this.#sidebarRevision = sidebarVersion(this.board);
+            this.#sidebar = signature;
+          }
         } catch { /* A read-only board can still serve the Web view. */ }
       }
     }

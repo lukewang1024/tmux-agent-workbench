@@ -108,8 +108,8 @@ impl Tool {
         !matches!(self, Self::Dsh | Self::Antigravity) || executable("node")
     }
 
-    fn supports_yolo(self) -> bool {
-        matches!(self, Self::Codex | Self::Traex | Self::Antigravity)
+    fn supports_permission(self) -> bool {
+        !crate::direction::cli_defaults::modes(self.name()).is_empty()
     }
 
     fn team(self) -> bool {
@@ -311,6 +311,9 @@ impl LaunchMode {
                 r#"approvals_reviewer="user""#,
             ],
             (Tool::Codex, Self::Auto) => &["--approve-for-me"],
+            (Tool::Claude, Self::Ask) => &["--permission-mode", "manual"],
+            (Tool::Claude, Self::Auto) => &["--permission-mode", "auto"],
+            (Tool::Opencode, Self::Auto) => &["--auto"],
             (Tool::Traex, Self::Ask) => &["--permission-mode", "default"],
             (Tool::Traex, Self::Auto) => &["--permission-mode", "auto"],
             (Tool::Antigravity, Self::Ask) => &["--settings", r#"{"agentMode":"default"}"#],
@@ -329,6 +332,13 @@ impl MenuOptions {
         }
     }
     fn next_permission(&self) -> LaunchMode {
+        if self.tool == Tool::Opencode {
+            return if self.mode() == LaunchMode::Auto {
+                LaunchMode::Default
+            } else {
+                LaunchMode::Auto
+            };
+        }
         match self.mode() {
             LaunchMode::Yolo => LaunchMode::Auto,
             LaunchMode::Auto => LaunchMode::Ask,
@@ -339,9 +349,11 @@ impl MenuOptions {
 
     pub fn apply_launch_default(&mut self) {
         // Menu callbacks carry a guard and the user's current selection.
-        if self.guard.is_none() && self.view == View::Configure && self.tool.supports_yolo() {
+        if self.guard.is_none() && self.view == View::Configure && self.tool.supports_permission() {
             if !self.yolo {
-                let mode = self.permission.unwrap_or_else(default_permission);
+                let mode = self
+                    .permission
+                    .unwrap_or_else(|| default_permission(self.tool));
                 self.yolo = mode == LaunchMode::Yolo;
                 self.permission = mode.extra();
             }
@@ -410,7 +422,7 @@ impl MenuOptions {
                 route.push_str(" --no-fast");
             }
         }
-        if self.tool.supports_yolo() && self.yolo {
+        if self.tool.supports_permission() && self.yolo {
             route.push_str(" --yolo");
         } else if let Some(mode) = self.permission {
             route.push_str(&format!(
@@ -560,13 +572,13 @@ impl LaunchSettings {
     }
 
     fn resolve_permission(&mut self) {
-        if !self.tool.supports_yolo() {
+        if !self.tool.supports_permission() {
             return;
         }
         let mode = self.permission.unwrap_or_else(|| match self.yolo {
             Some(true) => LaunchMode::Yolo,
             Some(false) => LaunchMode::Default,
-            None => default_permission(),
+            None => default_permission(self.tool),
         });
         self.yolo = Some(mode == LaunchMode::Yolo);
         self.permission = mode.extra();
@@ -592,7 +604,7 @@ impl LaunchSettings {
             } else {
                 None
             },
-            yolo: options.tool.supports_yolo().then_some(options.yolo),
+            yolo: options.tool.supports_permission().then_some(options.yolo),
             permission: options.permission,
             panes: options.preset.is_team() && options.panes,
             show_model_status: options.launch_target == LaunchTarget::Executor
@@ -658,8 +670,8 @@ impl LaunchSettings {
                 }
                 let mut settings = serde_json::from_slice::<Self>(&bytes)?.for_new_launch();
                 // Reuse model choices, not a previous launch's permission override.
-                if settings.tool.supports_yolo() {
-                    let mode = default_permission();
+                if settings.tool.supports_permission() {
+                    let mode = default_permission(settings.tool);
                     settings.yolo = Some(mode == LaunchMode::Yolo);
                     settings.permission = mode.extra();
                 }
@@ -890,7 +902,7 @@ impl LaunchSettings {
         }
         if self.yolo == Some(true)
             && !matches!(self.tool, Tool::Codex | Tool::Traex | Tool::Antigravity)
-            && !(self.switch_launch && self.tool == Tool::Claude)
+            && self.tool != Tool::Claude
         {
             return Err("The selected CLI does not support the YOLO launch setting".into());
         }
@@ -904,7 +916,14 @@ impl LaunchSettings {
         }
         let mut args = vec![self.tool.executable().into()];
         let resume = uuid::Uuid::parse_str(thread).is_ok();
-        if matches!(self.tool, Tool::Codex | Tool::Traex) && !self.switch_launch {
+        if self.tool == Tool::Claude && !self.switch_launch && self.yolo == Some(true) {
+            args.push("--dangerously-skip-permissions".into());
+        }
+        if matches!(
+            self.tool,
+            Tool::Codex | Tool::Traex | Tool::Claude | Tool::Opencode
+        ) && !self.switch_launch
+        {
             args.extend(
                 options
                     .mode()
@@ -1298,7 +1317,7 @@ impl LaunchSettings {
     }
 
     pub(crate) fn managed_default() -> Self {
-        let mode = default_permission();
+        let mode = default_permission(Tool::Codex);
         Self {
             yolo: Some(mode == LaunchMode::Yolo),
             permission: mode.extra(),
@@ -1314,12 +1333,14 @@ impl LaunchSettings {
     }
 
     pub fn new_direction_cli(tool: Tool) -> Self {
-        let mode = default_permission();
+        let mode = default_permission(tool);
         Self {
             tool,
-            yolo: tool.supports_yolo().then_some(mode == LaunchMode::Yolo),
+            yolo: tool
+                .supports_permission()
+                .then_some(mode == LaunchMode::Yolo),
             permission: tool
-                .supports_yolo()
+                .supports_permission()
                 .then_some(mode)
                 .and_then(LaunchMode::extra),
             ..Self::default()
@@ -1357,14 +1378,23 @@ impl LaunchSettings {
         self
     }
 
+    pub(crate) fn dispatch_model_args(&self) -> std::result::Result<Vec<String>, String> {
+        let options = self.options(&MenuOptions::default());
+        let mut args = configured_model_args(&options).map_err(|e| e.to_string())?;
+        if self.tool == Tool::Codex {
+            args.extend(codex_speed_config(&options));
+        }
+        Ok(args)
+    }
+
     pub(crate) fn for_dispatch(
         profile: &crate::kanban::routing::Profile,
         tier: crate::kanban::DispatchTier,
     ) -> std::result::Result<Self, String> {
-        let mode = default_permission();
         let tool = launch_tools()
             .find(|tool| tool.name() == profile.cli)
             .ok_or_else(|| format!("Unknown Agent CLI {}. Choose a native CLI.", profile.cli))?;
+        let mode = default_permission(tool);
         if tool != Tool::Codex {
             if !profile.speed.is_empty() {
                 return Err("The selected Agent CLI does not support Codex speed settings.".into());
@@ -1373,9 +1403,11 @@ impl LaunchSettings {
                 tool,
                 model: (!profile.model.is_empty()).then(|| profile.model.clone()),
                 effort: (!profile.effort.is_empty()).then(|| profile.effort.clone()),
-                yolo: tool.supports_yolo().then_some(mode == LaunchMode::Yolo),
+                yolo: tool
+                    .supports_permission()
+                    .then_some(mode == LaunchMode::Yolo),
                 permission: tool
-                    .supports_yolo()
+                    .supports_permission()
                     .then_some(mode)
                     .and_then(LaunchMode::extra),
                 dispatch_tier: Some(tier),
@@ -2992,7 +3024,7 @@ fn actions(
                         },
                     ));
                 }
-            } else if options.tool.supports_yolo() {
+            } else if options.tool.supports_permission() {
                 actions.push(nav(
                     "permission:toggle",
                     &format!(
@@ -4068,10 +4100,13 @@ fn launch_argv_with_agent_team(
                 .iter()
                 .map(|s| s.to_string()),
         );
-        if options.yolo && options.tool.supports_yolo() {
+        if options.yolo
+            && crate::direction::cli_defaults::modes(options.tool.name())
+                .contains(&LaunchMode::Yolo)
+        {
             args.push(
                 match options.tool {
-                    Tool::Antigravity => "--dangerously-skip-permissions",
+                    Tool::Antigravity | Tool::Claude => "--dangerously-skip-permissions",
                     Tool::Traex => "--dangerously-bypass-approvals-and-sandbox",
                     _ => "--yolo",
                 }
@@ -4120,9 +4155,9 @@ fn launch_argv_with_agent_team(
             args.push("--tmux".into());
         }
     }
-    if matches!(options.tool, Tool::Codex | Tool::Traex) && options.yolo {
+    if matches!(options.tool, Tool::Codex | Tool::Traex | Tool::Claude) && options.yolo {
         args.push("--yolo".into());
-    } else if options.tool.supports_yolo() && options.permission.is_some() {
+    } else if options.tool.supports_permission() && options.permission.is_some() {
         args.push("--no-yolo".into());
         args.extend(
             options
@@ -4159,18 +4194,18 @@ fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
                 .then(|| saved.options(&MenuOptions::default())),
         );
     }
-    let mode = default_permission();
-    Ok(launch_tools()
-        .find(|tool| tool.available())
-        .map(|tool| MenuOptions {
+    Ok(launch_tools().find(|tool| tool.available()).map(|tool| {
+        let mode = default_permission(tool);
+        MenuOptions {
             tool,
-            yolo: tool.supports_yolo() && mode == LaunchMode::Yolo,
+            yolo: tool.supports_permission() && mode == LaunchMode::Yolo,
             permission: tool
-                .supports_yolo()
+                .supports_permission()
                 .then_some(mode)
                 .and_then(LaunchMode::extra),
             ..MenuOptions::default()
-        }))
+        }
+    }))
 }
 
 const TOOL_CHOICES: [(Tool, char); 7] = [
@@ -4188,10 +4223,10 @@ pub(crate) fn launch_tools() -> impl Iterator<Item = Tool> {
 }
 
 fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, options: &MenuOptions) {
-    let mode = default_permission();
     let managed = options.launch_target != LaunchTarget::Agent;
     let mut found = false;
     for (tool, key) in TOOL_CHOICES {
+        let mode = default_permission(tool);
         if (!managed || tool.supports_direction()) && tool.available() {
             found = true;
             let label = if managed {
@@ -4204,9 +4239,9 @@ fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, opti
             } else {
                 MenuOptions {
                     tool,
-                    yolo: tool.supports_yolo() && mode == LaunchMode::Yolo,
+                    yolo: tool.supports_permission() && mode == LaunchMode::Yolo,
                     permission: tool
-                        .supports_yolo()
+                        .supports_permission()
                         .then_some(mode)
                         .and_then(LaunchMode::extra),
                     no_fast: !managed && options.no_fast,
@@ -4243,10 +4278,11 @@ pub(crate) fn direction_launch_available() -> bool {
 }
 
 pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
-    let mode = default_permission();
+    let resolve = crate::direction::cli_defaults::permission_resolver(Some(paths));
     let providers: Vec<_> = launch_tools()
         .filter(|tool| tool.available())
         .map(|tool| {
+            let mode = resolve(tool);
             let mut provider = serde_json::json!({
                 "id": tool,
                 "name": tool.label(),
@@ -4257,7 +4293,9 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
                 "team": Preset::Team.available(tool),
                 "scenes": Scene::choices(tool).iter().map(|(scene, _)| scene).collect::<Vec<_>>(),
             });
-            if tool.supports_yolo() {
+            if tool.supports_permission() {
+                provider["permissionModes"] =
+                    serde_json::json!(crate::direction::cli_defaults::modes(tool.name()));
                 provider["defaultYolo"] = (mode == LaunchMode::Yolo).into();
                 provider["defaultPermission"] = serde_json::json!(mode);
             }
@@ -5398,9 +5436,13 @@ mod tests {
             (Tool::Codex, "--yolo"),
             (Tool::Traex, "--dangerously-bypass-approvals-and-sandbox"),
             (Tool::Antigravity, "--dangerously-skip-permissions"),
+            (Tool::Claude, "--dangerously-skip-permissions"),
         ] {
             let profile = LaunchSettings::new_direction_cli(tool);
-            assert_eq!(profile.yolo, Some(default_permission() == LaunchMode::Yolo));
+            assert_eq!(
+                profile.yolo,
+                Some(default_permission(tool) == LaunchMode::Yolo)
+            );
             for allowed in [true, false] {
                 let mut launch = profile.clone();
                 launch.yolo = Some(allowed);
@@ -5542,24 +5584,22 @@ mod tests {
                 let saved = LaunchSettings::load_with_agent_team(&paths, target, || false)
                     .unwrap()
                     .unwrap();
-                assert_eq!(
-                    saved,
-                    LaunchSettings {
-                        tool: native,
-                        ..LaunchSettings::default()
-                    }
-                );
+                assert_eq!(saved, LaunchSettings::new_direction_cli(native));
                 let options = saved.options(&MenuOptions::default());
                 assert_eq!(
                     launch_argv_with_agent_team(&options, || false).unwrap(),
-                    [native.name()]
+                    launch_argv_with_agent_team(
+                        &LaunchSettings::new_direction_cli(native).options(&MenuOptions::default()),
+                        || false
+                    )
+                    .unwrap()
                 );
             }
         }
     }
 
     #[test]
-    fn other_tools_keep_automatic_approval_and_traex_supports_yolo() {
+    fn team_permissions_respect_native_cli_capabilities() {
         for tool in [Tool::Claude, Tool::Traex, Tool::Opencode] {
             for preset in [Preset::Single, Preset::Team] {
                 for panes in [false, true] {
@@ -5573,6 +5613,10 @@ mod tests {
                     })
                     .unwrap();
                     assert_eq!(args.contains(&"--tmux".into()), panes && preset.is_team());
+                    if tool == Tool::Claude {
+                        assert!(args.contains(&"--yolo".into()));
+                        continue;
+                    }
                     if tool == Tool::Traex {
                         if preset.is_team() {
                             assert!(args.contains(&"--yolo".into()));

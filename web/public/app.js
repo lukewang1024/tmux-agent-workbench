@@ -3,7 +3,7 @@ import { HistoryReplay } from './history-replay.js?v=WORKBENCH_CACHE_VERSION';
 import { refreshScheduler, ViewCache, deadline } from './refresh.js?v=WORKBENCH_CACHE_VERSION';
 import { agentSections, editAgentSection } from './agent-sections.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChangelog } from './changelog.js?v=WORKBENCH_CACHE_VERSION';
-import { menuAction, orderMenuActions } from './menu-order.js?v=WORKBENCH_CACHE_VERSION';
+import { menuAction, orderMenuActions, peerProfiles, peerHandoffText, canSwitchPeer, hasCliControls } from './menu-order.js?v=WORKBENCH_CACHE_VERSION';
 import { chatMath } from './chat-math.js?v=WORKBENCH_CACHE_VERSION';
 import { codexGoalMatches } from './codex-dialog-match.js?v=WORKBENCH_CACHE_VERSION';
 import { chatQR, renderChatMarkdown } from './chat-qr.js?v=WORKBENCH_CACHE_VERSION';
@@ -13,7 +13,7 @@ import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_
 import { AgentRole, DirectionMemberKind, LaunchRole, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
-import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { preserveRecordListFocus, recordListItem, recordStateCounts } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQuestion } from './chat-question.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
@@ -52,7 +52,7 @@ import { completionFromHash, findCompletionAgent } from './push-route.js?v=WORKB
 import { mountPushSettings } from './push-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountBrandingSettings } from './branding-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
-import { mountMachineCliDefaults } from './machine-cli-defaults.js?v=WORKBENCH_CACHE_VERSION';
+import { mountDispatchModels } from './dispatch-models.js?v=WORKBENCH_CACHE_VERSION';
 import { mountUsageSettings } from './usage-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer, observeManualScroll } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
@@ -128,12 +128,24 @@ let revealKey = '';
 let filterException = '';
 function clearAgentReveal() { revealKey = filterException = ''; }
 const sidebarSections = agentSections({
-  t, root: agentGroups, onFilter: clearAgentReveal, paint: paintCollection, canWrite: () => canWrite(), mountSectionMenu,
+  t, root: agentGroups, onFilter: clearAgentReveal, paint: paintCollection, canWrite: () => canWrite(), mountSectionMenu, sectionStates,
 });
-function mountSectionMenu(row, controls, header, name, isolate, ended) {
+function sectionStates(items) {
+  const counts = new Map();
+  for (const { agent, machine } of items) {
+    if (agent.terminatedAt || agent.stale || machineStatus(machine)) continue;
+    counts.set(agent.state, (counts.get(agent.state) || 0) + 1);
+  }
+  const machine = items.every((item) => item.machine === items[0].machine) ? items[0]?.machine : null;
+  return states.filter((state) => state !== 'idle' && counts.has(state)).map((state) => ({
+    state, count: counts.get(state), name: stateNames[state], color: stateToken(state, machine),
+  }));
+}
+function mountSectionMenu(row, controls, header, name, isolate, ended, summary) {
   const menu = itemMenu(row, (anchor, trigger) => {
     const actions = [];
     const run = (action) => { mainSheet.close(); action(); };
+    if (summary.length) actions.push(recordStateCounts(summary, true));
     if (!header.disabled) {
       const expanded = header.getAttribute('aria-expanded') === 'true';
       actions.push(menuChoice('organize', expanded ? 'collapse-diagram' : 'expand-diagram',
@@ -446,8 +458,8 @@ const workspaceDetail = mountWorkspaceDetail(detailElement, { back, close: close
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
 const brandingSettings = mountBrandingSettings(settingsDialog, { api, t, canEdit: () => accessRole === 'owner' });
-const machineCliDefaults = mountMachineCliDefaults(byId('machine-cli-defaults-section'), {
-  api, t, setPicker, machines: () => machines, canEdit: () => accessRole === 'owner',
+const dispatchModels = mountDispatchModels(byId('dispatch-models-section'), {
+  api, t, setPicker, showSheet, closeSheet, toast, machines: () => machines, canEdit: () => accessRole === 'owner',
 });
 const usageSettings = mountUsageSettings(settingsDialog, {
   api, t, language, canRead: () => signedIn && localAccess, canWrite: () => localAccess && canWrite(),
@@ -541,7 +553,7 @@ const appSettings = mountSettings(settingsDialog, {
   },
   onOpen() {
     configureSettings();
-    machineCliDefaults.refresh();
+    dispatchModels.refresh();
     brandingSettings.refresh();
     usageSettings.open();
     if (!byId('settings-account').hidden && accessRole === 'owner') loadKeys();
@@ -1433,6 +1445,23 @@ function paintWorkspace({ revealDirection = false } = {}) {
     current = machines.flatMap((machine) => workspaceRecords(machine, route).map((item) => withMachine(item, machine)))
       .find((item) => recordKey(item) === selected);
   }
+  // Follow only an acknowledged replacement of this exact Agent and pane.
+  // Never carry a composer draft or terminal input lease into another CLI.
+  let replaced = false;
+  if (route === 'agents' && selected && (!current || current.exited || current.terminatedAt)) {
+    const successor = machines.flatMap((machine) => (machine.agents || []).filter((agent) =>
+      !agent.exited && !agent.stale && agent.pane && agent.organization?.replaces
+      && machine.id + '/' + agent.organization.replaces === selected).map((agent) => withMachine(agent, machine)));
+    if (successor.length === 1) {
+      if (active?.pane?.handoff && recordKey(active) === selected) {
+        chatState.saveDraft(codingAgentHandoffKey(chatTarget(active)) + '/peer', '');
+      }
+      current = successor[0];
+      selection.set(route, recordKey(current));
+      replaced = true;
+      revealDirection = true;
+    }
+  }
   const inbox = route === 'agents' && selected === undefined ? defaultInbox(visibleMachines) : null;
   active = selected === null || (route === 'sessions' && !opened) ? null : current || inbox;
   activeKey = recordKey(active);
@@ -1452,7 +1481,8 @@ function paintWorkspace({ revealDirection = false } = {}) {
   workspaceLayout.refresh();
   paintCollection();
   paintDetail();
-  if (inbox) writeHistoryView('replaceState', { ...currentHistoryView(), ...historyView(Boolean(currentHistoryView()?.up)) });
+  if (replaced) toast(t('peerDone'));
+  if (inbox || replaced) writeHistoryView('replaceState', { ...currentHistoryView(), ...historyView(Boolean(currentHistoryView()?.up)) });
 }
 
 function paintStateFilters() {
@@ -2465,8 +2495,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger,
   const session = item.sessionRecord;
   const title = item.organization?.title || item.manualTitle || (item.worker?.direction ? item.worker.title : item.worker?.name || item.title);
   const actions = [];
-  if (item.chat && !session && !item.terminatedAt && !item.exited && !item.stale && item.pane?.key
-      && machine.state === 'online' && accessRole === 'owner' && item.chatFeatures?.cliLifecycle) {
+  if (!session && machine.state === 'online' && accessRole === 'owner' && hasCliControls(item)) {
     actions.push(menuChoice('access', 'settings', t('cliControls'), agentKindName(item.kind), () => showCliPanel(item, trigger)));
   }
   if (!session && !item.terminatedAt && !item.exited && item.direction && agentRole(item)) {
@@ -2546,7 +2575,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger,
       const agentTerminal = item.kind !== 'shell';
       const terminal = menuChoice(agentTerminal ? 'agentTerminal' : 'access', 'terminal',
         t(agentTerminal ? 'agentTerminal' : 'openTerminal'), '', () =>
-        openPaneTerminal(machine.id, item.pane, { takeInput: item.state === 'blocked', title, trigger, agentTerminal }));
+        openPaneTerminal(machine.id, item.pane, { takeInput: agentTerminal || item.state === 'blocked', title, trigger, agentTerminal }));
       terminal.disabled = disconnected || machine.state !== 'online';
       actions.push(terminal);
     }
@@ -2574,10 +2603,11 @@ function showRecordMenu(item, machine, pinned, anchor, trigger,
   }
   let closeAgent;
   if (canWrite() && !session && item.pane && item.kind !== 'shell') {
-    if (listMenu && accessRole === 'owner' && !item.exited && !item.stale && !item.pane.teamPane
-        && !item.pane.directionSubowner && item.direction && agentProvider(item.kind)) {
-      const switchAgent = menuChoice('organize', 'sessions', t('codingAgentSwitch'), '',
-        () => showCodingAgentSwitch(item, machine, trigger));
+    const peer = canSwitchPeer(item);
+    if ((peer || (listMenu && item.direction)) && accessRole === 'owner' && !item.exited && !item.stale && !item.pane.teamPane
+        && !item.pane.directionSubowner && agentProvider(item.kind)) {
+      const switchAgent = menuChoice('organize', 'sessions', t(peer && item.pane.handoff ? 'peerProgress' : 'codingAgentSwitch'), '',
+        () => (peer ? showPeerHandoff : showCodingAgentSwitch)(item, machine, trigger));
       switchAgent.disabled = disconnected || machine.state !== 'online';
       actions.push(switchAgent);
     }
@@ -2606,6 +2636,140 @@ function showRecordMenu(item, machine, pinned, anchor, trigger,
   if (dismissRecords) actions.push(dismissRecords);
   if (closeAgent) actions.push(closeAgent);
   if (actions.length) actionSheet(title, actions, anchor, trigger);
+}
+
+function controlPeer(item, action, profile, requestId = crypto.randomUUID()) {
+  return api('/api/peer-handoff', 'POST', { ...chatTarget(item), action, profile, requestId,
+    expected: item.pane.handoff?.marker || '' });
+}
+
+function paintPeerProgress() {
+  const panel = byId('peer-progress');
+  const item = active;
+  const state = route === 'agents' && item?.pane?.handoff;
+  panel.hidden = !state || accessRole !== 'owner' || item.exited;
+  if (panel.hidden) {
+    if (!panel.firstChild) return;
+    panel.replaceChildren();
+    delete panel.dataset.signature;
+    return;
+  }
+  const machine = machines.find((m) => m.id === item.node);
+  const other = state.target && machine?.agents?.find((a) => !a.exited && a.pane?.pane === state.target);
+  const disabled = !canWrite() || item.stale || machine?.state !== 'online';
+  const signature = [item.node, item.pane.key, state.marker, other?.id, disabled].join('/');
+  if (panel.dataset.signature === signature) return;
+  panel.dataset.signature = signature;
+  const { phase, profile } = state;
+  const cli = peerProfiles.find((option) => option.value === profile)?.label || profile;
+  const step = { requested: 1, starting: 2, awaiting: 3, countdown: 4, committing: 4, blocked: 4, failed: 2 }[phase];
+  const info = make('div');
+  info.append(make('strong', '', t('peerStep', { cli, step })),
+    make('div', '', t('peerPhase_' + phase, { pane: state.target,
+      time: new Date(state.time * 1000).toLocaleTimeString() })));
+  info.setAttribute('role', 'status');
+  panel.replaceChildren(info);
+  if (phase === 'countdown') {
+    const timer = make('span');
+    timer.setAttribute('role', 'timer');
+    panel.append(timer);
+    const tick = () => {
+      if (!timer.isConnected || panel.hidden) return;
+      const seconds = Math.ceil((state.time * 1000 - Date.now()) / 1000);
+      timer.textContent = seconds > 0 ? t('peerSeconds', { seconds }) : '';
+      if (seconds > 0) setTimeout(tick, 1000);
+    };
+    tick();
+  }
+  const add = (label, onClick) => {
+    const button = make('button', 'secondary', t(label));
+    button.type = 'button';
+    button.disabled = disabled;
+    button.addEventListener('click', onClick);
+    panel.append(button);
+    return button;
+  };
+  async function update(action) {
+    const controls = panel.querySelectorAll('button');
+    controls.forEach((button) => { button.disabled = true; });
+    try {
+      await controlPeer(item, action, profile);
+      if (action === 'cancel') toast(t('peerCancelled'));
+    } catch (error) { toast(error.message); }
+    finally {
+      await refresh(true);
+      controls.forEach((button) => { button.disabled = disabled; });
+    }
+  }
+  if (other) add('peerView', () => openRecord(withMachine(other, machine), { focusComposer: false }));
+  if (phase === 'blocked') add('peerRetry', () => update('retry'));
+  if (phase === 'failed' || phase === 'requested') {
+    add('peerRetry', (event) => showPeerHandoff(item, machine, event.currentTarget, true));
+  }
+  if (!['starting', 'committing'].includes(phase)) add('peerCancel', () => update('cancel'));
+}
+
+function showPeerHandoff(item, machine, trigger, retry = false) {
+  if (!retry && item.pane.handoff) {
+    closeSheet();
+    openRecord(item, { focusComposer: false });
+    return;
+  }
+  const target = chatTarget(item);
+  const key = codingAgentHandoffKey(target) + '/peer';
+  const form = make('form', 'workspace-form');
+  const picker = make('button', 'picker-button');
+  const label = make('label', '', t('codingAgentSwitchSummary'));
+  const note = make('textarea', 'scrollable');
+  note.rows = 4;
+  note.maxLength = 2000;
+  note.value = chatState.draft(key);
+  note.addEventListener('input', () => chatState.saveDraft(key, note.value));
+  label.append(note);
+  const feedback = make('p', 'sheet-note');
+  feedback.setAttribute('role', 'status');
+  const apply = make('button', 'primary', t('peerHandoffSubmit'));
+  apply.type = 'submit';
+  let profile = item.pane.handoff?.profile || '';
+  apply.disabled = !profile;
+  setPicker(picker, t('codingAgentSwitchTarget'), peerProfiles, profile, (value) => {
+    profile = value;
+    apply.disabled = !value;
+  }, { selectFirst: false, wrap: true, placeholder: t('codingAgentSwitchTarget') });
+  form.append(make('p', 'sheet-copy', t('peerHandoffHint', { node: machine.name })),
+    picker, label, feedback, sheetActions(apply));
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (apply.disabled || !profile) return;
+    apply.disabled = picker.disabled = note.disabled = true;
+    try {
+      const release = rightPanel.releaseInput(target);
+      if (release && !await release) throw new Error(t('chatTerminalReleaseUnconfirmed'));
+      if (chatState.hasUnsent(unsentKey(item))) throw new Error(t('peerHandoffDraft'));
+      const requestId = crypto.randomUUID();
+      await controlPeer(item, 'prepare', profile, requestId);
+      const text = peerHandoffText(profile, requestId, note.value);
+      await api('/api/prompt', 'POST', { ...target, text, requestId, protocolVersion: 1 });
+      if (form.isConnected) {
+        closeSheet();
+        if (recordKey(item) !== activeKey) openRecord(item, { focusComposer: false });
+      }
+      toast(t('peerHandoffRequested'));
+      await refresh(true);
+    } catch (error) {
+      apply.disabled = picker.disabled = note.disabled = false;
+      feedback.textContent = error.message;
+      if (!form.isConnected) toast(error.message);
+      await refresh(true);
+      const current = machines.find((m) => m.id === item.node)?.agents?.find((a) => a.id === item.id && a.pane?.key === target.pane);
+      if (current?.pane.handoff && form.isConnected) {
+        closeSheet();
+        openRecord(withMachine(current, machine), { focusComposer: false });
+        toast(error.message);
+      }
+    }
+  });
+  showSheet(t('codingAgentSwitch'), [form], { trigger });
 }
 
 async function showCodingAgentSwitch(item, machine, trigger) {
@@ -3144,7 +3308,7 @@ function paintDirectionForest(groups, pins, forest, rackId = 'agents/all', machi
   }
   const rack = pinnedRoots.length ? pinnedRack(rackId, machineName) : null;
   if (rack) {
-    if (!sidebarSections.group || sidebarSections.pinHeader(rack, pinnedRoots.length, onlyUnsent)) {
+    if (!sidebarSections.group || sidebarSections.pinHeader(rack, pinnedRoots, onlyUnsent)) {
       for (const entry of pinnedRoots) append(rack, entry, 0, true);
     }
     pins.append(rack);
@@ -3876,6 +4040,7 @@ function paintInteractiveTerminals() {
 }
 
 function paintDetail() {
+  paintPeerProgress();
   const newChat = syncChatView();
   paintInteractiveTerminals();
   workspaceDetail.show(Boolean(active));
@@ -4147,6 +4312,27 @@ async function changeCodexUpdate(action) {
   }
 }
 
+// The preview and Chat share a pane lease. Only release this page's matching
+// terminal and re-check the live card after the server acknowledges release.
+async function submitChatChoice(view, current, send) {
+  const release = rightPanel.releaseInput(view.target);
+  if (release && !await release) {
+    if (view === chatSession.view) toast(t('chatTerminalReleaseUnconfirmed'));
+    return;
+  }
+  if (!current()) {
+    if (view === chatSession.view) toast(t('pickerChanged'));
+    return;
+  }
+  return send();
+}
+
+function chatChoiceError(error) {
+  if (error.code === 'picker_changed') return t('pickerChanged');
+  if (['terminal_input_busy', 'terminal_input_finishing', 'chat_operation_busy'].includes(error.code)) return error.message;
+  return t('pickerUnknown');
+}
+
 function paintDecision(host, view, card) {
   if (host.dataset.version === card.key && !host.hidden) return true;
   const current = () => view === chatSession.view && view.status?.decision?.key === card.key
@@ -4156,11 +4342,13 @@ function paintDecision(host, view, card) {
     view.decisionBusy = true;
     host.inert = true;
     try {
-      const result = await api('/api/acp-decision', 'POST', { ...view.target, key: card.key, turn: card.turn, ...payload });
+      const result = await submitChatChoice(view, current, () =>
+        api('/api/acp-decision', 'POST', { ...view.target, key: card.key, turn: card.turn, ...payload }));
+      if (result === undefined) return;
       if (!result?.answered) throw new Error();
       if (current()) delete view.status.decision;
     } catch (error) {
-      if (view === chatSession.view) toast(t(error.code === 'picker_changed' ? 'pickerChanged' : 'pickerUnknown'));
+      if (view === chatSession.view) toast(chatChoiceError(error));
     } finally {
       view.decisionBusy = false;
       host.inert = false;
@@ -4186,8 +4374,32 @@ function paintDecision(host, view, card) {
   return true;
 }
 
+// A picker can stay open across many turns of status polling. Refresh an
+// expired ticket before submitting, never replay a write after an error.
+async function postPicker(view, card, action, index) {
+  let live = view.status?.picker;
+  if (live && Math.floor(Date.now() / 15000) !== live.issued) {
+    const settings = await api(pathWith('/api/chat-settings', { ...chatQuery(view.target), summary: '1' }));
+    live = settings.picker;
+  }
+  if (chatSession.view !== view || disconnected || active?.pane.inMode || view.status?.error
+      || view.status?.picker?.key !== card.key || live?.key !== card.key) {
+    throw Object.assign(new Error(t('pickerChanged')), { code: 'picker_changed' });
+  }
+  return api('/api/choose-picker', 'POST', {
+    ...view.target, action, index, key: live.key, issued: live.issued,
+  });
+}
+
+function canComposeDuringQuestion(view) {
+  const card = view.status?.picker;
+  return card && active?.kind === 'codex' && active.thread && accessRole === 'owner'
+    && !view.status.error && !view.pickerBusy && !view.status.decision
+    && (card?.kind === 'choice' && card.canCompose || card?.kind === 'queued-question' && view.status.inputReady);
+}
+
 function pickerBlocksInput(view) {
-  return view.pickerBusy || (view.status?.picker && view.status.picker.kind !== 'queued-question');
+  return view.pickerBusy || (view.status?.picker && view.status.picker.kind !== 'queued-question' && !canComposeDuringQuestion(view));
 }
 
 function paintPicker(view) {
@@ -4213,21 +4425,30 @@ function paintPicker(view) {
   heading.id = 'chat-picker-heading';
   const label = card.options[card.selected];
   const actions = make('div', 'codex-update-actions');
+  const current = () => view === chatSession.view && accessRole === 'owner' && !disconnected
+    && !active?.pane.inMode && !view.status?.error && view.status?.picker?.key === card.key;
   const act = async (action, index) => {
-    if (view !== chatSession.view || view.pickerBusy || accessRole !== 'owner' || disconnected
-        || view.status?.error || view.status?.picker?.key !== card.key) return toast(t('pickerChanged'));
+    if (!current() || view.pickerBusy) return toast(t('pickerChanged'));
     view.pickerBusy = true;
-    paintPicker(view);
+    paintComposer();
     try {
-      const result = await api('/api/choose-picker', 'POST', { ...view.target, action, index, key: card.key, issued: view.status.picker.issued });
-      if (view === chatSession.view && !result.changed) toast(t('pickerUnknown'));
+      const result = await submitChatChoice(view, current, () => postPicker(view, card, action, index));
+      if (result === undefined) return;
+      if (view === chatSession.view) {
+        if (!result.changed) toast(t('pickerUnknown'));
+        else if (action === 'confirm') {
+          toast(t('pickerSubmitted'));
+          void refresh(true);
+        }
+      }
     } catch (error) {
-      if (view === chatSession.view) toast(t(error.code === 'picker_changed' ? 'pickerChanged' : 'pickerUnknown'));
+      if (view === chatSession.view) toast(chatChoiceError(error));
     } finally {
       view.pickerBusy = false;
       if (view === chatSession.view) {
-        delete view.status.picker;
-        paintPicker(view);
+        // Invalidate a pending status read before it can restore a consumed card.
+        if (view.status?.picker?.key === card.key) view.status = { ...view.status, picker: null };
+        paintComposer();
         refreshChatStatus(true);
       }
     }
@@ -4255,7 +4476,9 @@ function paintPicker(view) {
     item.disabled = !writable || index === card.selected;
     return item;
   });
-  if (writable) {
+  if (view.pickerBusy) {
+    actions.append(make('span', 'sheet-note', t('pickerSubmitting')));
+  } else if (writable) {
     if (card.cancel) actions.append(button(t('cancel'), 'secondary', () => act('cancel')));
     if (card.toggle && card.kind === 'choice') actions.append(button(t('pickerToggle'), 'secondary', () => act('toggle')));
     if (card.kind !== 'update' || /^Skip(?: until next version)?$/i.test(label)) {
@@ -4321,7 +4544,7 @@ function paintComposer() {
   const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'background', 'working'] : ['idle', 'background'] : ['idle', 'done', 'background', 'unknown'];
   const blocksComposer = hasPicker && (view.status.decision || pickerBlocksInput(view));
   const ready = !blocksComposer && !question && !view.transcript.questionMayStillBeActive && !terminalInMode
-    && (queueableAgy || !inputBlock && (runningAction && !statusError || !agyQueue && writableStates.includes(active.state)
+    && (canComposeDuringQuestion(view) && !pending || queueableAgy || !inputBlock && (runningAction && !statusError || !agyQueue && writableStates.includes(active.state)
       && (!checksReadiness || (inputReady === true && !statusError))));
   if (stopRequests.get(key)?.delivered && (!(trae || agy) || stopRequests.get(key).finished)
       && ['idle', 'done', 'background'].includes(active.state)) stopRequests.delete(key);
@@ -6191,7 +6414,6 @@ function showTaskStatusEditor(task, trigger, reload) {
   const form = make('form', 'workspace-form');
   const picker = make('button', 'picker-button');
   const note = make('textarea');
-  note.required = true;
   note.rows = 3;
   note.maxLength = 6000;
   const reason = make('label', '', t('kanbanStatusReason'));
@@ -6207,11 +6429,14 @@ function showTaskStatusEditor(task, trigger, reload) {
     : taskStates.filter((state) => state === 'archived' ? ['blocked', 'review', 'todo'].includes(task.state)
       : !task.assignee || state !== 'backlog');
   function sync() {
-    submit.disabled = selected === task.state || !note.value.trim();
+    submit.disabled = selected === task.state;
+    note.placeholder = submit.disabled ? t('kanbanOptionalReason') : t('kanbanDefaultReason', {
+      from: taskStateLabel(t, task.state), to: taskStateLabel(t, selected),
+    });
   }
   setPicker(picker, t('kanbanTaskStatus'), valid.map((value) => ({ value, label: taskStateLabel(t, value) })),
     selected, (value) => { selected = value; sync(); });
-  note.addEventListener('input', sync);
+  sync();
   form.append(picker, reason, status, sheetActions(button(t('cancel'), 'secondary', () => mainSheet.close()), submit));
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -6220,7 +6445,7 @@ function showTaskStatusEditor(task, trigger, reload) {
     status.textContent = '';
     try {
       const updated = await api('/api/kanban/' + task.id + '/status', 'POST', {
-        revision: task.revision, state: selected, note: note.value.trim(),
+        revision: task.revision, state: selected, note: note.value.trim() || note.placeholder,
       });
       if (form.isConnected) mainSheet.close();
       void reload(updated);
@@ -6910,7 +7135,8 @@ async function send(text = chatInput.value, retry = null, nextTurn = null) {
   acknowledgeChatActivity(view);
   const features = activeFeatures();
   if (antigravityQueueMode(features) === 'unavailable') return toast(t('agyQueueUnavailable'));
-  if (!retry && !quote && !images.length && features.commands
+  const questionCard = canComposeDuringQuestion(view) && view.status.picker.kind === 'choice' ? view.status.picker : null;
+  if (!questionCard && !retry && !quote && !images.length && features.commands
       && /^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text.trim())) return runSlash(text, view);
 
   if (pickerBlocksInput(view)) return;
@@ -6928,6 +7154,23 @@ async function send(text = chatInput.value, retry = null, nextTurn = null) {
   reportExecutorView(view);
   let entry;
   try {
+    if (questionCard) {
+      paintComposer();
+      const current = () => chatSession.isCurrent(operation) && view.status?.picker?.key === questionCard.key
+        && !active?.pane.inMode && !disconnected && canComposeDuringQuestion(view);
+      try {
+        const result = await submitChatChoice(view, current, () => postPicker(view, questionCard, 'main-prompt'));
+        if (!result?.changed || !chatSession.isCurrent(operation)) {
+          if (result && chatSession.isCurrent(operation)) toast(t('pickerUnknown'));
+          return;
+        }
+      } catch (error) {
+        if (chatSession.isCurrent(operation)) toast(chatChoiceError(error));
+        return;
+      } finally {
+        if (chatSession.isCurrent(operation)) refreshChatStatus(true);
+      }
+    }
     if (previous && view.target.thread) {
       paintComposer();
       await loadHistory();
@@ -7430,7 +7673,7 @@ const workspaceOperations = {
 
 function paintWorkspaceCatalog() {
   machines = workspaceChanges.view();
-  machineCliDefaults.syncCatalog();
+  dispatchModels.syncCatalog();
   const selected = route === 'agents' && selection.get(route);
   const machine = selected && machines.find(({ id }) => selected.startsWith(id + '/'));
   const archive = (!mobile.matches || opened || currentHistoryView()?.opened)
@@ -8274,7 +8517,7 @@ function openActiveTerminal(event) {
   const { id } = event.currentTarget;
   const viewingMode = id === 'chat-open-terminal' && terminalModeLabels.has(active?.pane.terminalMode);
   openPaneTerminal(active?.node, active?.pane, {
-    takeInput: !viewingMode && (active?.pane.inMode || active?.state === 'blocked'
+    takeInput: !viewingMode && (event.currentTarget === chatHeaderTerminal || active?.pane.inMode || active?.state === 'blocked'
       || Boolean(activeChatStatus()?.inputBlock) || id === 'chat-open-terminal'),
     trigger: mainSheet.isOpen ? mainSheet.invoker : event.currentTarget,
   });

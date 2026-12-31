@@ -124,25 +124,28 @@ fn clean_message(value: &str) -> Result<&str, String> {
 }
 
 // A detached call must also see outstanding answers from other local sockets.
-pub(crate) fn has_pending_task(paths: &Paths, task: u64) -> Result<bool, String> {
+pub(crate) fn task_items(paths: &Paths, task: u64) -> Result<Vec<Confirmation>, String> {
+    let mut items = Vec::new();
+    let mut collect = |board: BTreeMap<Uuid, Confirmation>| {
+        items.extend(
+            board
+                .into_values()
+                .filter(|item| item.task_id == Some(task)),
+        );
+    };
     if let Some(boards) =
         crate::state_db::confirmation_boards(&paths.state_dir).map_err(|e| e.to_string())?
     {
         for body in boards {
             let board: BTreeMap<Uuid, Confirmation> =
                 serde_json::from_str(&body).map_err(|e| e.to_string())?;
-            if board
-                .values()
-                .any(|item| item.task_id == Some(task) && item.needs_attention())
-            {
-                return Ok(true);
-            }
+            collect(board);
         }
-        return Ok(false);
+        return Ok(items);
     }
     let entries = match std::fs::read_dir(paths.state_dir.join("confirmations")) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(items),
         Err(error) => return Err(error.to_string()),
     };
     for entry in entries {
@@ -156,14 +159,47 @@ pub(crate) fn has_pending_task(paths: &Paths, task: u64) -> Result<bool, String>
         }
         let board: BTreeMap<Uuid, Confirmation> =
             state_file::read(&entry.path().join("board.json"))?;
-        if board
-            .values()
-            .any(|item| item.task_id == Some(task) && item.needs_attention())
-        {
-            return Ok(true);
-        }
+        collect(board);
     }
-    Ok(false)
+    Ok(items)
+}
+
+pub(crate) fn has_pending_task(paths: &Paths, task: u64) -> Result<bool, String> {
+    Ok(task_items(paths, task)?
+        .iter()
+        .any(Confirmation::needs_attention))
+}
+
+pub(crate) fn check_decisions(
+    items: &[Confirmation],
+    escalation: Option<u64>,
+) -> Result<(), String> {
+    if items.iter().any(Confirmation::needs_attention) {
+        return Err("pending user confirmation".into());
+    }
+    let Some(since) = escalation else {
+        return Ok(());
+    };
+    let mut decisions = items
+        .iter()
+        .filter(|item| item.created_at >= since)
+        .peekable();
+    if decisions.peek().is_none()
+        || !decisions.all(|item| {
+            item.skipped_at.is_none()
+                && item.resolution.as_ref().is_some_and(|r| {
+                    r.by_operator
+                        && r.at >= item.created_at
+                        && matches!(r.message.trim(), "/approve" | "批准")
+                })
+        })
+    {
+        return Err(
+            "explicit user approval required; request a linked confirmation after --requires-user"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 impl Board {
@@ -520,5 +556,61 @@ impl Board {
                 .retain(|agent| !sent.contains(&&agent.thread));
             Ok(item.clone())
         })
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    #[test]
+    fn escalations_require_delivered_explicit_operator_approval() {
+        let participant = Participant {
+            thread: "thread".into(),
+            title: "Agent".into(),
+        };
+        let mut item = Confirmation {
+            id: Uuid::new_v4(),
+            title: "Decision".into(),
+            message: "Proceed?".into(),
+            created_at: 10,
+            task_id: Some(1),
+            shared_task: false,
+            participants: vec![participant.clone()],
+            resolution: None,
+            skipped_at: None,
+        };
+        let check = |item: &Confirmation| check_decisions(std::slice::from_ref(item), Some(9));
+        assert!(check_decisions(&[], None).is_ok());
+        assert!(check_decisions(&[], Some(9)).is_err());
+        assert!(check_decisions(&[item.clone()], None).is_err());
+        item.resolution = Some(Resolution {
+            message: "/approve".into(),
+            from: participant.clone(),
+            at: 11,
+            via: None,
+            by_operator: true,
+            awaiting_delivery: vec![participant],
+        });
+        assert!(check(&item).is_err());
+        item.resolution.as_mut().unwrap().awaiting_delivery.clear();
+        assert!(check(&item).is_ok());
+        assert!(check_decisions(&[item.clone()], Some(12)).is_err());
+        item.resolution.as_mut().unwrap().by_operator = false;
+        assert!(check(&item).is_err());
+        item.resolution.as_mut().unwrap().by_operator = true;
+        let approved = item.clone();
+        item.resolution.as_mut().unwrap().message = "拒绝".into();
+        assert!(check_decisions(&[approved.clone(), item], Some(9)).is_err());
+        assert!(
+            check_decisions(
+                &[Confirmation {
+                    skipped_at: Some(11),
+                    ..approved
+                }],
+                Some(9)
+            )
+            .is_err()
+        );
     }
 }

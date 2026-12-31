@@ -385,7 +385,8 @@ export function launchFields({ t, target, load, update, setPicker }) {
       permissionField.hidden = !supportsLaunchPermission(provider, target);
       speedField.hidden = !supportsLaunchSpeed(provider);
       const chosen = launchPermission(settings, provider, target);
-      setPicker(permission, t('permission'), permissionOptions(t, !!provider.defaultPermission),
+      setPicker(permission, t('permission'), permissionOptions(t, !!provider.defaultPermission)
+        .filter(({ value }) => !provider.permissionModes || provider.permissionModes.includes(value)),
         chosen.permission || (chosen.yolo ? 'yolo' : 'default'));
       if (!speedField.hidden && provider.explicitLaunchSpeed) {
         const launch = launchSpeed(settings, provider, target);

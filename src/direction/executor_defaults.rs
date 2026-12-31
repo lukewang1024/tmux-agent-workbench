@@ -162,7 +162,15 @@ impl Settings {
         if scene.is_some_and(|scene| !valid_scene(scene)) {
             return Err("Enter a valid Executor scene ID.".into());
         }
-        let legacy = policy.profile(tier);
+        let global = policy.profile(tier);
+        let cell = |cli: &str| {
+            if scene.is_none() {
+                policy.matrix.cell(tier, cli)
+            } else {
+                None
+            }
+        };
+        let legacy = cell(&global.cli).unwrap_or(global);
         let capabilities = capabilities();
         let supports_machine = capabilities
             .as_ref()
@@ -193,11 +201,11 @@ impl Settings {
             });
         }
         let mut request = json!({"direction": direction, "role": role, "tier": tier, "scene": scene,
-            "defaults": self.defaults, "override": explicit, "legacy": legacy});
+            "defaults": self.defaults, "override": explicit, "legacy": global});
         if supports_machine && let Some(cli) = machine_cli {
             request["machine_cli"] = json!(cli);
         }
-        let resolution: Resolution =
+        let mut resolution: Resolution =
             serde_json::from_value(reply(agent_team("resolve", Some(&request)))?)
                 .map_err(|_| "Agent Team returned an invalid dispatch selection.")?;
         if resolution.version != 1
@@ -209,6 +217,15 @@ impl Settings {
             return Err(
                 "Agent Team resolved a different Executor request; refresh and retry.".into(),
             );
+        }
+        // Resolve the CLI first. Preserve explicit task, group and scene rules.
+        if matches!(resolution.source, Source::Machine | Source::Global)
+            && let Some(profile) = cell(&resolution.selected.cli)
+        {
+            resolution.selected = profile.clone();
+            resolution.recommended = profile.clone();
+            resolution.source = Source::Machine;
+            resolution.legacy = false;
         }
         Ok(Selection {
             source: resolution.source,

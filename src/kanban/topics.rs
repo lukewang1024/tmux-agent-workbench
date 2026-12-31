@@ -56,7 +56,11 @@ mod tests {
                 Default::default(),
             )
         };
-        for (id, title) in [(1, "small change"), (2, "批量清理"), (3, "device check")] {
+        for (id, title) in [
+            (1, "small change"),
+            (2, "只读调研权限，不执行批量清理"),
+            (3, "device check"),
+        ] {
             create_operator_task(&paths, title, "details", Uuid::new_v4()).unwrap();
             let claimed = run(json!({"command":"claim","id":id,"revision":1})).unwrap();
             assert!(claimed["owner"].is_null());
@@ -84,9 +88,14 @@ mod tests {
         std::fs::write(directory.join("board.json"), pending.to_string()).unwrap();
         assert_eq!(close(1, 3).unwrap_err(), "pending user confirmation");
         std::fs::write(directory.join("board.json"), "{}").unwrap();
-        assert!(close(2, 2).is_err());
+        assert_eq!(close(2, 2).unwrap()["state"], "done");
         run(json!({"command":"update","id":3,"revision":2,"requiresUser":true,"note":"needs physical device"})).unwrap();
         assert!(close(3, 3).is_err());
+        let at = now();
+        let approval = json!({key.clone():{"id": key, "taskId": 3, "title":"Check", "message":"Check", "createdAt":at, "participants":[],
+            "resolution":{"from":{"thread":"agent","title":"Agent"},"message":"/approve","byOperator":true,"at":at,"awaitingDelivery":[]}}});
+        std::fs::write(directory.join("board.json"), approval.to_string()).unwrap();
+        assert_eq!(close(3, 3).unwrap()["state"], "done");
         assert_eq!(
             close(1, 3).unwrap()["verification"],
             "E2E /health passed on deployed build"

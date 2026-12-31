@@ -520,13 +520,26 @@ enum Command {
     },
     #[command(hide = true)]
     WebLaunchProfiles,
+    /// Inspect or edit the execution machine's dispatch model defaults.
+    DispatchModels {
+        #[arg(long, conflicts_with = "cli")]
+        update: Option<String>,
+        #[arg(long, requires = "tier")]
+        cli: Option<String>,
+        #[arg(long, requires = "cli", value_enum)]
+        tier: Option<tmux_agent_workbench::kanban::DispatchTier>,
+    },
     /// Read or update the default permission for new Agents on this machine.
     AgentPermission {
+        #[arg(long)]
+        cli: Option<String>,
+        #[arg(long,requires_all=["cli","revision"],conflicts_with="mode")]
+        inherit: bool,
         #[arg(long, value_enum, requires = "revision")]
         mode: Option<tmux_agent_workbench::direction::cli_defaults::LaunchMode>,
-        #[arg(long, requires = "mode")]
+        #[arg(long)]
         revision: Option<u32>,
-        #[arg(long, conflicts_with = "mode")]
+        #[arg(long, conflicts_with = "revision")]
         plain: bool,
     },
     /// Manage the default CLI for new Agents on this machine.
@@ -3021,6 +3034,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             println!("{}", result);
         }
+        Command::DispatchModels { update, cli, tier } => {
+            println!(
+                "{}",
+                tmux_agent_workbench::direction::dispatch_models::run(
+                    &paths,
+                    update.as_deref(),
+                    cli.zip(tier)
+                )?
+            );
+        }
         Command::WebLaunchProfiles => {
             println!(
                 "{}",
@@ -3028,14 +3051,25 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::AgentPermission {
+            cli,
+            inherit,
             mode,
             revision,
             plain,
         } => {
-            let value = tmux_agent_workbench::direction::cli_defaults::agent_permission(
-                &paths,
-                mode.zip(revision),
-            )?;
+            if revision.is_some() && !inherit && mode.is_none() {
+                return Err("Specify --mode or --inherit".into());
+            }
+            let value = if let Some(cli) = cli {
+                tmux_agent_workbench::direction::cli_defaults::cli_permission(
+                    &paths, &cli, mode, revision,
+                )?
+            } else {
+                tmux_agent_workbench::direction::cli_defaults::agent_permission(
+                    &paths,
+                    mode.zip(revision),
+                )?
+            };
             if plain {
                 println!(
                     "{}",

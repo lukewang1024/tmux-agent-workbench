@@ -83,6 +83,7 @@ struct Window {
     agent_team: String,
     pane_title: String,
     direction: bool,
+    folder_session: bool,
     direction_expert: bool,
     direction_title: bool,
     manual_revision: String,
@@ -160,6 +161,7 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
             "#{@workbench_direction_rename_revision}",
             "#{window_linked}",
             "#{@workbench_direction_launch_state}",
+            "#{?@workbench_agent_folder,1,0}",
             "#{pane_title}",
         ]
         .join(&separator)
@@ -185,8 +187,8 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
         .ok_or("missing task title inventory marker")?;
     // Pane titles can contain the separator. It is deliberately the last
     // field, so the remaining title is retained without corrupting metadata.
-    let fields: Vec<_> = pane_fields.splitn(19, separator.as_str()).collect();
-    if fields.len() != 19 || !fields[1].starts_with('@') {
+    let fields: Vec<_> = pane_fields.splitn(20, separator.as_str()).collect();
+    if fields.len() != 20 || !fields[1].starts_with('@') {
         return Err("agent pane moved or expired; retry with its current identity".into());
     }
     let layout_protected = (!fields[3].is_empty() && fields[3] != "0" && fields[8].is_empty())
@@ -212,7 +214,8 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
             manual_revision: fields[15].into(),
             linked: fields[16] == "1",
             launch_pending: !matches!(fields[17], "" | "complete"),
-            pane_title: fields[18].into(),
+            folder_session: fields[18] == "1",
+            pane_title: fields[19].into(),
         },
     ))
 }
@@ -782,13 +785,14 @@ fn instruction(
     )
 }
 
-fn team_instruction(agent: &AgentSnapshot) -> String {
+fn fixed_session_instruction(agent: &AgentSnapshot, team: bool) -> String {
     let language = instruction_language_hint();
     let session = agent.hook_session_id.as_deref().unwrap_or_default();
     format!(
-        "{language} Once the task is clear, give this team window a short concrete task name (2–4 words or 6–12 Chinese characters). Run `tmux-agent-workbench title set '<task name>' --pane {} --session-id {}`. Keep the team window in its current session. This command needs local Unix-socket access; choose permissions before the first invocation. If access is blocked, use the normal approval mechanism when available, otherwise skip naming and continue the task. Keep this pane and its sandbox/network policy.",
+        "{language} Once the task is clear, give this {window} a short concrete task name (2–4 words or 6–12 Chinese characters). Run `tmux-agent-workbench title set '<task name>' --pane {} --session-id {}`. Keep the {window} in its current session. This command needs local Unix-socket access; choose permissions before the first invocation. If access is blocked, use the normal approval mechanism when available, otherwise skip naming and continue the task. Keep this pane and its sandbox/network policy.",
         quote(&agent.target.pane_id),
-        quote(session)
+        quote(session),
+        window = if team { "team window" } else { "Agent window" }
     )
 }
 
@@ -903,11 +907,12 @@ pub fn hook_output(
                 {
                     return Ok(json!({}));
                 }
-                if team && !needs_name {
+                let fixed_session = team || current.folder_session;
+                if fixed_session && !needs_name {
                     return Ok(json!({}));
                 }
-                let naming_instruction = if team {
-                    team_instruction(&agent)
+                let naming_instruction = if fixed_session {
+                    fixed_session_instruction(&agent, team)
                 } else {
                     instruction(&snapshot, &agent, needs_name, &config.auto_split)
                 };

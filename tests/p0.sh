@@ -8,6 +8,7 @@ export TMUX_AGENT_WORKBENCH_WEB_DIR="$repo/web"
 python_runner="$repo/tests/python.sh"
 
 cargo fmt --check
+sh tests/sidebar-maintain.sh
 cargo test --locked --lib --bin tmux-agent-workbench
 cargo run --locked --quiet --bin tmux-agent-workbench -- --version | grep -q tmux-agent-workbench
 "$python_runner" "$repo/tests/agy-stale-title.py" "$repo/target/debug/tmux-agent-workbench"
