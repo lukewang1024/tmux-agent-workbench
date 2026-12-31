@@ -6699,7 +6699,9 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
     await tmux('kill-server').catch(() => {});
     await rm(directory, { recursive: true, force: true });
   });
-  const shell = 'stty -echo; while :; do printf "\\033[2J\\033[H%s\\r\\n%s\\033[3;6H" "$1" "$(stty size)";'
+  // Keep the cursor over a real cell. tmux reflow can collapse a cursor
+  // positioned beyond the end of an empty row back to column zero.
+  const shell = 'stty -echo; while :; do printf "\\033[2J\\033[H%s\\r\\n%s\\r\\ncursor\\033[3;6H" "$1" "$(stty size)";'
     + ' IFS= read -r line || exit; if [ "$line" = history ]; then i=0; while [ "$i" -lt 160 ]; do'
     + ' i=$((i + 1)); printf "\\r\\nHistory line %03d" "$i"; done; fi; done';
   await tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'sandbox', '-n', 'First', '-x', '90', '-y', '34',
@@ -6737,6 +6739,8 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   const geometry = async (pane = first) =>
     (await tmux('display-message', '-p', '-t', pane.pane, '#{pane_width} #{pane_height}')).split(' ').map(Number);
   const webGeometry = () => page.evaluate(() => [window.testTerminal.cols, window.testTerminal.rows]);
+  const waitForGeometry = (pane) => t.waitFor(async () =>
+    assert.deepEqual(await webGeometry(), await geometry(pane)), { timeout: 5000, interval: 50 });
   const waitForGrid = (expected) => page.waitForFunction(([cols, rows]) =>
     window.testTerminal?.cols === cols && window.testTerminal?.rows === rows, expected);
   const waitForFit = () => page.waitForFunction(() => {
@@ -6775,6 +6779,12 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   const separator = page.locator('[data-resize-panel="preview"]');
   const open = async () => {
     await openAgentTerminal(page);
+    // Control can be granted before xterm has written the initial frame.
+    // Let both clients finish the first resize before relinquishing control.
+    await actions.getByRole('button', { name: 'Release input' }).waitFor();
+    await terminal.locator('.terminal-screen:not([data-initializing])').waitFor();
+    await waitForFit();
+    await waitForGeometry(first);
     await actions.getByRole('button', { name: 'Release input' }).click();
     await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   };
@@ -6854,7 +6864,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await waitForFit();
   // tmux acknowledges the new client size asynchronously. Verify convergence,
   // not the transient gap between the browser fit and the tmux response.
-  await t.waitFor(async () => assert.deepEqual(await webGeometry(), await geometry(second)), { timeout: 5000, interval: 50 });
+  await waitForGeometry(second);
   assert.equal(await tmux('show-options', '-wqv', '-t', second.window, 'window-size'), 'smallest');
 
   await tmux('select-window', '-t', second.window);
@@ -6863,8 +6873,10 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   });
   const exited = once(external, 'exit');
   try {
+    // The server checks exclusive ownership every 1.2 s. The default
+    // one-second polling deadline can expire before that check runs.
     external.stdin.write('refresh-client -C 110x31\n');
-    await t.waitFor(async () => assert.deepEqual(await geometry(second), [110, 31]));
+    await t.waitFor(async () => assert.deepEqual(await geometry(second), [110, 31]), { timeout: 5000, interval: 50 });
     await actions.getByRole('button', { name: 'Release input' }).waitFor();
   } finally {
     external.stdin.end();
@@ -6876,7 +6888,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await page.locator('#overlay .record-row').getByRole('button', { name: /Second/ }).click();
   await enable();
   await waitForFit();
-  assert.deepEqual(await webGeometry(), await geometry(second));
+  await waitForGeometry(second);
 
 });
 
