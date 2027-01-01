@@ -1,10 +1,11 @@
 import { document } from './state-db.mjs';
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, open, readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { lstat, mkdir, open, readFile, readdir, readlink, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { nodeReplyLimit } from './connector.mjs';
 import { Failure, writeJson } from './state.mjs';
+import { sameProcess } from './process-identity.mjs';
 import { openTraeDatabase } from './trae-history.mjs';
 
 const run = promisify(execFile);
@@ -12,14 +13,37 @@ const accepted = /^Queued message ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) 
 const uncertain = () => new Failure(503, 'Could not confirm the TraeX queue. Check the Agent terminal before sending again.', 'trae_queue_unconfirmed');
 
 export async function readTraeQueue(thread, binding) {
-  const unavailable = () => new Failure(503, 'The TraeX message queue is unavailable.');
-  if (binding?.id !== thread || !await binding.verify()) throw unavailable();
-  // Both supported CLIs store the durable queue beside the verified history DB.
-  const path = join(dirname(binding.database), 'queue_1.sqlite');
+  const unavailable = () => new Failure(503, 'The TraeX message queue is unavailable.', 'message_queue_unavailable');
+  if (binding?.id !== thread || !binding?.database) throw unavailable();
+  return readNativeQueue(join(dirname(binding.database), 'queue_1.sqlite'), thread, () => binding.verify(), unavailable);
+}
+
+// Standalone Termux TUIs can own a durable queue without an app-server.
+// Trust only the database held open by this exact live Agent.
+export async function readCodexProcessQueue(thread, identity) {
+  const unavailable = () => new Failure(503, 'The message queue is unavailable.', 'message_queue_unavailable');
+  if (!identity || !await sameProcess(identity)) throw unavailable();
+  const root = '/proc/' + identity.pid + '/fd';
+  const files = new Map();
+  const descriptors = await readdir(root).catch(() => []);
+  await Promise.all(descriptors.map(async (number) => {
+    const fd = join(root, number);
+    const path = await readlink(fd).catch(() => '');
+    if (isAbsolute(path) && basename(path) === 'queue_1.sqlite') files.set(path, fd);
+  }));
+  if (files.size !== 1) throw unavailable();
+  const [[path, fd]] = files;
+  return readNativeQueue(path, thread, async (info) => {
+    const openFile = await stat(fd);
+    return openFile.dev === info.dev && openFile.ino === info.ino && await sameProcess(identity);
+  }, unavailable, true);
+}
+
+async function readNativeQueue(path, thread, verify, unavailable, strict = false) {
   let db;
   try {
     const before = await lstat(path);
-    if (!before.isFile()) throw unavailable();
+    if (!before.isFile() || !await verify(before)) throw unavailable();
     db = await openTraeDatabase(path);
     const rows = db.prepare(`
       SELECT id, CASE WHEN length(CAST(payload_json AS BLOB)) <= ? THEN payload_json END AS payload
@@ -30,7 +54,10 @@ export async function readTraeQueue(thread, binding) {
     for (const { id, payload } of rows) {
       const entry = JSON.parse(payload);
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw unavailable();
-      if (!Object.hasOwn(entry, 'UserInput')) continue;
+      if (!Object.hasOwn(entry, 'UserInput')) {
+        if (strict) throw unavailable();
+        continue;
+      }
       const content = entry.UserInput?.content;
       if (!Array.isArray(content) || !content.length) throw unavailable();
       const text = [];
@@ -46,7 +73,7 @@ export async function readTraeQueue(thread, binding) {
       items.push(item);
     }
     const after = await lstat(path);
-    if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino || !await binding.verify()) throw unavailable();
+    if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino || !await verify(after)) throw unavailable();
     return items;
   } catch {
     throw unavailable();

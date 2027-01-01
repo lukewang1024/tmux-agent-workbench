@@ -1240,6 +1240,7 @@
     "forceCloseHeld": "Force close",
     "closeHeldCount": "Unsent messages on hold ({count})",
     "closePendingCount": "Messages pending delivery ({count})",
+    "closeQueueUnknown": "Cannot read the message queue. Force closing may lose pending messages. Cancel and retry to check the queue again.",
     "closeKeepHeld": "Force close ends this Agent. The messages stay in this conversation and won’t be sent automatically.",
     "closeResolveQueue": "Review the messages in Chat before closing this Agent.",
     "closeQueueChanged": "The message queue changed. Open Close Agent again to review it.",

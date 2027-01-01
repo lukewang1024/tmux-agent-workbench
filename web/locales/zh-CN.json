@@ -1225,6 +1225,7 @@
     "forceCloseHeld": "强制关闭",
     "closeHeldCount": "已暂停的未发送消息（{count}）",
     "closePendingCount": "待投递消息（{count}）",
+    "closeQueueUnknown": "无法读取消息队列。强制关闭可能导致待发消息丢失。可以取消后重试。",
     "closeKeepHeld": "强制关闭会结束这个 Agent。消息会保留在原会话中，不会自动发送。",
     "closeResolveQueue": "请先在聊天中处理这些消息，再关闭 Agent。",
     "closeQueueChanged": "消息队列已变化，请重新打开关闭确认框核对。",
