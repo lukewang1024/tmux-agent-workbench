@@ -11,7 +11,7 @@ import { Failure, hash, secret, workbenchState } from './state.mjs';
 import { readTraeCanonical, traeProjectionOffset } from './trae-history.mjs';
 import { legacyWorkbenchMessage } from './workbench-message-legacy.mjs';
 
-import { hasThread, matchingProcesses, processEnvironment, procStartTimes, sameProcess, sameProcessFingerprint } from './process-identity.mjs';
+import { hasThread, matchingProcesses, processEnvironment, procStartTimes, sameProcess, sameProcessFingerprint, usesProcfs } from './process-identity.mjs';
 export { batchProcessStarts, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './process-identity.mjs';
 
 const maxRead = 4 * 1024 * 1024;
@@ -106,7 +106,7 @@ const primaryRollout = (meta) => meta?.source === 'cli' && (meta.thread_source =
 
 async function openHistoryFiles(pids, accepts, preferred) {
   const files = new Map(pids.map((pid) => [pid, []]));
-  if (process.platform === 'linux') {
+  if (usesProcfs()) {
     const inspect = async (pid) => {
       // An exact hook match wins even when this process has other rollouts.
       // Re-read its descriptor. A close, rename or reuse requires a full scan.
@@ -368,10 +368,10 @@ export async function archivedTraeSource(id, source) {
 }
 
 async function bindTraeCanonical({ id, filename }, identity, writerLockHeld) {
-  const linux = process.platform === 'linux';
+  const procfs = usesProcfs();
   const darwin = process.platform === 'darwin';
-  const start = linux && (await procStartTimes([identity.pid])).get(identity.pid);
-  if ((linux && !start) || !await sameProcess(identity)) return;
+  const start = procfs && (await procStartTimes([identity.pid])).get(identity.pid);
+  if ((procfs && !start) || !await sameProcess(identity)) return;
   const directory = traeRolloutDirectory(filename, id);
   if (!directory) return;
   const writerLock = join(directory, 'thread-writer-locks', id + '.lock');
@@ -383,13 +383,13 @@ async function bindTraeCanonical({ id, filename }, identity, writerLockHeld) {
   if (databases.size > 1 || !descriptors.some(({ name }) => name === filename)) return;
   const holdsFile = async (entries, name, info) => {
     const handles = entries.filter((entry) => entry.name === name);
-    if (!linux) return handles.some((entry) => entry.dev === info.dev && entry.ino === info.ino);
+    if (!procfs) return handles.some((entry) => entry.dev === info.dev && entry.ino === info.ino);
     const opened = await Promise.all(handles.map(({ fd }) => fileStat(fd)));
     return opened.some((entry) => sameFile(entry, info));
   };
   // Trae releases the SQLite descriptor while idle and retains its per-thread writer lock.
   const holdsWriterLock = async (current) => {
-    if ((!linux && !(darwin && writerLockHeld)) || await realpath(writerLock).catch(() => null) !== writerLock) return false;
+    if ((!procfs && !(darwin && writerLockHeld)) || await realpath(writerLock).catch(() => null) !== writerLock) return false;
     const info = await fileStat(writerLock);
     if (!info?.isFile()) return false;
     if (darwin) {
@@ -430,13 +430,13 @@ async function bindTraeCanonical({ id, filename }, identity, writerLockHeld) {
     const { database, databaseIdentity, rolloutIdentity } = record;
     const verify = async (rolloutFile) => {
       if (!await verifyTraeFiles(record, rolloutFile)) return false;
-      const current = linux ? descriptors : await inspect();
+      const current = procfs ? descriptors : await inspect();
       if (!await holdsFile(current, filename, rolloutIdentity)) return false;
       if (!await holdsFile(current, database, databaseIdentity) && !await holdsWriterLock(current)) return false;
-      return linux ? (await procStartTimes([identity.pid])).get(identity.pid) === start : sameProcess(identity);
+      return procfs ? (await procStartTimes([identity.pid])).get(identity.pid) === start : sameProcess(identity);
     };
     const verifyProjection = async (offset) => {
-      const current = linux ? descriptors : await inspect();
+      const current = procfs ? descriptors : await inspect();
       return await holdsFile(current, database, databaseIdentity) || verifyProjectionPath(record, header.offset, offset());
     };
     if (await verify(file)) return { id, database, verify, verifyProjection, archive: record };
@@ -861,7 +861,7 @@ export class History {
       let project = this.#claudeFiles.get(key);
       let filename = project && await claudeTranscriptPath(root, project, id);
       if (filename) return [instance_id, { id, filename, format: 'claude' }];
-      const cwd = process.platform === 'linux' ? await readlink('/proc/' + process.pid + '/cwd').catch(() => '') : '';
+      const cwd = usesProcfs() ? await readlink('/proc/' + process.pid + '/cwd').catch(() => '') : '';
       if (cwd) {
         project = cwd.replace(/[^a-z0-9]/gi, '-');
         filename = await claudeTranscriptPath(root, project, id);

@@ -11,6 +11,8 @@ export function hasThread(id) {
   return typeof id === 'string' && idPattern.test(id);
 }
 
+export const usesProcfs = () => process.platform === 'linux' || process.platform === 'android';
+
 export async function procStartTimes(pids) {
   const times = new Map();
   await Promise.all(pids.map(async (pid) => {
@@ -120,7 +122,7 @@ export async function sameProcess(identity) {
 }
 
 export async function processEnvironment(pid, defaults = process.env) {
-  const environment = process.platform === 'linux'
+  const environment = usesProcfs()
     ? await readFile('/proc/' + pid + '/environ', 'utf8').catch(() => null) : null;
   if (environment === null) return (name) => defaults[name];
   const variables = environment.split('\0');
