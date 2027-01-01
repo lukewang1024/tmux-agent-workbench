@@ -782,12 +782,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
   async function closeWorkspaceTarget(req, session, input) {
     const { previewDirection, directionConfirmation, inactiveOnly, previewAgent, agentConfirmation, executorDisposition,
-      draftReview, draftsChecked, forceConfirmation, forceCloseHeld, ...target } = input;
+      draftReview, draftsChecked, forceConfirmation, forceCloseHeld, forceCloseUnknown, ...target } = input;
     // Only the gateway may construct a node-side close exemption.
-    if ('heldClose' in target || (forceCloseHeld !== undefined && (forceCloseHeld !== true || !agentConfirmation))) {
+    if ('heldClose' in target || 'unknownQueueClose' in target
+        || (forceCloseUnknown !== undefined && (forceCloseUnknown !== true || !agentConfirmation || forceCloseHeld))
+        || (forceCloseHeld !== undefined && (forceCloseHeld !== true || !agentConfirmation))) {
       throw new Failure(400, 'Invalid close request.');
     }
-    if (forceCloseHeld) requireOwner(session);
+    if (forceCloseHeld || forceCloseUnknown) requireOwner(session);
     grantNode(session, target.node, true);
     const agentReview = previewAgent === true || agentConfirmation !== undefined;
     const readOnly = previewDirection === true || previewAgent === true;
@@ -882,6 +884,36 @@ export async function startServer({ local, localName, store, listen, origin, cer
         for (const { node } of executors) grantNode(session, node, true);
         const review = agentCloseReview(target.node, agents[0], plan, cards);
         const agent = agents[0];
+        if ((previewAgent || forceCloseUnknown) && ['codex', 'traex'].includes(agent.kind)
+            && agent.thread && agent.chatFeatures?.queue && agent.chat && !executors.length
+            && !agent.backgroundTasks && ['idle', 'done'].includes(agent.state)) {
+          let queue;
+          try {
+            queue = await requestNode(req, session, target.node, 'chat-queue', {
+              agent: agent.id, thread: agent.thread, pane: agent.pane.key, closeReview: true,
+            });
+          } catch (error) {
+            if (error.code !== 'message_queue_unavailable' || error.status !== 503) throw error;
+            const token = createHash('sha256').update(JSON.stringify(
+              [review.token, 'unknown-queue', agent.kind, agent.thread])).digest('hex');
+            if (previewAgent) return { ...review.summary, token, queueUnknown: true,
+              canForce: access(session).role === 'owner' };
+            if (forceCloseUnknown && agentConfirmation === token) {
+              target.unknownQueueClose = { thread: agent.thread, kind: agent.kind };
+              review.token = token;
+            }
+          }
+          if (previewAgent && (queue?.thread !== agent.thread || !Array.isArray(queue.items))) {
+            throw new Failure(409, 'Unable to verify the message queue. Review Close Agent again.');
+          }
+          if (previewAgent && queue.items.length) {
+            return { ...review.summary, queueCount: queue.items.length, canForce: false,
+              previews: queue.items.slice(0, 3).map(({ text, attachments }) => ({ text: (text || '').slice(0, 100), attachments })) };
+          }
+        }
+        if (forceCloseUnknown && !target.unknownQueueClose) {
+          throw new Failure(409, 'The message queue changed. Review Close Agent again.', 'close_queue_changed');
+        }
         if (agent.kind === 'antigravity' && agent.thread && agent.chatFeatures?.queueFenced) {
           const queue = await requestNode(req, session, target.node, 'chat-queue', {
             agent: agent.id, thread: agent.thread, pane: agent.pane.key, closeReview: true,

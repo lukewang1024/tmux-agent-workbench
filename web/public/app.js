@@ -1718,7 +1718,7 @@ async function showAgentClose(title, machine, payload, action, question) {
     if (review.executorCount) return chooseExecutorDisposition(target, label, review, payload, options);
     submit.disabled = true;
     return closeWorkspaceRecord({ ...payload, agentConfirmation: review.token,
-      ...(review.canForce && { forceCloseHeld: true }) });
+      ...(review.canForce && (review.queueUnknown ? { forceCloseUnknown: true } : { forceCloseHeld: true })) });
   });
   submit.disabled = true;
   showSheet(heading, [target, details, sheetActions(cancel, submit)], options);
@@ -1736,6 +1736,11 @@ async function showAgentClose(title, machine, payload, action, question) {
   const warnings = { background: 'closeAgentWorking', working: 'closeAgentWorking', blocked: 'closeAgentBlocked', idle: null, done: null };
   const risk = Object.hasOwn(warnings, review.state) ? warnings[review.state] : 'closeAgentChecking';
   const copy = [make('p', 'sheet-copy', t(risk || 'confirmAgentClose'))];
+  if (review.queueUnknown) {
+    copy.unshift(make('p', 'sheet-copy', t('closeQueueUnknown')));
+    if (review.canForce) submit.textContent = t('forceCloseHeld');
+    else submit.remove();
+  }
   if (review.queueCount) {
     const heading = make('p', 'sheet-copy', t(review.held ? 'closeHeldCount' : 'closePendingCount', { count: review.queueCount }));
     const list = make('ul', 'sheet-copy close-agent-tasks');

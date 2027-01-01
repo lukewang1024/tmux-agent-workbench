@@ -37,7 +37,7 @@ import { readWorkspaceFile, validAbsolutePreviewPath, validRelativePreviewPath }
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
 import { readTraeCanonical } from './trae-history.mjs';
-import { enqueueTraePrompt, readTraeQueue } from './trae-queue.mjs';
+import { enqueueTraePrompt, readCodexProcessQueue, readTraeQueue } from './trae-queue.mjs';
 import { pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections, traeQuestionAnswers,
   traeQuestionFailure, traeQuestionFrame, traeQuestionPrompt, traeQuestionReceipt } from './trae-question.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
@@ -1976,11 +1976,24 @@ export class LocalNode {
   slashCommand(args) { return this.chatOperation('slashCommand', args); }
   previewFile(args) { return this.chatOperation('previewFile', args); }
 
-  async readCodexChatQueue(entry, { thread }) {
+  async liveCodexQueue(entry) {
+    try {
+      return await readCodexQueue(codexControlSocket(this.env), entry.thread);
+    } catch (error) {
+      if (!(error instanceof Failure) || error.status !== 503) throw error;
+      if (process.platform === 'android' && !this.env.WORKBENCH_WEB_CODEX_SOCKET) {
+        return readCodexProcessQueue(entry.thread, this.agentProcesses.get(entry));
+      }
+      throw new Failure(503, error.message, 'message_queue_unavailable');
+    }
+  }
+
+  async readCodexChatQueue(entry, { thread, closeReview }) {
     if (!hasThread(thread) || entry.thread !== thread) {
       throw new Failure(409, 'The active thread changed. Reopen the agent.');
     }
-    const items = await this.queries.read('queue', thread, () => readCodexQueue(codexControlSocket(this.env), thread));
+    const read = () => this.liveCodexQueue(entry);
+    const items = closeReview ? await read() : await this.queries.read('queue', entry.id + '/' + thread, read);
     return { thread, items };
   }
 
@@ -4691,7 +4704,8 @@ export class LocalNode {
     return this.operations.run(method, target, (keys) => {
       if (method === 'close-target' || method === 'switch-agent' || method === 'switch-agent-handoff') {
         const held = method === 'close-target' && args.scope === 'agent' && args.heldClose;
-        return this.checkTransition(keys, held && args).then(() => held
+        const unknown = method === 'close-target' && args.scope === 'agent' && args.unknownQueueClose;
+        return this.checkTransition(keys, held && args, unknown && args).then(() => held
           ? this.antigravityQueue.withHeldMessages(held.thread, held.revision, () => this.dispatchRequest(method, args))
           : this.dispatchRequest(method, args));
       }
@@ -4699,12 +4713,21 @@ export class LocalNode {
     }, () => this.panes());
   }
 
-  async checkTransition(keys, confirmed) {
+  async checkTransition(keys, confirmed, unknown) {
     const catalog = await this.catalog(true);
     if (catalog.snapshotAvailable === false || catalog.catalogStale) {
       throw new Failure(409, 'Refresh the Agent list before closing or switching.');
     }
     const entries = catalog.agents.filter((entry) => keys.has(entry.pane?.key) && !entry.exited);
+    if (unknown) {
+      const [agent] = entries;
+      if (confirmed || entries.length !== 1 || agent.id !== unknown.agent || agent.pane.key !== unknown.pane
+          || !['codex', 'traex'].includes(agent.kind) || agent.kind !== unknown.unknownQueueClose.kind
+          || !agent.thread || agent.thread !== unknown.unknownQueueClose.thread || !agent.chatFeatures?.queue
+          || !closeStates.includes(agent.state) || agent.canClose === false) {
+        throw new Failure(409, 'The Agent changed. Review Close Agent again.', 'close_queue_changed');
+      }
+    }
     if (confirmed) {
       const [agent] = entries;
       if (entries.length !== 1 || agent.id !== confirmed.agent || agent.kind !== 'antigravity'
@@ -4723,12 +4746,17 @@ export class LocalNode {
       }
       if (!entry.thread) continue;
       let pending;
-      if (entry.kind === 'antigravity') pending = this.antigravityQueue?.items(entry.thread);
-      else if (entry.kind === 'codex' && entry.chatFeatures?.queue) {
-        // Never reuse a UI poll here. A queued input can arrive between polls.
-        pending = await readCodexQueue(codexControlSocket(this.env), entry.thread);
-      } else if (entry.kind === 'traex' && entry.chatFeatures?.queue) {
-        pending = (await this.readTraeChatQueue(entry, entry)).items;
+      try {
+        if (entry.kind === 'antigravity') pending = this.antigravityQueue?.items(entry.thread);
+        else if (entry.kind === 'codex' && entry.chatFeatures?.queue) {
+          // Never reuse a UI poll here. A queued input can arrive between polls.
+          pending = await this.liveCodexQueue(entry);
+        } else if (entry.kind === 'traex' && entry.chatFeatures?.queue) {
+          pending = (await this.readTraeChatQueue(entry, entry)).items;
+        }
+      } catch (error) {
+        if (unknown && error.code === 'message_queue_unavailable' && error.status === 503) continue;
+        throw error;
       }
       if (pending?.length && !confirmed) {
         throw new Failure(409, 'Resolve queued messages before closing or switching the Agent.', 'close_queue_pending');
